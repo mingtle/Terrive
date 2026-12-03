@@ -52,6 +52,8 @@ pub struct Lighting {
     pub fog_density: f32,
     pub outline_color: Rgb,
     pub show_sun_disc: bool,
+    /// 해(달)가 드리우는 그림자 진하기 (0 없음 ~ 1)
+    pub shadow_strength: f32,
 }
 
 pub struct Scene<'a> {
@@ -130,7 +132,9 @@ impl Text {
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const GLOBALS_FLOATS: usize = 16 * 2 + 4 * 9;
+const GLOBALS_FLOATS: usize = 16 * 3 + 4 * 9;
+/// 해 그림자 지도 한 변 (텍셀)
+const SHADOW_SIZE: u32 = 2048;
 const INSTANCE_FLOATS: usize = 16 + 4;
 const OUTLINE_WIDTH: f32 = 0.0022;
 const NEAR: f32 = 0.1;
@@ -186,6 +190,9 @@ pub struct Renderer {
     msaa_view: Option<wgpu::TextureView>,
     globals: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
+    shadow_view: wgpu::TextureView,
+    shadow_bind: wgpu::BindGroup,
+    shadow_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     main_pipeline: wgpu::RenderPipeline,
     outline_pipeline: wgpu::RenderPipeline,
@@ -315,8 +322,73 @@ impl Renderer {
                 resource: globals.as_entire_binding(),
             }],
         });
+        // 그림자 지도: 해 쪽에서 본 깊이. 본 그리기에서 비교 샘플러로 읽는다.
+        let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow map"),
+            size: wgpu::Extent3d {
+                width: SHADOW_SIZE,
+                height: SHADOW_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+        let shadow_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow"),
+            layout: &shadow_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+            ],
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("toon"),
+            bind_group_layouts: &[&bind_layout, &shadow_layout],
+            push_constant_ranges: &[],
+        });
+        let depth_only_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow"),
             bind_group_layouts: &[&bind_layout],
             push_constant_ranges: &[],
         });
@@ -384,6 +456,33 @@ impl Renderer {
         };
 
         let both = [mesh_layout, instance_layout];
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow"),
+            layout: Some(&depth_only_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow"),
+                compilation_options: Default::default(),
+                buffers: &both,
+            },
+            // 양면을 다 그려 얇은 판(잎, 지붕)도 그림자를 드리운다
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview: None,
+            cache: None,
+        });
         let sky_pipeline = make(
             "sky",
             "vs_sky",
@@ -429,6 +528,9 @@ impl Renderer {
             msaa_view,
             globals,
             globals_bind,
+            shadow_view,
+            shadow_bind,
+            shadow_pipeline,
             sky_pipeline,
             main_pipeline,
             outline_pipeline,
@@ -608,6 +710,39 @@ impl Renderer {
                 label: Some("frame"),
             });
         {
+            // 해 쪽에서 본 깊이 (빛나는 것·입자는 그림자를 드리우지 않는다)
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if scene.lighting.shadow_strength > 0.0 {
+                pass.set_bind_group(0, &self.globals_bind, &[]);
+                pass.set_pipeline(&self.shadow_pipeline);
+                pass.set_vertex_buffer(1, self.instances.slice(..));
+                for (i, d) in scene
+                    .draws
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| d.glow <= 0.0)
+                {
+                    let m = &self.meshes[d.mesh.0];
+                    pass.set_vertex_buffer(0, m.vertices.slice(..));
+                    pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.index_count, 0, i as u32..i as u32 + 1);
+                }
+            }
+        }
+        {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -630,6 +765,7 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             pass.set_bind_group(0, &self.globals_bind, &[]);
+            pass.set_bind_group(1, &self.shadow_bind, &[]);
 
             pass.set_pipeline(&self.sky_pipeline);
             pass.draw(0..3, 0..1);
@@ -784,6 +920,7 @@ impl Renderer {
         let mut g = Vec::with_capacity(GLOBALS_FLOATS);
         g.extend_from_slice(&view_proj.to_flat());
         g.extend_from_slice(&inv.to_flat());
+        g.extend_from_slice(&light_view_proj(cam, sun).to_flat());
         g.extend_from_slice(&[cam.position.x, cam.position.y, cam.position.z, 1.0]);
         g.extend_from_slice(&[sun.x, sun.y, sun.z, l.sun_intensity]);
         g.extend_from_slice(&rgb(l.sun_color));
@@ -795,7 +932,7 @@ impl Renderer {
             l.fog_density,
             OUTLINE_WIDTH,
             if l.show_sun_disc { 1.0 } else { 0.0 },
-            0.0,
+            l.shadow_strength.clamp(0.0, 1.0),
         ]);
         g.extend_from_slice(&rgb(l.outline_color));
         debug_assert_eq!(g.len(), GLOBALS_FLOATS);
@@ -817,6 +954,21 @@ impl Renderer {
                 .write_buffer(&self.instances, 0, f32_bytes(&data));
         }
     }
+}
+
+/// 해 쪽에서 카메라가 보는 곳 둘레를 내려다보는 직교 투영.
+/// 텍셀 단위로 맞춰 카메라가 움직여도 그림자 가장자리가 떨리지 않게 한다.
+fn light_view_proj(cam: &Camera, sun: Vec3) -> Mat4 {
+    let reach = ((cam.position - cam.target).length() * 1.6).clamp(18.0, 70.0);
+    let center = cam.target;
+    let up = if sun.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+    let view = Mat4::look_at_rh(center + sun * 150.0, center, up);
+    let proj = Mat4::orthographic_rh(-reach, reach, -reach, reach, 1.0, 320.0);
+    let m = proj * view;
+    let texel = 2.0 / SHADOW_SIZE as f32;
+    let o = m.transform_point(Vec3::ZERO);
+    let snap = |v: f32| (v / texel).round() * texel - v;
+    Mat4::from_translation(Vec3::new(snap(o.x), snap(o.y), 0.0)) * m
 }
 
 /// 3D 위치 → 화면 px. 카메라 뒤면 None.

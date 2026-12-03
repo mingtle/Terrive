@@ -3,6 +3,7 @@
 struct Globals {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
+    light_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
     sun_dir: vec4<f32>,        // xyz: 빛이 오는 방향, w: 세기
     sun_color: vec4<f32>,
@@ -10,11 +11,13 @@ struct Globals {
     sky_top: vec4<f32>,
     sky_horizon: vec4<f32>,
     ground_ambient: vec4<f32>,
-    params: vec4<f32>,         // x: 안개 밀도, y: 외곽선 두께, z: 해 원반 보이기(0/1)
+    params: vec4<f32>,         // x: 안개 밀도, y: 외곽선 두께, z: 해 원반 보이기(0/1), w: 그림자 진하기
     outline_color: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
+@group(1) @binding(0) var shadow_map: texture_depth_2d;
+@group(1) @binding(1) var shadow_sampler: sampler_comparison;
 
 struct VIn {
     @location(0) pos: vec3<f32>,
@@ -42,6 +45,32 @@ fn apply_fog(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     return mix(c, g.sky_horizon.rgb, clamp(f, 0.0, 1.0));
 }
 
+/// 해를 받는 정도 (1 밝음, 0 그림자). 3x3 PCF로 가장자리를 부드럽게.
+fn sun_visibility(world: vec3<f32>, n: vec3<f32>) -> f32 {
+    let p = g.light_view_proj * vec4<f32>(world + n * 0.04, 1.0);
+    let ndc = p.xyz / p.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let texel = 1.0 / f32(textureDimensions(shadow_map).x);
+    var sum = 0.0;
+    for (var x = -1; x <= 1; x++) {
+        for (var y = -1; y <= 1; y++) {
+            sum += textureSampleCompareLevel(
+                shadow_map, shadow_sampler, uv + vec2<f32>(f32(x), f32(y)) * texel, ndc.z);
+        }
+    }
+    // 그림자 지도 밖은 그림자 없음 (가장자리로 갈수록 옅게)
+    let edge = max(abs(ndc.x), abs(ndc.y));
+    let inside = 1.0 - smoothstep(0.85, 1.0, edge);
+    let out_of_range = select(0.0, 1.0, ndc.z > 1.0 || ndc.z < 0.0);
+    return mix(1.0, sum / 9.0, inside * (1.0 - out_of_range));
+}
+
+@vertex
+fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
+    let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+    return g.light_view_proj * model * vec4<f32>(v.pos, 1.0);
+}
+
 @vertex
 fn vs_main(v: VIn) -> VOut {
     let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
@@ -62,7 +91,8 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
 
     // 셀 셰이딩: 밝은 면/그림자 면 두 단계, 경계만 살짝 부드럽게
     let ndl = dot(n, l);
-    let lit = smoothstep(0.0, 0.06, ndl) * g.sun_dir.w;
+    let shade = mix(1.0, sun_visibility(i.world, n), g.params.w);
+    let lit = smoothstep(0.0, 0.06, ndl) * g.sun_dir.w * shade;
     var light = mix(g.shadow_color.rgb, g.sun_color.rgb, lit);
 
     // 반구 환경광: 위쪽 면은 하늘색, 아래쪽 면은 땅색을 받는다

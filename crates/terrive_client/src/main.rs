@@ -220,7 +220,8 @@ impl Client {
             return Ok(());
         };
         let zone = systems::current_zone(&self.world);
-        systems::collect_draws(&self.world, zone, &mut self.draws);
+        let night = environment::night_factor(self.world.resource::<WorldClock>().hour());
+        systems::collect_draws(&self.world, zone, night, &mut self.draws);
         let clock = self.world.resource::<WorldClock>();
         let now = terrive_shared::weather::weather_at(clock.day(), clock.hour());
         let indoor = is_indoor(self.world.resource::<SharedMap>(), zone);

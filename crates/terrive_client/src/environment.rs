@@ -59,7 +59,18 @@ pub fn indoor_lighting() -> Lighting {
         fog_density: 0.0,
         outline_color: [0.04, 0.04, 0.08],
         show_sun_disc: false,
+        shadow_strength: 0.55,
     }
+}
+
+/// 해 높이 (-1 ~ 1)
+fn sun_elevation(hour: f64) -> f32 {
+    (((hour - 6.0) / 24.0 * std::f64::consts::TAU) as f32).sin()
+}
+
+/// 밤인 정도 (0 낮 ~ 1 밤). 해 질 녘부터 창문과 가로등이 켜진다.
+pub fn night_factor(hour: f64) -> f32 {
+    1.0 - smoothstep(-0.08, 0.15, sun_elevation(hour))
 }
 
 pub fn lighting(clock: &WorldClock) -> Lighting {
@@ -95,5 +106,6 @@ pub fn lighting(clock: &WorldClock) -> Lighting {
         fog_density: 0.0085,
         outline_color: [0.04, 0.04, 0.08],
         show_sun_disc: true,
+        shadow_strength: 0.85,
     }
 }

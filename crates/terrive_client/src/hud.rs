@@ -48,6 +48,8 @@ pub struct WorkView {
 
 /// 간판이 보이는 거리 (m)
 const SIGN_DISTANCE: f32 = 60.0;
+/// 달리기 순위표는 출발 깃발 가까이에서만 보인다
+const BOARD_DISTANCE: f32 = 9.0;
 
 /// 왼쪽 위에 보여 줄 근무 상태 한 줄
 pub fn work_line(view: &WorkView, hour: f64) -> Option<String> {
@@ -125,15 +127,15 @@ pub fn build(
         }
         // 달리기 출발 깃발 위 순위표
         let start = terrive_shared::race::START + Vec3::Y * 3.4;
-        if horizontal_distance(start, me) <= SIGN_DISTANCE {
+        if horizontal_distance(start, me) <= BOARD_DISTANCE {
             let lines = crate::race::board_lines(world.resource::<crate::race::RaceView>());
             let count = lines.len();
             for (i, line) in lines.into_iter().enumerate() {
                 let mut t = Text::new(
                     line,
                     Anchor::World {
-                        position: start + Vec3::Y * (0.42 * (count - i) as f32),
-                        lift: 0.0,
+                        position: start,
+                        lift: 26.0 * (count - i) as f32,
                     },
                     if i == 0 { 17.0 } else { 15.0 },
                     [1.0, 1.0, 1.0, 1.0],

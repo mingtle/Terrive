@@ -52,6 +52,8 @@ pub fn apply(lighting: &mut Lighting, w: &WeatherNow) {
         clouds * 0.7,
     );
     lighting.sun_intensity *= 1.0 - clouds * 0.55;
+    // 흐리면 그림자가 흐려진다
+    lighting.shadow_strength *= 1.0 - clouds * 0.75;
     lighting.shadow_color = toward(
         lighting.shadow_color,
         gray(lighting.shadow_color),

@@ -479,7 +479,8 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 world.insert(p, Pose::Dance);
             }
         }
-        systems::collect_draws(&world, shot.zone, &mut draws);
+        let night = environment::night_factor(shot.hour);
+        systems::collect_draws(&world, shot.zone, night, &mut draws);
         if festival {
             scenery::festival_draws(&meshes, 1.3, &mut draws);
         }

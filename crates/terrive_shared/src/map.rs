@@ -275,6 +275,20 @@ pub const FISHING_STALL: Vec3 = Vec3::new(
     crate::play::POND_CENTER.z - crate::play::POND_RADIUS + 1.0,
 );
 
+/// 가로등 (길가). 밤이면 불이 켜진다.
+pub const STREET_LAMPS: [Vec3; 8] = [
+    Vec3::new(3.6, 0.0, 14.0),
+    Vec3::new(-3.6, 0.0, 26.0),
+    Vec3::new(-3.6, 0.0, -14.0),
+    Vec3::new(3.6, 0.0, -20.0),
+    Vec3::new(-12.0, 0.0, 3.2),
+    Vec3::new(12.0, 0.0, -3.2),
+    Vec3::new(-30.0, 0.0, -3.2),
+    Vec3::new(30.0, 0.0, 3.2),
+];
+/// 가로등 기둥 굵기 (반지름)
+pub const STREET_LAMP_RADIUS: f32 = 0.18;
+
 /// 씨앗 가게 가판대 (광장 서북쪽, 동서 길 옆)
 pub const SEED_STALL: Vec3 = Vec3::new(-8.0, 0.0, 7.5);
 
@@ -566,6 +580,11 @@ impl WorldMap {
                 crate::play::FIELD.grow(3.0),
                 Rect::centered(SEED_STALL.x, SEED_STALL.z, 6.0, 6.0),
             ])
+            .chain(
+                STREET_LAMPS
+                    .iter()
+                    .map(|p| Rect::centered(p.x, p.z, 3.0, 3.0)),
+            )
             .collect();
         let props: Vec<Prop> = worldgen::generate(worldgen::WORLD_SEED)
             .into_iter()
@@ -585,6 +604,9 @@ impl WorldMap {
         outdoor.boxes = buildings.iter().map(|b| b.footprint).collect();
         // 연못과 매점 가판대에는 들어갈 수 없다
         outdoor.circles.push((pond, crate::play::POND_RADIUS));
+        outdoor
+            .circles
+            .extend(STREET_LAMPS.iter().map(|p| (*p, STREET_LAMP_RADIUS)));
         outdoor
             .boxes
             .push(Rect::centered(FISHING_STALL.x, FISHING_STALL.z, 2.0, 1.2));
@@ -792,6 +814,29 @@ mod tests {
             }
             for r in &map.roads {
                 assert!(!r.contains(p.position.x, p.position.z));
+            }
+        }
+    }
+
+    #[test]
+    fn street_lamps_stand_beside_roads_in_the_open() {
+        let map = WorldMap::build();
+        let zone = map.zone(OUTDOOR).unwrap();
+        for p in STREET_LAMPS {
+            assert!(
+                !map.roads.iter().any(|r| r.contains(p.x, p.z)),
+                "길 위: {p:?}"
+            );
+            assert!(
+                map.roads.iter().any(|r| r.grow(1.5).contains(p.x, p.z)),
+                "길가가 아님: {p:?}"
+            );
+            assert!(
+                !zone.boxes.iter().any(|b| b.grow(1.0).contains(p.x, p.z)),
+                "{p:?}"
+            );
+            for d in &zone.doors {
+                assert!(horizontal_distance(d.to_position, p) > 2.0, "문 앞: {p:?}");
             }
         }
     }

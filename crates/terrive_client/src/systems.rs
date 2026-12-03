@@ -9,7 +9,7 @@ use terrive_shared::map::{HOME, OUTDOOR, ZoneId, is_home};
 use crate::Meshes;
 use crate::camera::OrbitCamera;
 use crate::character;
-use crate::components::{CharacterLook, LocalPlayer, Model, WalkAnim};
+use crate::components::{CharacterLook, LocalPlayer, Model, NightLight, WalkAnim};
 use crate::input::Input;
 
 const MOUSE_SENSITIVITY: f32 = 0.005;
@@ -93,7 +93,17 @@ pub fn visible_in(entity_zone: ZoneId, zone: ZoneId) -> bool {
 }
 
 /// 월드 → 렌더러에 넘길 그리기 목록. `zone` 구역에 있는 것만 그린다.
-pub fn collect_draws(world: &World, zone: ZoneId, out: &mut Vec<Draw>) {
+/// 불 켜진 창문 색
+const WINDOW_LIT: [f32; 3] = [1.0, 0.82, 0.45];
+
+/// 위치로 정하는 0~1 값 (창문마다 켜질지 정할 때)
+fn position_hash(x: f32, z: f32, y: f32) -> f32 {
+    let v = (x * 12.9898 + z * 78.233 + y * 37.719).sin() * 43_758.547;
+    v - v.floor()
+}
+
+/// `night`: 밤인 정도 (0 낮 ~ 1 밤). 창문과 가로등 불빛에 쓴다.
+pub fn collect_draws(world: &World, zone: ZoneId, night: f32, out: &mut Vec<Draw>) {
     out.clear();
     let here = |e| visible_in(world.get::<InZone>(e).copied().unwrap_or_default().0, zone);
     for (e, t, model) in world.query2::<Transform, Model>() {
@@ -101,12 +111,37 @@ pub fn collect_draws(world: &World, zone: ZoneId, out: &mut Vec<Draw>) {
             continue;
         }
         let base = t.matrix();
-        out.extend(model.parts.iter().map(|p| Draw {
-            mesh: p.mesh,
-            transform: base * p.local,
-            color: p.color,
-            outline: p.outline,
-            glow: 0.0,
+        out.extend(model.parts.iter().map(|p| {
+            let transform = base * p.local;
+            let (color, glow) = match p.night {
+                NightLight::None => (p.color, 0.0),
+                NightLight::Lamp => (p.color, night),
+                NightLight::Window => {
+                    let at = transform.transform_point(terrive_math::Vec3::ZERO);
+                    // 열에 일곱 집쯤 불이 켜져 있다
+                    if night > 0.0 && position_hash(at.x, at.z, at.y) < 0.7 {
+                        let c = p.color;
+                        let mix = |a: f32, b: f32| a + (b - a) * night;
+                        (
+                            [
+                                mix(c[0], WINDOW_LIT[0]),
+                                mix(c[1], WINDOW_LIT[1]),
+                                mix(c[2], WINDOW_LIT[2]),
+                            ],
+                            night * 0.85,
+                        )
+                    } else {
+                        (p.color, 0.0)
+                    }
+                }
+            };
+            Draw {
+                mesh: p.mesh,
+                transform,
+                color,
+                outline: p.outline,
+                glow,
+            }
         }));
     }
     let meshes = world.resource::<Meshes>();

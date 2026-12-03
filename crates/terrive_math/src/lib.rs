@@ -210,6 +210,26 @@ impl Mat4 {
         }
     }
 
+    /// 직교 투영 (오른손 좌표계). 깊이 범위 0..1
+    pub fn orthographic_rh(
+        left: f32,
+        right: f32,
+        bottom: f32,
+        top: f32,
+        near: f32,
+        far: f32,
+    ) -> Mat4 {
+        let (w, h, d) = (right - left, top - bottom, near - far);
+        Mat4 {
+            cols: [
+                [2.0 / w, 0.0, 0.0, 0.0],
+                [0.0, 2.0 / h, 0.0, 0.0],
+                [0.0, 0.0, 1.0 / d, 0.0],
+                [-(right + left) / w, -(top + bottom) / h, near / d, 1.0],
+            ],
+        }
+    }
+
     pub fn look_at_rh(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
         let f = (target - eye).normalize();
         let s = f.cross(up).normalize();
@@ -347,6 +367,15 @@ impl Mul for Mat4 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orthographic_maps_box_to_unit_cube() {
+        let m = Mat4::orthographic_rh(-2.0, 2.0, -1.0, 1.0, 1.0, 11.0);
+        let a = m.transform_point(Vec3::new(-2.0, -1.0, -1.0));
+        let b = m.transform_point(Vec3::new(2.0, 1.0, -11.0));
+        assert!((a - Vec3::new(-1.0, -1.0, 0.0)).length() < 1e-5, "{a:?}");
+        assert!((b - Vec3::new(1.0, 1.0, 1.0)).length() < 1e-5, "{b:?}");
+    }
 
     fn approx(a: Vec3, b: Vec3) -> bool {
         (a - b).length() < 1e-4

@@ -16,7 +16,7 @@ use terrive_shared::play::{FIELD, GOAL_WIDTH, POND_CENTER, POND_RADIUS};
 use terrive_shared::worldgen::{Prop, PropKind};
 
 use crate::Meshes;
-use crate::components::{Model, Part};
+use crate::components::{Model, NightLight, Part};
 
 const GRASS: Rgb = [0.36, 0.66, 0.24];
 const ROAD: Rgb = [0.86, 0.80, 0.66];
@@ -70,6 +70,8 @@ const HOME_FLOOR: Rgb = [0.80, 0.62, 0.44];
 const HOME_WALL: Rgb = [1.00, 0.93, 0.84];
 const WOOD: Rgb = [0.62, 0.42, 0.26];
 const RUG: Rgb = [0.92, 0.55, 0.50];
+const LAMP_POST: Rgb = [0.25, 0.27, 0.33];
+const LAMP_LIGHT: Rgb = [1.00, 0.93, 0.70];
 const LAMP_SHADE: Rgb = [1.00, 0.92, 0.62];
 const BOOKS: [Rgb; 4] = [
     [0.85, 0.35, 0.35],
@@ -102,6 +104,7 @@ fn part(mesh: MeshId, pos: Vec3, scale: Vec3, color: Rgb, outline: bool) -> Part
         local: Mat4::from_trs(pos, 0.0, scale),
         color,
         outline,
+        night: NightLight::None,
     }
 }
 
@@ -379,6 +382,41 @@ pub fn festival_draws(meshes: &Meshes, time: f32, out: &mut Vec<terrive_render::
     }
 }
 
+/// 가로등: 짙은 기둥, 위에 등갓과 불빛
+fn street_lamp_parts(meshes: &Meshes) -> Vec<Part> {
+    vec![
+        part(
+            meshes.cube,
+            Vec3::Y * 0.1,
+            Vec3::new(0.5, 0.2, 0.5),
+            LAMP_POST,
+            true,
+        ),
+        part(
+            meshes.cube,
+            Vec3::Y * 1.8,
+            Vec3::new(0.16, 3.6, 0.16),
+            LAMP_POST,
+            true,
+        ),
+        part(
+            meshes.sphere,
+            Vec3::Y * 3.7,
+            Vec3::splat(0.55),
+            LAMP_LIGHT,
+            true,
+        )
+        .lit_at_night(NightLight::Lamp),
+        part(
+            meshes.cone,
+            Vec3::Y * 4.05,
+            Vec3::new(0.75, 0.35, 0.75),
+            LAMP_POST,
+            true,
+        ),
+    ]
+}
+
 fn spawn_model(world: &mut World, zone: u16, transform: Transform, parts: Vec<Part>) {
     world.spawn_with((transform, Model { parts }, InZone(zone)));
 }
@@ -424,6 +462,9 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
         Transform::default(),
         vec![part(meshes.plane, Vec3::ZERO, Vec3::ONE, GRASS, false)],
     );
+    for p in terrive_shared::map::STREET_LAMPS {
+        spawn_model(world, OUTDOOR, Transform::at(p), street_lamp_parts(meshes));
+    }
     for (i, r) in map.roads.iter().enumerate() {
         // 겹치는 길이 깜빡이지 않도록 높이를 조금씩 다르게
         let y = 0.02 + i as f32 * 0.005;
@@ -609,6 +650,7 @@ fn building_parts(b: &Building, meshes: &Meshes) -> Vec<Part> {
                     * Mat4::from_rotation_y(FRAC_PI_4),
                 color: roof,
                 outline: true,
+                night: NightLight::None,
             });
         }
     }
@@ -645,13 +687,16 @@ fn building_parts(b: &Building, meshes: &Meshes) -> Vec<Part> {
                 if f == 0 && side == s && (x - door_x).abs() < 1.6 {
                     continue;
                 }
-                parts.push(part(
-                    meshes.cube,
-                    Vec3::new(x, y, side * (d / 2.0 + 0.04)),
-                    Vec3::new(1.2, 1.2, 0.08),
-                    WINDOW,
-                    true,
-                ));
+                parts.push(
+                    part(
+                        meshes.cube,
+                        Vec3::new(x, y, side * (d / 2.0 + 0.04)),
+                        Vec3::new(1.2, 1.2, 0.08),
+                        WINDOW,
+                        true,
+                    )
+                    .lit_at_night(NightLight::Window),
+                );
             }
         }
     }

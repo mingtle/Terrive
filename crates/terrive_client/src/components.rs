@@ -16,6 +16,26 @@ pub struct Part {
     pub local: Mat4,
     pub color: Rgb,
     pub outline: bool,
+    /// 밤에 불이 켜지는가
+    pub night: NightLight,
+}
+
+/// 밤에 켜지는 불
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NightLight {
+    #[default]
+    None,
+    /// 창문: 집마다 켜진 곳도 있고 꺼진 곳도 있다
+    Window,
+    /// 가로등: 언제나 켜진다
+    Lamp,
+}
+
+impl Part {
+    pub fn lit_at_night(mut self, kind: NightLight) -> Self {
+        self.night = kind;
+        self
+    }
 }
 
 /// 사람 캐릭터의 생김새 (모양은 매 프레임 애니메이션과 함께 조립된다)

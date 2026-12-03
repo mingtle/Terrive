@@ -27,6 +27,8 @@ pub struct Draw {
     pub transform: Mat4,
     pub color: Rgb,
     pub outline: bool,
+    /// 스스로 빛나는 정도 (0 보통 그림자 셰이딩 ~ 1 빛과 상관없이 제 색). 등불 같은 것에 쓴다.
+    pub glow: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -808,7 +810,7 @@ impl Renderer {
         let mut data = Vec::with_capacity(draws.len() * INSTANCE_FLOATS);
         for d in draws {
             data.extend_from_slice(&d.transform.to_flat());
-            data.extend_from_slice(&[d.color[0], d.color[1], d.color[2], 1.0]);
+            data.extend_from_slice(&[d.color[0], d.color[1], d.color[2], d.glow]);
         }
         if !data.is_empty() {
             self.queue

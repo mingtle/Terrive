@@ -1,6 +1,7 @@
 //! 서버 게임 상태: 접속 관리, 입력 반영, 시뮬레이션, 스냅샷 전송, 저장.
 
 mod home;
+mod play;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -81,6 +82,10 @@ struct Client {
     working: bool,
     /// 집에서 나가면 돌아갈 곳 (들어온 집 입구)
     return_to: Vec3,
+    /// 낚싯대를 드리운 상태
+    cast: Option<play::Cast>,
+    /// 축제 중 광장에서 춤춘 게임 시간 (지급 단위로 쌓는다)
+    festival_seconds: f64,
 }
 
 /// 한 번 더 보낼 말
@@ -110,6 +115,14 @@ pub struct Server {
     homes: HashMap<u64, Vec<DecorPiece>>,
     /// 집주인 이름 (집에 손님만 남아 있을 때도 보여 주려고)
     home_owner_names: HashMap<u64, String>,
+    rng: terrive_core::Rng,
+    /// 운동장 공과 점수 (서쪽 팀, 동쪽 팀)
+    ball: terrive_shared::play::Ball,
+    score: (u16, u16),
+    field_idle_ticks: u32,
+    festival_was_on: bool,
+    /// 계정별 오늘 축제에서 받은 코인 (날짜, 금액)
+    festival_earned: HashMap<u64, (u64, i64)>,
 }
 
 impl Server {
@@ -130,6 +143,7 @@ impl Server {
             Ok(None) => println!("[server] 새 월드"),
             Err(e) => eprintln!("[server] 월드 상태를 불러오지 못함 (새로 시작): {e}"),
         }
+        let festival_was_on = terrive_shared::play::festival_on(clock.hour());
         world.insert_resource(clock);
 
         let map = WorldMap::shared();
@@ -156,6 +170,16 @@ impl Server {
             chat_echoes: Vec::new(),
             homes: HashMap::new(),
             home_owner_names: HashMap::new(),
+            rng: terrive_core::Rng::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(7, |d| d.as_nanos() as u64),
+            ),
+            ball: Default::default(),
+            score: (0, 0),
+            field_idle_ticks: 0,
+            festival_was_on,
+            festival_earned: HashMap::new(),
         }
     }
 
@@ -219,6 +243,7 @@ impl Server {
             ClientMsg::LeaveHome { request } => self.on_leave_home(from, request),
             ClientMsg::ListHomes => self.on_list_homes(from),
             ClientMsg::PickUp { request, piece } => self.on_pickup(from, request, piece),
+            ClientMsg::Reel { request } => self.on_reel(from, request),
         }
     }
 
@@ -258,6 +283,24 @@ impl Server {
                 == shop.zone;
         if !near {
             self.send(from, &notice(format!("{}에서 너무 멀어요", shop.name)));
+            return;
+        }
+        if let Some(&(_, price)) = shop.buys.iter().find(|(i, _)| *i == item) {
+            let name = items::item(item).map_or("물건", |d| d.name);
+            let c = self.clients.get_mut(&from).expect("위에서 확인함");
+            if c.wallet.remove(item, 1) {
+                c.wallet.earn(price);
+                self.wallet_changed(from);
+                let text = format!(
+                    "{name}{} 팔았어요 (+{}코인)",
+                    object_particle(name),
+                    format_coins(price)
+                );
+                self.send(from, &notice(text));
+            } else {
+                let text = format!("{name}{} 갖고 있지 않아요", object_particle(name));
+                self.send(from, &notice(text));
+            }
             return;
         }
         let Some(&(_, price)) = shop.stock.iter().find(|(i, _)| *i == item) else {
@@ -640,6 +683,8 @@ impl Server {
             in_office: false,
             working: false,
             return_to: map.house_entrances.first().copied().unwrap_or(Vec3::ZERO),
+            cast: None,
+            festival_seconds: 0.0,
         };
         let welcome = welcome(&client);
         self.clients.insert(addr, client);
@@ -788,6 +833,7 @@ impl Server {
         self.world.resource_mut::<WorldClock>().advance(dt as f64);
         movement_system(&mut self.world, dt);
         self.update_work(dt);
+        self.update_play(dt);
     }
 
     /// 출근·퇴근 기록과 근무 시간, 시급 지급
@@ -896,6 +942,7 @@ impl Server {
 
     /// 모든 클라이언트에게 현재 상태를 보낸다
     pub fn broadcast(&self) {
+        let ball = self.ball_msg();
         let states: Vec<EntityState> = self
             .world
             .query2::<Transform, Motion>()
@@ -939,6 +986,9 @@ impl Server {
                 &visible,
             ) {
                 self.endpoint.send(*addr, &packet);
+            }
+            if me.zone == OUTDOOR {
+                self.send(*addr, &ball);
             }
         }
     }
@@ -1588,6 +1638,192 @@ mod tests {
             .world
             .resource_mut::<WorldClock>()
             .set(0, hour * 3600.0);
+    }
+
+    #[test]
+    fn fishing_selling_ball_and_festival() {
+        use terrive_shared::play::{self, Ball, FIELD, POND_CENTER, POND_RADIUS};
+        use terrive_shared::protocol::FishState;
+        let store = MemoryStore::new();
+        let (mut server, server_addr) = new_server(&store);
+        let mut client = Endpoint::bind("127.0.0.1:0").unwrap();
+        let (me, account) = join(&mut server, server_addr, &mut client, 3);
+        let map = server.world.resource::<SharedMap>().clone();
+        let stall = map
+            .shops
+            .iter()
+            .position(|s| s.name == "낚시터 매점")
+            .unwrap() as u16;
+        let send = |ep: &mut Endpoint, msg: ClientMsg| ep.send(server_addr, &msg.encode());
+        let cast = |s: &Server| s.clients.values().find(|c| c.id == account).unwrap().cast;
+        let wallet = |s: &Server| {
+            s.clients
+                .values()
+                .find(|c| c.id == account)
+                .unwrap()
+                .wallet
+                .clone()
+        };
+
+        // 매점에서 낚싯대를 산다
+        server
+            .world
+            .insert(me, Transform::at(map.shop(stall).unwrap().position));
+        send(
+            &mut client,
+            ClientMsg::Buy {
+                request: 1,
+                shop: stall,
+                item: items::FISHING_ROD,
+            },
+        );
+        deliver(&mut server);
+        assert_eq!(wallet(&server).count(items::FISHING_ROD), 1);
+
+        // 연못가에서 낚싯대를 드리운다
+        server.world.insert(
+            me,
+            Transform::at(POND_CENTER + Vec3::X * (POND_RADIUS + 1.0)),
+        );
+        send(
+            &mut client,
+            ClientMsg::Input {
+                frames: vec![InputFrame {
+                    action: Action::Fish,
+                    ..frame(1, 0.0, 0.0)
+                }],
+            },
+        );
+        deliver(&mut server);
+        server.tick(TICK_DT);
+        assert_eq!(cast(&server).unwrap().state, FishState::Waiting);
+
+        // 너무 일찍 당기면 놓친다
+        send(&mut client, ClientMsg::Reel { request: 2 });
+        deliver(&mut server);
+        assert!(
+            wallet(&server)
+                .items
+                .iter()
+                .all(|(i, _)| play::FISH.iter().all(|f| f.item != *i))
+        );
+
+        // 물었을 때 당기면 잡는다
+        let now = server.tick;
+        server
+            .clients
+            .values_mut()
+            .find(|c| c.id == account)
+            .unwrap()
+            .cast
+            .as_mut()
+            .unwrap()
+            .bite_tick = now;
+        server.tick(TICK_DT);
+        assert_eq!(cast(&server).unwrap().state, FishState::Bite);
+        send(&mut client, ClientMsg::Reel { request: 3 });
+        deliver(&mut server);
+        let caught: Vec<_> = wallet(&server)
+            .items
+            .iter()
+            .filter(|(i, _)| play::FISH.iter().any(|f| f.item == *i))
+            .copied()
+            .collect();
+        assert_eq!(caught.len(), 1, "물고기 한 마리");
+        assert_eq!(
+            cast(&server).unwrap().state,
+            FishState::Waiting,
+            "계속 낚시한다"
+        );
+
+        // 움직이면 낚시가 끝난다
+        send(
+            &mut client,
+            ClientMsg::Input {
+                frames: vec![frame(2, 1.0, 0.0)],
+            },
+        );
+        deliver(&mut server);
+        server.tick(TICK_DT);
+        assert!(cast(&server).is_none());
+
+        // 매점에서 물고기를 판다
+        let before = wallet(&server).coins;
+        server
+            .world
+            .insert(me, Transform::at(map.shop(stall).unwrap().position));
+        send(
+            &mut client,
+            ClientMsg::Buy {
+                request: 4,
+                shop: stall,
+                item: caught[0].0,
+            },
+        );
+        deliver(&mut server);
+        assert!(wallet(&server).coins > before);
+        assert_eq!(wallet(&server).count(caught[0].0), 0);
+
+        // 공차기: 공 서쪽에서 동쪽을 보고 닿으면 동쪽으로 굴러간다
+        server.ball = Ball::default();
+        let ball = server.ball.position;
+        server.world.insert(
+            me,
+            Transform::at(Vec3::new(ball.x - 0.6, 0.0, ball.z))
+                .with_yaw(std::f32::consts::FRAC_PI_2),
+        );
+        server.tick(TICK_DT);
+        assert!(server.ball.velocity.x > 1.0, "{:?}", server.ball.velocity);
+
+        // 동쪽 골대에 들어가면 서쪽 팀 득점
+        server
+            .world
+            .insert(me, Transform::at(Vec3::new(0.0, 0.0, 0.0)));
+        let mid_z = (FIELD.min_z + FIELD.max_z) / 2.0;
+        server.ball = Ball {
+            position: Vec3::new(FIELD.max_x - 1.0, play::BALL_RADIUS, mid_z),
+            velocity: Vec3::new(10.0, 0.0, 0.0),
+        };
+        for _ in 0..20 {
+            server.tick(TICK_DT);
+        }
+        assert_eq!(server.score, (1, 0));
+
+        // 축제: 저녁에 광장에서 춤추면 코인
+        set_time(&mut server, 19.5);
+        server
+            .world
+            .insert(me, Transform::at(Vec3::new(1.0, 0.0, 1.0)));
+        send(
+            &mut client,
+            ClientMsg::Input {
+                frames: vec![InputFrame {
+                    action: Action::Dance,
+                    ..frame(3, 0.0, 0.0)
+                }],
+            },
+        );
+        deliver(&mut server);
+        server
+            .clients
+            .values_mut()
+            .find(|c| c.id == account)
+            .unwrap()
+            .festival_seconds = 599.0;
+        let before = wallet(&server).coins;
+        server.tick(TICK_DT);
+        assert_eq!(wallet(&server).coins, before + play::FESTIVAL_PAY);
+        // 하루 최대를 넘지 않는다
+        for _ in 0..30 {
+            server
+                .clients
+                .values_mut()
+                .find(|c| c.id == account)
+                .unwrap()
+                .festival_seconds = 599.0;
+            server.tick(TICK_DT);
+        }
+        assert_eq!(wallet(&server).coins, before + play::FESTIVAL_MAX_PER_DAY);
     }
 
     #[test]

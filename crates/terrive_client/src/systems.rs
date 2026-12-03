@@ -106,6 +106,7 @@ pub fn collect_draws(world: &World, zone: ZoneId, out: &mut Vec<Draw>) {
             transform: base * p.local,
             color: p.color,
             outline: p.outline,
+            glow: 0.0,
         }));
     }
     let meshes = world.resource::<Meshes>();
@@ -119,6 +120,8 @@ pub fn collect_draws(world: &World, zone: ZoneId, out: &mut Vec<Draw>) {
             ..Default::default()
         });
         let pose = world.get::<Pose>(e).copied().unwrap_or_default();
-        character::draw(t, look, &anim, &motion, pose, meshes, out);
+        let bite = world.has::<crate::components::FishBite>(e);
+        let stance = character::Stance { pose, bite };
+        character::draw(t, look, &anim, &motion, stance, meshes, out);
     }
 }

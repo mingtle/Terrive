@@ -32,6 +32,8 @@ struct VOut {
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) color: vec3<f32>,
+    /// 스스로 빛나는 정도
+    @location(3) glow: f32,
 };
 
 fn apply_fog(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
@@ -49,6 +51,7 @@ fn vs_main(v: VIn) -> VOut {
     o.world = world.xyz;
     o.normal = normalize((model * vec4<f32>(v.normal, 0.0)).xyz);
     o.color = v.color.rgb;
+    o.glow = v.color.a;
     return o;
 }
 
@@ -72,6 +75,8 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
     let view = normalize(g.camera_pos.xyz - i.world);
     let rim = 1.0 - max(dot(n, view), 0.0);
     c += smoothstep(0.62, 0.78, rim) * 0.22 * g.sun_color.rgb * max(lit, 0.35);
+    // 빛나는 물체: 빛과 상관없이 제 색 (가운데가 더 밝게)
+    c = mix(c, i.color * (1.0 + 0.25 * (1.0 - rim)), i.glow);
 
     return vec4<f32>(apply_fog(c, i.world), 1.0);
 }
@@ -89,6 +94,7 @@ fn vs_outline(v: VIn) -> VOut {
     o.world = world.xyz;
     o.normal = n;
     o.color = v.color.rgb;
+    o.glow = v.color.a;
     return o;
 }
 

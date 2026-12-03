@@ -38,6 +38,15 @@ pub const LAMP: ItemId = 9;
 pub const BOOKSHELF: ItemId = 10;
 pub const SOFA: ItemId = 11;
 pub const BED: ItemId = 12;
+pub const FISHING_ROD: ItemId = 13;
+pub const MINNOW: ItemId = 20;
+pub const CRUCIAN: ItemId = 21;
+pub const CARP: ItemId = 22;
+pub const TROUT: ItemId = 23;
+pub const GOLDEN_CARP: ItemId = 24;
+
+/// 물고기를 쓰면 보여 줄 말
+const RELEASE: &str = "물고기를 연못에 놓아 줬어요. 잘 가!";
 
 /// 가구를 쓰면 보여 줄 말 (집 밖에서)
 const PLACE_AT_HOME: &str = "가구는 내 집에서 쓰면 놓을 수 있어요";
@@ -114,6 +123,42 @@ pub const ITEMS: &[ItemDef] = &[
         name: "침대",
         use_text: PLACE_AT_HOME,
         furniture: place(FurnitureKind::Bed, 1.4, 2.1),
+    },
+    ItemDef {
+        id: FISHING_ROD,
+        name: "낚싯대",
+        use_text: "연못가에서 F를 누르면 낚시를 해요",
+        furniture: None,
+    },
+    ItemDef {
+        id: MINNOW,
+        name: "송사리",
+        use_text: RELEASE,
+        furniture: None,
+    },
+    ItemDef {
+        id: CRUCIAN,
+        name: "붕어",
+        use_text: RELEASE,
+        furniture: None,
+    },
+    ItemDef {
+        id: CARP,
+        name: "잉어",
+        use_text: RELEASE,
+        furniture: None,
+    },
+    ItemDef {
+        id: TROUT,
+        name: "무지개송어",
+        use_text: RELEASE,
+        furniture: None,
+    },
+    ItemDef {
+        id: GOLDEN_CARP,
+        name: "황금 잉어",
+        use_text: RELEASE,
+        furniture: None,
     },
 ];
 

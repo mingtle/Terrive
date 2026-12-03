@@ -97,6 +97,21 @@ pub enum ClientMsg {
         request: u32,
         piece: u32,
     },
+    /// 낚싯대를 당긴다 (물고기가 물었을 때 당기면 잡는다)
+    Reel {
+        request: u32,
+    },
+}
+
+/// 낚시 상태
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FishState {
+    #[default]
+    Idle,
+    /// 기다리는 중
+    Waiting,
+    /// 물었다! 지금 당겨야 한다
+    Bite,
 }
 
 /// 글에서 제어 문자를 빼고, 앞뒤 공백을 지우고, 최대 글자 수로 자른다
@@ -199,6 +214,18 @@ pub enum ServerMsg {
         owner: String,
         pieces: Vec<DecorPiece>,
     },
+    /// 내 낚시 상태
+    Fishing {
+        state: FishState,
+    },
+    /// 운동장 공 (바깥에 있는 사람에게 스냅샷과 함께 보낸다)
+    Ball {
+        tick: u32,
+        position: Vec3,
+        velocity: Vec3,
+        /// (서쪽 팀, 동쪽 팀) 점수
+        score: (u16, u16),
+    },
 }
 
 /// 없는 시각(None)은 이 값으로 보낸다
@@ -237,6 +264,7 @@ fn write_action(w: &mut Writer, a: Action) {
         Action::Clap => w.u8(2),
         Action::Dance => w.u8(3),
         Action::Sit(seat) => w.u8(4).u16(seat),
+        Action::Fish => w.u8(5),
     };
 }
 
@@ -247,6 +275,7 @@ fn read_action(r: &mut Reader) -> Option<Action> {
         2 => Action::Clap,
         3 => Action::Dance,
         4 => Action::Sit(r.u16()?),
+        5 => Action::Fish,
         _ => return None,
     })
 }
@@ -325,6 +354,11 @@ impl ClientMsg {
             ClientMsg::PickUp { request, piece } => {
                 let mut w = header(11);
                 w.u32(*request).u32(*piece);
+                w
+            }
+            ClientMsg::Reel { request } => {
+                let mut w = header(12);
+                w.u32(*request);
                 w
             }
             ClientMsg::WhoIs { ids } => {
@@ -410,6 +444,7 @@ impl ClientMsg {
             }
             9 => ClientMsg::LeaveHome { request: r.u32()? },
             10 => ClientMsg::ListHomes,
+            12 => ClientMsg::Reel { request: r.u32()? },
             11 => ClientMsg::PickUp {
                 request: r.u32()?,
                 piece: r.u32()?,
@@ -519,6 +554,25 @@ impl ServerMsg {
                 for p in pieces {
                     w.u32(p.id).u16(p.item).f32(p.x).f32(p.z).f32(p.yaw);
                 }
+                w
+            }
+            ServerMsg::Fishing { state } => {
+                let mut w = header(11);
+                w.u8(*state as u8);
+                w
+            }
+            ServerMsg::Ball {
+                tick,
+                position,
+                velocity,
+                score,
+            } => {
+                let mut w = header(12);
+                w.u32(*tick)
+                    .vec3(*position)
+                    .vec3(*velocity)
+                    .u16(score.0)
+                    .u16(score.1);
                 w
             }
         };
@@ -644,6 +698,20 @@ impl ServerMsg {
                     pieces,
                 }
             }
+            11 => ServerMsg::Fishing {
+                state: match r.u8()? {
+                    0 => FishState::Idle,
+                    1 => FishState::Waiting,
+                    2 => FishState::Bite,
+                    _ => return None,
+                },
+            },
+            12 => ServerMsg::Ball {
+                tick: r.u32()?,
+                position: r.vec3()?,
+                velocity: r.vec3()?,
+                score: (r.u16()?, r.u16()?),
+            },
             _ => return None,
         };
         r.is_empty().then_some(msg)
@@ -751,6 +819,7 @@ mod tests {
             },
             ClientMsg::LeaveHome { request: 13 },
             ClientMsg::ListHomes,
+            ClientMsg::Reel { request: 15 },
             ClientMsg::PickUp {
                 request: 14,
                 piece: 3,
@@ -806,6 +875,15 @@ mod tests {
             },
             ServerMsg::Homes {
                 entries: vec![(9, "모카".into())],
+            },
+            ServerMsg::Fishing {
+                state: FishState::Bite,
+            },
+            ServerMsg::Ball {
+                tick: 99,
+                position: Vec3::new(1.0, 0.35, -2.0),
+                velocity: Vec3::new(3.0, 0.0, 0.5),
+                score: (2, 5),
             },
             ServerMsg::Decor {
                 zone: 1042,

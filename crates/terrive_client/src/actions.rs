@@ -5,14 +5,19 @@
 //! - 집(F): 주택 문 앞에서 내 집·이웃집 목록을 열고, 집 안 문 앞에서 나간다.
 //!   내 집에서는 가까운 가구를 F로 가방에 집어넣는다 (가구는 가방에서 쓰면 놓인다).
 //!
+//! - 낚시(F): 낚싯대를 갖고 연못가에서 F로 드리우고, 찌가 쏙 들어가면 F로 당긴다.
+//!
 //! 움직이거나 뛰면 동작이 끝나고 창이 닫힌다.
 
 use terrive_core::ecs::World;
 use terrive_platform::Key;
 use terrive_shared::components::{Action, InZone, MoveInput, Pose, Transform};
 use terrive_shared::home::PICKUP_REACH;
+use terrive_shared::items::FISHING_ROD;
 use terrive_shared::map::{SEAT_REACH, SharedMap, horizontal_distance};
+use terrive_shared::play::near_pond;
 use terrive_shared::protocol::ClientMsg;
+use terrive_shared::protocol::FishState;
 
 use crate::components::{LocalPlayer, Remote};
 use crate::home::{HomeView, is_my_home};
@@ -50,6 +55,7 @@ enum Nearby {
     HouseDoor,
     HomeExit,
     Decor(u32),
+    Pond,
     Seat(u16),
     None,
 }
@@ -148,6 +154,8 @@ pub fn player_actions(world: &mut World, dt: f32) {
         Nearby::HomeExit
     } else if let Some(id) = decor_here {
         Nearby::Decor(id)
+    } else if near_pond(zone, position) {
+        Nearby::Pond
     } else if let Some(seat) = free_seat {
         Nearby::Seat(seat)
     } else {
@@ -186,12 +194,22 @@ pub fn player_actions(world: &mut World, dt: f32) {
             Window::Bag
         };
     }
+    let has_rod = world
+        .resource::<WalletView>()
+        .items
+        .iter()
+        .any(|(i, _)| *i == FISHING_ROD);
+    let fish_state = world.resource::<crate::play::FishView>().state;
+    let state = world.resource_mut::<ActionState>();
     let mut list_homes = false;
     if interact {
         if matches!(state.window, Window::Shop(_) | Window::Homes) {
             state.window = Window::None;
         } else if matches!(state.current, Action::Sit(_)) {
             state.set(Action::None);
+        } else if state.current == Action::Fish {
+            // 드리운 낚싯대를 당긴다 (서버가 물었는지 판정)
+            request = Some(Box::new(|request| ClientMsg::Reel { request }));
         } else {
             match nearby {
                 Nearby::Shop(shop) => state.window = Window::Shop(shop),
@@ -209,6 +227,11 @@ pub fn player_actions(world: &mut World, dt: f32) {
                     }));
                 }
                 Nearby::Seat(seat) => state.set(Action::Sit(seat)),
+                Nearby::Pond if has_rod => {
+                    state.window = Window::None;
+                    state.set(Action::Fish);
+                }
+                Nearby::Pond => state.notify("낚싯대가 있어야 해요 (연못가 낚시터 매점)"),
                 Nearby::None => state.notify("가까이에 쓸 수 있는 것이 없어요"),
             }
         }
@@ -232,7 +255,7 @@ pub fn player_actions(world: &mut World, dt: f32) {
 
     match (window, digit) {
         (Window::Shop(shop), Some(n)) => {
-            if let Some(&(item, _)) = map.shop(shop).and_then(|s| s.stock.get(n)) {
+            if let Some((item, _, _)) = map.shop(shop).and_then(|s| s.row(n)) {
                 request = Some(Box::new(move |request| ClientMsg::Buy {
                     request,
                     shop,
@@ -294,8 +317,16 @@ pub fn player_actions(world: &mut World, dt: f32) {
     if matches!(state.current, Action::Wave | Action::Clap) && state.elapsed > SHORT_EMOTE_SECS {
         state.set(Action::None);
     }
+    // 연못에서 멀어지면 (밀리거나 해서) 낚시를 그만둔다
+    if state.current == Action::Fish && nearby != Nearby::Pond {
+        state.set(Action::None);
+    }
     state.prompt = match (state.window, state.current, nearby) {
-        (Window::Shop(_), ..) => Some("숫자 키로 사기 · F 닫기"),
+        (Window::Shop(_), ..) => Some("숫자 키로 사고팔기 · F 닫기"),
+        (_, Action::Fish, _) => Some(match fish_state {
+            FishState::Bite => "F 당기기!",
+            _ => "찌를 보며 기다리는 중 · 움직이면 그만",
+        }),
         (Window::Bag, ..) => Some(if my_home {
             "숫자 키로 쓰기 (가구는 앞에 놓기) · I 닫기"
         } else {
@@ -308,6 +339,7 @@ pub fn player_actions(world: &mut World, dt: f32) {
         (_, _, Nearby::HomeExit) => Some("F 나가기"),
         (_, _, Nearby::Decor(_)) => Some("F 가방에 넣기"),
         (_, _, Nearby::Seat(_)) => Some("F 앉기"),
+        (_, _, Nearby::Pond) => Some("F 낚시"),
         _ => None,
     };
     let action = state.current;

@@ -245,9 +245,35 @@ pub struct Shop {
     pub name: &'static str,
     /// 손님이 서는 곳 (계산대 앞)
     pub position: Vec3,
-    /// (물건, 값)
+    /// 파는 것: (물건, 값)
     pub stock: &'static [(crate::items::ItemId, i64)],
+    /// 사 주는 것: (물건, 쳐 주는 값). 창에서는 파는 것 다음 번호로 나온다.
+    pub buys: &'static [(crate::items::ItemId, i64)],
 }
+
+impl Shop {
+    /// 창의 n번째 줄 (0부터): (물건, 값, 내가 사는지)
+    pub fn row(&self, n: usize) -> Option<(crate::items::ItemId, i64, bool)> {
+        match self.stock.get(n) {
+            Some(&(item, price)) => Some((item, price, true)),
+            None => self
+                .buys
+                .get(n - self.stock.len())
+                .map(|&(item, price)| (item, price, false)),
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        self.stock.len() + self.buys.len()
+    }
+}
+
+/// 낚시터 매점 가판대 (연못 북서쪽 둑)
+pub const FISHING_STALL: Vec3 = Vec3::new(
+    crate::play::POND_CENTER.x - crate::play::POND_RADIUS - 2.0,
+    0.0,
+    crate::play::POND_CENTER.z - crate::play::POND_RADIUS + 1.0,
+);
 
 /// 이 거리(m) 안에서만 가게를 쓸 수 있다
 pub const SHOP_REACH: f32 = 2.5;
@@ -287,8 +313,8 @@ fn rotate_local(origin: Vec3, yaw: f32, x: f32, z: f32) -> Vec3 {
 
 fn shops_of(buildings: &[Building], furniture: &[Furniture]) -> Vec<Shop> {
     use crate::items::{
-        BED, BOOKSHELF, CHAIR, COFFEE, COOKIE, FLOWERS, LAMP, POTTED_PLANT, RUG, SANDWICH, SOFA,
-        TABLE,
+        BED, BOOKSHELF, CARP, CHAIR, COFFEE, COOKIE, CRUCIAN, FISHING_ROD, FLOWERS, GOLDEN_CARP,
+        LAMP, MINNOW, POTTED_PLANT, RUG, SANDWICH, SOFA, TABLE, TROUT,
     };
     let mut shops = Vec::new();
     // 사무실 계산대: 카페 (계산대 앞 남쪽에 선다)
@@ -301,6 +327,7 @@ fn shops_of(buildings: &[Building], furniture: &[Furniture]) -> Vec<Shop> {
             name: "사무실 카페",
             position: Vec3::new(f.position.x, 0.0, f.position.z - f.depth / 2.0 - 0.6),
             stock: &[(COFFEE, 150), (SANDWICH, 300), (COOKIE, 80)],
+            buys: &[],
         });
     }
     // 마을 가게 건물: 문 앞에서 파는 생활용품점 (꽃, 가구)
@@ -320,8 +347,23 @@ fn shops_of(buildings: &[Building], furniture: &[Furniture]) -> Vec<Shop> {
                 (SOFA, 1200),
                 (BED, 1500),
             ],
+            buys: &[],
         });
     }
+    // 연못가 낚시터 매점: 낚싯대를 팔고 물고기를 사 준다
+    shops.push(Shop {
+        zone: OUTDOOR,
+        name: "낚시터 매점",
+        position: FISHING_STALL + Vec3::new(0.0, 0.0, -1.3),
+        stock: &[(FISHING_ROD, 300)],
+        buys: &[
+            (MINNOW, 20),
+            (CRUCIAN, 60),
+            (CARP, 150),
+            (TROUT, 200),
+            (GOLDEN_CARP, 1000),
+        ],
+    });
     shops
 }
 
@@ -485,11 +527,22 @@ impl WorldMap {
             },
         ];
 
-        // 나무·바위는 건물과 길을 피해 놓는다
+        // 나무·바위는 건물·길·연못·운동장·광장을 피해 놓는다
+        let pond = crate::play::POND_CENTER;
+        let pond_r = crate::play::POND_RADIUS + crate::play::FISH_REACH + 2.0;
         let keep_out: Vec<Rect> = buildings
             .iter()
             .map(|b| b.footprint.grow(3.0))
             .chain(roads.iter().map(|r| r.grow(1.5)))
+            .chain([
+                Rect::new(
+                    pond.x - pond_r - 3.0,
+                    pond.z - pond_r,
+                    pond.x + pond_r,
+                    pond.z + pond_r,
+                ),
+                crate::play::FIELD.grow(3.0),
+            ])
             .collect();
         let props: Vec<Prop> = worldgen::generate(worldgen::WORLD_SEED)
             .into_iter()
@@ -507,6 +560,11 @@ impl WorldMap {
             .filter_map(|p| Some((p.position, p.collider_radius()?)))
             .collect();
         outdoor.boxes = buildings.iter().map(|b| b.footprint).collect();
+        // 연못과 매점 가판대에는 들어갈 수 없다
+        outdoor.circles.push((pond, crate::play::POND_RADIUS));
+        outdoor
+            .boxes
+            .push(Rect::centered(FISHING_STALL.x, FISHING_STALL.z, 2.0, 1.2));
 
         let (mut office, furniture) = office_interior();
         office.name = "회사";
@@ -662,14 +720,22 @@ mod tests {
     #[test]
     fn shops_are_reachable_and_sell_known_items() {
         let map = WorldMap::build();
-        assert_eq!(map.shops.len(), 2);
+        assert_eq!(map.shops.len(), 3);
         for (i, shop) in map.shops.iter().enumerate() {
             assert_eq!(map.nearest_shop(shop.zone, shop.position), Some(i as u16));
             assert!(
                 shop.stock
                     .iter()
+                    .chain(shop.buys)
                     .all(|(item, price)| crate::items::item(*item).is_some() && *price > 0)
             );
+            assert!(shop.rows() <= 9, "숫자 키 1~9로 고를 수 있어야 한다");
+            // 사 주는 값은 파는 값보다 싸다 (사고 되팔아 돈을 벌 수 없다)
+            for (item, sell) in shop.buys {
+                if let Some((_, buy)) = shop.stock.iter().find(|(i, _)| i == item) {
+                    assert!(sell < buy);
+                }
+            }
             // 손님이 서는 곳은 걸어갈 수 있는 곳이어야 한다
             let zone = map.zone(shop.zone).unwrap();
             assert!(

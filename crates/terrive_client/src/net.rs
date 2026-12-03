@@ -266,6 +266,17 @@ pub fn net_receive(world: &mut World, dt: f32) {
                     clean_text(&owner, MAX_NAME_CHARS),
                     pieces,
                 ),
+                ServerMsg::Fishing { state } => {
+                    world.resource_mut::<crate::play::FishView>().state = state;
+                }
+                ServerMsg::Ball {
+                    position,
+                    velocity,
+                    score,
+                    ..
+                } => world
+                    .resource_mut::<crate::play::BallView>()
+                    .receive(position, velocity, score),
                 ServerMsg::Notice { text } => {
                     if let Some(actions) = world.try_resource_mut::<ActionState>() {
                         actions.notify(text);

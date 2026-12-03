@@ -56,7 +56,7 @@ const SAMPLE_DECOR: [(u16, f32, f32, f32); 8] = [
     (items::CHAIR, 1.25, 1.0, -PI / 2.0),
 ];
 
-const SHOTS: [Shot; 12] = [
+const SHOTS: [Shot; 15] = [
     Shot {
         name: "1_morning_town",
         zone: OUTDOOR,
@@ -177,10 +177,40 @@ const SHOTS: [Shot; 12] = [
         distance: 15.0,
         weather: None,
     },
+    Shot {
+        name: "13_fishing",
+        zone: OUTDOOR,
+        hour: 9.5,
+        focus: (31.0, 17.0),
+        yaw: -2.3,
+        pitch: 0.5,
+        distance: 13.0,
+        weather: None,
+    },
+    Shot {
+        name: "14_soccer",
+        zone: OUTDOOR,
+        hour: 16.5,
+        focus: (-36.0, 20.0),
+        yaw: 0.2,
+        pitch: 0.55,
+        distance: 20.0,
+        weather: None,
+    },
+    Shot {
+        name: "15_festival",
+        zone: OUTDOOR,
+        hour: 20.0,
+        focus: (0.0, 0.0),
+        yaw: 0.5,
+        pitch: 0.45,
+        distance: 19.0,
+        weather: None,
+    },
 ];
 
 /// 인물별 자세. 앉는 사람은 지도의 자리 번호에 앉힌다 (자리 위치·방향을 따른다).
-const POSES: [(Pose, Option<u16>); 14] = [
+const POSES: [(Pose, Option<u16>); 19] = [
     (Pose::Wave, None),
     (Pose::Clap, None),
     (Pose::Stand, None),
@@ -195,10 +225,15 @@ const POSES: [(Pose, Option<u16>); 14] = [
     (Pose::Sit, Some(14)),
     (Pose::Sit, Some(12)),
     (Pose::Sit, Some(13)),
+    (Pose::Fish, None),
+    (Pose::Fish, None),
+    (Pose::Stand, None),
+    (Pose::Stand, None),
+    (Pose::Clap, None),
 ];
 
 /// 이름표에 쓸 이름 (PEOPLE 순서)
-const NAMES: [&str; 14] = [
+const NAMES: [&str; 19] = [
     "민트",
     "하늘",
     "도토리",
@@ -213,6 +248,11 @@ const NAMES: [&str; 14] = [
     "나비",
     "보리",
     "솔",
+    "윤슬",
+    "단비",
+    "하람",
+    "노을",
+    "보라",
 ];
 
 /// 말풍선: (PEOPLE 번호, 말)
@@ -224,7 +264,7 @@ const SAYINGS: [(usize, &str); 4] = [
 ];
 
 /// 장면 속 인물: (구역, x, z, 바라보는 방향, 생김새 번호, 걷는 중인지)
-const PEOPLE: [(ZoneId, f32, f32, f32, u8, bool); 14] = [
+const PEOPLE: [(ZoneId, f32, f32, f32, u8, bool); 19] = [
     (OUTDOOR, 0.0, 0.0, 0.2, 0, false),
     (OUTDOOR, -2.2, -1.0, 0.6, 1, false),
     (OUTDOOR, 1.4, -6.0, 3.1, 2, true),
@@ -240,6 +280,12 @@ const PEOPLE: [(ZoneId, f32, f32, f32, u8, bool); 14] = [
     (OFFICE, 0.0, 2.0, PI, 0, true),
     (OFFICE, -1.3, -4.4, PI, 6, false),
     (OFFICE, 1.3, -4.4, PI, 7, false),
+    // 연못가 낚시, 운동장 공차기
+    (OUTDOOR, 29.0, 22.0, PI / 2.0, 2, false),
+    (OUTDOOR, 36.0, 15.0, 0.0, 4, false),
+    (OUTDOOR, -35.4, 20.2, PI / 2.0, 5, true),
+    (OUTDOOR, -31.0, 22.5, -PI / 2.0 - 0.3, 3, true),
+    (OUTDOOR, -40.0, 18.0, PI / 2.0, 7, false),
 ];
 
 pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -251,6 +297,9 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut world = World::new();
     world.insert_resource(meshes);
+    let mut ball = crate::play::BallView::default();
+    ball.score = (2, 1);
+    world.insert_resource(ball);
     world.insert_resource(terrive_shared::new_world_clock());
     world.insert_resource::<terrive_shared::map::SharedMap>(map.clone());
     scenery::spawn(&mut world, &map, &meshes);
@@ -279,6 +328,19 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         ));
         world.insert(e, pose);
         people.push(e);
+    }
+    // 첫 번째 낚시꾼의 찌에 물고기가 물었다
+    world.insert(people[14], crate::components::FishBite);
+    // 공은 차는 사람 바로 앞에
+    let balls: Vec<_> = world
+        .query::<crate::components::BallMarker>()
+        .map(|(e, _)| e)
+        .collect();
+    for b in balls {
+        world.insert(
+            b,
+            Transform::at(Vec3::new(-34.7, terrive_shared::play::BALL_RADIUS, 20.3)),
+        );
     }
     let mut chat = ChatState::default();
     chat.add_line("하늘", "오늘 점심 뭐 먹을까요?", false);
@@ -340,7 +402,11 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut overlay = Overlay::default();
     for shot in &SHOTS {
         // 화면 정보의 "나": 바깥에서는 민트, 사무실에서는 회의 자리의 보리
-        let me = if shot.zone == OUTDOOR || is_home(shot.zone) {
+        let me = if shot.name == "13_fishing" {
+            people[14]
+        } else if shot.name == "14_soccer" {
+            people[16]
+        } else if shot.zone == OUTDOOR || is_home(shot.zone) {
             people[0]
         } else {
             people[12]
@@ -358,7 +424,16 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             world.insert(me, Transform::at(Vec3::new(1.6, 0.0, 2.4)).with_yaw(-2.4));
             world.insert(me, InZone(shot.zone));
         }
+        let festival = shot.name == "15_festival";
+        if festival {
+            for &p in &people[..7] {
+                world.insert(p, Pose::Dance);
+            }
+        }
         systems::collect_draws(&world, shot.zone, &mut draws);
+        if festival {
+            scenery::festival_draws(&meshes, 1.3, &mut draws);
+        }
         world.insert(me, saved.0);
         world.insert(me, saved.1);
         let mut clock = WorldClock::new(shot.hour, 0.0);
@@ -391,6 +466,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 map.zone(shot.zone).map_or("", |z| z.name)
             },
             weather: kind.name(),
+            play: crate::play::status_lines(&world, shot.zone, shot.hour),
             day: 0,
             hour: shot.hour,
             work: hud::work_line(&work, shot.hour),

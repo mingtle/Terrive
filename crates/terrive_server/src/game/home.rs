@@ -22,7 +22,7 @@ use super::Server;
 const SLACK: f32 = 0.5;
 
 impl Server {
-    fn notice(&self, to: SocketAddr, text: impl Into<String>) {
+    pub(super) fn notice(&self, to: SocketAddr, text: impl Into<String>) {
         self.send(to, &ServerMsg::Notice { text: text.into() });
     }
 

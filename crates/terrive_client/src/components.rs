@@ -107,3 +107,11 @@ pub const BUBBLE_SECS: f32 = 6.0;
 /// 집에 놓인 가구 (그 집 안에서의 번호)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decor(pub u32);
+
+/// 내 낚싯대에 물고기가 물었다 (찌가 들어간다)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FishBite;
+
+/// 운동장 공 엔티티 표시
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BallMarker;

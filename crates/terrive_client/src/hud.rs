@@ -34,6 +34,8 @@ pub struct Status<'a> {
     /// 근무 상태 (오프라인이면 None)
     pub work: Option<String>,
     pub network: &'a str,
+    /// 놀이 소식 (축제 중, 운동장 점수 등). 줄마다 하나.
+    pub play: Vec<String>,
 }
 
 /// 서버가 알려 준 오늘 근무 기록
@@ -145,6 +147,22 @@ pub fn build(
         tag.pivot = (0.5, 1.0);
         out.texts.push(tag);
 
+        // 낚시: 물고기가 물면 머리 위에 느낌표
+        if world.has::<crate::components::FishBite>(e) {
+            let mut mark = Text::new(
+                "!",
+                Anchor::World {
+                    position: head,
+                    lift: 26.0,
+                },
+                44.0,
+                [1.0, 0.82, 0.15, 1.0],
+            );
+            mark.outline = Some(INK);
+            mark.pivot = (0.5, 1.0);
+            out.texts.push(mark);
+        }
+
         if let Some(b) = world.get::<ChatBubble>(e) {
             let mut bubble = Text::new(
                 b.text.clone(),
@@ -187,6 +205,11 @@ pub fn build(
     }
     if let Some(n) = meeting_size(world) {
         line.push_str(&format!("\n회의 중 · {n}명"));
+        lines += 1.0;
+    }
+    for play in &status.play {
+        line.push('\n');
+        line.push_str(play);
         lines += 1.0;
     }
     out.panels.push(Panel {
@@ -234,21 +257,20 @@ pub fn build(
     let lines: Option<(String, Vec<String>)> = match actions.window {
         Window::None => None,
         Window::Shop(i) => world.resource::<SharedMap>().shop(i).map(|shop| {
-            let rows = shop
-                .stock
-                .iter()
-                .enumerate()
-                .map(|(n, (item, price))| {
-                    let name = items::item(*item).map_or("?", |d| d.name);
+            let rows = (0..shop.rows())
+                .filter_map(|n| shop.row(n).map(|r| (n, r)))
+                .map(|(n, (item, price, buying))| {
+                    let name = items::item(item).map_or("?", |d| d.name);
                     let have = wallet
                         .items
                         .iter()
-                        .find(|(i, _)| i == item)
+                        .find(|(i, _)| *i == item)
                         .map_or(0, |(_, c)| *c);
+                    let verb = if buying { "사기" } else { "팔기" };
                     format!(
-                        "{}. {name}  {}코인  (가진 것 {have})",
+                        "{}. {verb} {name}  {}코인  (가진 것 {have})",
                         n + 1,
-                        format_coins(*price)
+                        format_coins(price)
                     )
                 })
                 .collect();

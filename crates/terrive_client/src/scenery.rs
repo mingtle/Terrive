@@ -7,10 +7,12 @@ use terrive_core::ecs::World;
 use terrive_math::{Mat4, Vec3};
 use terrive_render::{MeshId, Rgb};
 use terrive_shared::components::{InZone, Transform};
+use terrive_shared::map::FISHING_STALL;
 use terrive_shared::map::{
     Building, BuildingKind, Furniture, FurnitureKind, HOME, INTERIOR_WALL_HEIGHT, OFFICE, OUTDOOR,
     WorldMap, ZoneId, ZoneKind,
 };
+use terrive_shared::play::{FIELD, GOAL_WIDTH, POND_CENTER, POND_RADIUS};
 use terrive_shared::worldgen::{Prop, PropKind};
 
 use crate::Meshes;
@@ -61,6 +63,7 @@ const MONITOR: Rgb = [0.16, 0.17, 0.22];
 const SCREEN: Rgb = [0.55, 0.85, 1.00];
 const CHAIRS: [Rgb; 3] = [[0.30, 0.55, 0.90], [0.95, 0.55, 0.35], [0.40, 0.75, 0.50]];
 const POT: Rgb = [0.80, 0.45, 0.30];
+const EYE_DARK: Rgb = [0.12, 0.12, 0.15];
 const SOFA: Rgb = [0.55, 0.45, 0.80];
 const COUNTER: Rgb = [0.60, 0.42, 0.30];
 const HOME_FLOOR: Rgb = [0.80, 0.62, 0.44];
@@ -76,6 +79,21 @@ const BOOKS: [Rgb; 4] = [
 ];
 const BEDDING: Rgb = [0.65, 0.80, 0.98];
 const PILLOW: Rgb = [1.0, 1.0, 1.0];
+const WATER: Rgb = [0.30, 0.62, 0.92];
+const WATER_DEEP: Rgb = [0.20, 0.48, 0.85];
+const SAND: Rgb = [0.90, 0.82, 0.62];
+const REED: Rgb = [0.45, 0.62, 0.25];
+const AWNING: [Rgb; 2] = [[0.95, 0.40, 0.35], [1.0, 1.0, 1.0]];
+const PITCH: Rgb = [0.42, 0.74, 0.30];
+const LINE_WHITE: Rgb = [0.97, 0.97, 0.95];
+const GOAL_POST: Rgb = [0.98, 0.98, 0.98];
+const LANTERNS: [Rgb; 4] = [
+    [1.00, 0.45, 0.45],
+    [1.00, 0.82, 0.35],
+    [0.55, 0.85, 1.00],
+    [0.80, 0.60, 1.00],
+];
+const POLE: Rgb = [0.40, 0.30, 0.25];
 
 fn part(mesh: MeshId, pos: Vec3, scale: Vec3, color: Rgb, outline: bool) -> Part {
     Part {
@@ -83,6 +101,246 @@ fn part(mesh: MeshId, pos: Vec3, scale: Vec3, color: Rgb, outline: bool) -> Part
         local: Mat4::from_trs(pos, 0.0, scale),
         color,
         outline,
+    }
+}
+
+/// 연못: 모래 둑, 물, 가운데 더 깊은 물, 갈대
+fn pond_parts(meshes: &Meshes) -> Vec<Part> {
+    let r = POND_RADIUS;
+    let mut parts = vec![
+        part(
+            meshes.sphere,
+            Vec3::Y * -0.02,
+            Vec3::new((r + 0.8) * 2.0, 0.1, (r + 0.8) * 2.0),
+            SAND,
+            false,
+        ),
+        part(
+            meshes.sphere,
+            Vec3::Y * 0.0,
+            Vec3::new(r * 2.0, 0.12, r * 2.0),
+            WATER,
+            false,
+        ),
+        part(
+            meshes.sphere,
+            Vec3::Y * 0.01,
+            Vec3::new(r * 1.1, 0.12, r * 1.1),
+            WATER_DEEP,
+            false,
+        ),
+    ];
+    for i in 0..9 {
+        let a = i as f32 * 0.7 + 2.2;
+        let at = Vec3::new(a.cos() * (r + 0.3), 0.45, a.sin() * (r + 0.3));
+        if i % 3 == 1 {
+            continue;
+        }
+        for k in 0..3 {
+            parts.push(part(
+                meshes.cube,
+                at + Vec3::new(k as f32 * 0.15 - 0.15, k as f32 * 0.08, 0.0),
+                Vec3::new(0.06, 0.9 + k as f32 * 0.15, 0.06),
+                REED,
+                true,
+            ));
+        }
+    }
+    parts
+}
+
+/// 낚시터 매점 가판대: 계산대와 줄무늬 차양
+fn stall_parts(meshes: &Meshes) -> Vec<Part> {
+    let mut parts = vec![
+        part(
+            meshes.cube,
+            Vec3::Y * 0.5,
+            Vec3::new(2.0, 1.0, 1.2),
+            COUNTER,
+            true,
+        ),
+        part(
+            meshes.cube,
+            Vec3::new(-0.9, 1.2, -0.5),
+            Vec3::new(0.1, 2.4, 0.1),
+            POLE,
+            true,
+        ),
+        part(
+            meshes.cube,
+            Vec3::new(0.9, 1.2, -0.5),
+            Vec3::new(0.1, 2.4, 0.1),
+            POLE,
+            true,
+        ),
+    ];
+    for i in 0..5 {
+        parts.push(part(
+            meshes.cube,
+            Vec3::new(-0.8 + i as f32 * 0.4, 2.35, -0.2),
+            Vec3::new(0.4, 0.1, 1.6),
+            AWNING[i % 2],
+            true,
+        ));
+    }
+    // 나무 상자 위 물고기 모형
+    parts.push(part(
+        meshes.sphere,
+        Vec3::new(0.3, 1.1, 0.0),
+        Vec3::new(0.5, 0.18, 0.2),
+        WATER_DEEP,
+        true,
+    ));
+    parts
+}
+
+/// 운동장: 잔디, 흰 선, 양쪽 골대
+fn field_parts(meshes: &Meshes) -> Vec<Part> {
+    let (w, d) = (FIELD.width(), FIELD.depth());
+    let line = 0.12;
+    let mut parts = vec![
+        part(
+            meshes.quad,
+            Vec3::Y * 0.015,
+            Vec3::new(w, 1.0, d),
+            PITCH,
+            false,
+        ),
+        // 테두리와 가운데 선
+        part(
+            meshes.quad,
+            Vec3::new(0.0, 0.02, -d / 2.0),
+            Vec3::new(w, 1.0, line),
+            LINE_WHITE,
+            false,
+        ),
+        part(
+            meshes.quad,
+            Vec3::new(0.0, 0.02, d / 2.0),
+            Vec3::new(w, 1.0, line),
+            LINE_WHITE,
+            false,
+        ),
+        part(
+            meshes.quad,
+            Vec3::new(-w / 2.0, 0.02, 0.0),
+            Vec3::new(line, 1.0, d),
+            LINE_WHITE,
+            false,
+        ),
+        part(
+            meshes.quad,
+            Vec3::new(w / 2.0, 0.02, 0.0),
+            Vec3::new(line, 1.0, d),
+            LINE_WHITE,
+            false,
+        ),
+        part(
+            meshes.quad,
+            Vec3::new(0.0, 0.02, 0.0),
+            Vec3::new(line, 1.0, d),
+            LINE_WHITE,
+            false,
+        ),
+        part(
+            meshes.sphere,
+            Vec3::Y * 0.0,
+            Vec3::new(3.0, 0.05, 3.0),
+            LINE_WHITE,
+            false,
+        ),
+        part(
+            meshes.sphere,
+            Vec3::Y * 0.005,
+            Vec3::new(2.7, 0.06, 2.7),
+            PITCH,
+            false,
+        ),
+    ];
+    let g = GOAL_WIDTH / 2.0;
+    for side in [-1.0f32, 1.0] {
+        let x = side * (w / 2.0 + 0.3);
+        for z in [-g, g] {
+            parts.push(part(
+                meshes.cube,
+                Vec3::new(x, 0.75, z),
+                Vec3::new(0.12, 1.5, 0.12),
+                GOAL_POST,
+                true,
+            ));
+        }
+        parts.push(part(
+            meshes.cube,
+            Vec3::new(x, 1.5, 0.0),
+            Vec3::new(0.12, 0.12, GOAL_WIDTH + 0.12),
+            GOAL_POST,
+            true,
+        ));
+    }
+    parts
+}
+
+/// 축구공: 흰 공에 검은 점
+fn ball_parts(meshes: &Meshes) -> Vec<Part> {
+    let r = terrive_shared::play::BALL_RADIUS;
+    let mut parts = vec![part(
+        meshes.sphere,
+        Vec3::ZERO,
+        Vec3::splat(r * 2.0),
+        LINE_WHITE,
+        true,
+    )];
+    for (x, y, z) in [
+        (1.0, 0.3, 0.0),
+        (-0.6, 0.5, 0.6),
+        (0.0, -0.2, -1.0),
+        (-0.5, 0.8, -0.4),
+    ] {
+        let n = Vec3::new(x, y, z).normalize();
+        parts.push(part(
+            meshes.sphere,
+            n * (r * 0.92),
+            Vec3::splat(r * 0.55),
+            EYE_DARK,
+            false,
+        ));
+    }
+    parts
+}
+
+/// 저녁 축제 장식: 광장 둘레의 기둥과 등불 (축제 시간에만 그린다)
+pub fn festival_draws(meshes: &Meshes, time: f32, out: &mut Vec<terrive_render::Draw>) {
+    use terrive_shared::play::{PLAZA_CENTER, PLAZA_RADIUS};
+    let count = 10;
+    let mut tops = Vec::new();
+    for i in 0..count {
+        let a = i as f32 / count as f32 * std::f32::consts::TAU + 0.3;
+        let at = PLAZA_CENTER + Vec3::new(a.cos(), 0.0, a.sin()) * PLAZA_RADIUS;
+        out.push(terrive_render::Draw {
+            mesh: meshes.cube,
+            transform: Mat4::from_trs(at + Vec3::Y * 1.6, 0.0, Vec3::new(0.12, 3.2, 0.12)),
+            color: POLE,
+            outline: true,
+            glow: 0.0,
+        });
+        tops.push(at + Vec3::Y * 3.1);
+    }
+    // 기둥 사이에 줄을 걸고 등불을 단다 (살랑살랑)
+    for i in 0..count {
+        let (a, b) = (tops[i], tops[(i + 1) % count]);
+        for k in 1..4 {
+            let f = k as f32 / 4.0;
+            let sag = (f * std::f32::consts::PI).sin() * 0.5;
+            let swing = (time * 1.5 + (i * 4 + k) as f32).sin() * 0.05;
+            let p = a.lerp(b, f) - Vec3::Y * (sag + 0.25) + Vec3::X * swing;
+            out.push(terrive_render::Draw {
+                mesh: meshes.sphere,
+                transform: Mat4::from_trs(p, 0.0, Vec3::new(0.38, 0.45, 0.38)),
+                color: LANTERNS[(i + k) % LANTERNS.len()],
+                outline: true,
+                glow: 0.9,
+            });
+        }
     }
 }
 
@@ -159,6 +417,34 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
             building_parts(b, meshes),
         );
     }
+
+    spawn_model(
+        world,
+        OUTDOOR,
+        Transform::at(POND_CENTER),
+        pond_parts(meshes),
+    );
+    spawn_model(
+        world,
+        OUTDOOR,
+        Transform::at(FISHING_STALL),
+        stall_parts(meshes),
+    );
+    spawn_model(
+        world,
+        OUTDOOR,
+        Transform::at(FIELD.center()),
+        field_parts(meshes),
+    );
+    // 공은 서버(또는 오프라인이면 내 컴퓨터)가 움직인다
+    world.spawn_with((
+        Transform::at(terrive_shared::play::Ball::default().position),
+        Model {
+            parts: ball_parts(meshes),
+        },
+        InZone(OUTDOOR),
+        crate::components::BallMarker,
+    ));
 
     // 실내: 바닥, 낮은 벽, 가구. 집(HOME 틀)은 사람마다 따로지만 방 모양은 하나만 만든다.
     for zone in map.zones.iter().filter(|z| z.kind == ZoneKind::Indoor) {

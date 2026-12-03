@@ -1,5 +1,5 @@
 //! 2등신 캐릭터 조립: 몸통, 머리, 모자, 눈, 팔, 다리, 발밑 그림자.
-//! 자세(Pose)에 따라 손 흔들기, 박수, 춤, 앉기를 그린다.
+//! 자세(Pose)에 따라 손 흔들기, 박수, 춤, 앉기, 낚시를 그린다.
 
 use terrive_math::{Mat4, Vec3};
 use terrive_render::{Draw, Rgb};
@@ -10,20 +10,35 @@ use crate::Meshes;
 use crate::components::{CharacterLook, WalkAnim};
 
 const EYE: Rgb = [0.08, 0.06, 0.10];
+const ROD: Rgb = [0.55, 0.36, 0.20];
+const LINE: Rgb = [0.92, 0.92, 0.95];
+const BOBBER: Rgb = [0.95, 0.25, 0.25];
+/// 낚싯대 길이와 들어 올린 각도
+const ROD_LENGTH: f32 = 2.4;
+const ROD_ANGLE: f32 = 0.6;
 const SHADOW_BLOB: Rgb = [0.20, 0.38, 0.16];
 /// 어깨 위치 (몸 기준)
 const SHOULDER_X: f32 = 0.36;
 const SHOULDER_Y: f32 = 0.88;
+
+/// 그릴 자세와 그에 딸린 표시
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stance {
+    pub pose: Pose,
+    /// 낚시 중 물고기가 물었다 (찌가 들어간다)
+    pub bite: bool,
+}
 
 pub fn draw(
     t: &Transform,
     look: &CharacterLook,
     anim: &WalkAnim,
     motion: &Motion,
-    pose: Pose,
+    stance: Stance,
     meshes: &Meshes,
     out: &mut Vec<Draw>,
 ) {
+    let Stance { pose, bite } = stance;
     let time = anim.clock;
     let sitting = pose == Pose::Sit;
     // 춤: 몸을 좌우로 비틀며 통통 튄다
@@ -53,6 +68,7 @@ pub fn draw(
             transform,
             color,
             outline,
+            glow: 0.0,
         })
     };
 
@@ -137,6 +153,48 @@ pub fn draw(
         add(meshes.sphere, hand, look.skin, true);
     }
 
+    if pose == Pose::Fish {
+        // 두 손 앞에서 낚싯대를 비스듬히 들고, 끝에서 줄이 물 위 찌까지 내려온다
+        let grip = Vec3::new(0.0, 0.62 + bob, 0.42);
+        let dir = Vec3::new(0.0, ROD_ANGLE.sin(), ROD_ANGLE.cos());
+        let rod = base
+            * Mat4::from_translation(grip)
+            * Mat4::from_rotation_x(-ROD_ANGLE)
+            * Mat4::from_trs(
+                Vec3::new(0.0, 0.0, ROD_LENGTH / 2.0),
+                0.0,
+                Vec3::new(0.05, 0.05, ROD_LENGTH),
+            );
+        add(meshes.cube, rod, ROD, true);
+        let tip = grip + dir * ROD_LENGTH;
+        // 찌: 평소엔 살랑, 물면 쏙 들어갔다 나온다
+        let float = if bite {
+            -0.12 + (time * 18.0).sin() * 0.06
+        } else {
+            (time * 2.0).sin() * 0.03
+        };
+        let water = -t.position.y + 0.04;
+        let bobber = Vec3::new(0.0, water + float, tip.z + 0.4);
+        let mid = (tip + bobber) * 0.5;
+        let span = tip - bobber;
+        let len = span.length();
+        let tilt = (span.z / len).asin();
+        add(
+            meshes.cube,
+            base * Mat4::from_translation(mid)
+                * Mat4::from_rotation_x(tilt)
+                * Mat4::from_scale(Vec3::new(0.012, len, 0.012)),
+            LINE,
+            false,
+        );
+        add(
+            meshes.sphere,
+            local(bobber, Vec3::splat(0.16)),
+            BOBBER,
+            true,
+        );
+    }
+
     add(
         meshes.sphere,
         local(Vec3::new(0.0, 1.45 + bob, back), Vec3::splat(0.95)),
@@ -180,5 +238,7 @@ fn arm_angles(pose: Pose, side: f32, time: f32, walk_swing: f32) -> (f32, f32) {
         Pose::Dance => (2.0 + (time * 6.0 + side * 1.6).sin() * 0.6, 0.0),
         // 앉으면 무릎 위에 손
         Pose::Sit => (0.1, -0.7),
+        // 두 손으로 낚싯대를 앞에 쥔다
+        Pose::Fish => (0.05, -1.05),
     }
 }

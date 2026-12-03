@@ -87,6 +87,7 @@ pub fn particles(w: &WeatherNow, center: Vec3, seconds: f64, meshes: &Meshes, ou
                 * Mat4::from_scale(Vec3::new(0.025, 0.55, 0.025)),
             color: RAIN,
             outline: false,
+            glow: 0.3,
         });
     }
     let flakes = (MAX_FLAKES as f32 * w.snow) as u32;
@@ -103,6 +104,7 @@ pub fn particles(w: &WeatherNow, center: Vec3, seconds: f64, meshes: &Meshes, ou
             transform: Mat4::from_translation(position) * Mat4::from_scale(Vec3::splat(0.09)),
             color: SNOW,
             outline: false,
+            glow: 0.5,
         });
     }
 }

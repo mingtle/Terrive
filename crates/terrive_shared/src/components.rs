@@ -85,6 +85,8 @@ pub enum Action {
     Dance,
     /// 지도의 앉을 자리 번호 (WorldMap::seats)
     Sit(u16),
+    /// 낚싯대를 드리우고 있다 (연못가에서만 물고기가 문다)
+    Fish,
 }
 
 /// 보이는 자세 (다른 사람에게 전달되는 동작 종류)
@@ -96,6 +98,7 @@ pub enum Pose {
     Clap,
     Dance,
     Sit,
+    Fish,
 }
 
 impl Action {
@@ -106,6 +109,7 @@ impl Action {
             Action::Clap => Pose::Clap,
             Action::Dance => Pose::Dance,
             Action::Sit(_) => Pose::Sit,
+            Action::Fish => Pose::Fish,
         }
     }
 }
@@ -122,6 +126,7 @@ impl Pose {
             2 => Pose::Clap,
             3 => Pose::Dance,
             4 => Pose::Sit,
+            5 => Pose::Fish,
             _ => return None,
         })
     }

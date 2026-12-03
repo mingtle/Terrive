@@ -10,6 +10,7 @@ mod identity;
 mod input;
 mod local;
 mod net;
+mod play;
 mod scenery;
 mod screenshot;
 mod systems;
@@ -32,7 +33,7 @@ use net::{NetClient, NetState};
 
 /// T를 누르고 있으면 시간이 이만큼 빨리 흐른다 (오프라인일 때만)
 const FAST_TIME: f64 = 40.0;
-const CONTROLS: &str = "WASD 이동 · Shift 달리기 · Space 점프 · 우클릭 드래그 시점 · Enter 채팅 · 1 손 흔들기 · 2 박수 · 3 춤 · F 앉기/가게/집 · I 가방";
+const CONTROLS: &str = "WASD 이동 · Shift 달리기 · Space 점프 · 우클릭 드래그 시점 · Enter 채팅 · 1 손 흔들기 · 2 박수 · 3 춤 · F 앉기/가게/집/낚시 · I 가방";
 
 /// 한글 글꼴 (Noto Sans KR, SIL OFL 1.1 — assets/fonts/OFL.txt)
 pub const FONT: &[u8] = include_bytes!("../../../assets/fonts/NotoSansKR-VF.ttf");
@@ -130,6 +131,8 @@ impl Client {
         world.insert_resource(net::WalletView::default());
         world.insert_resource(hud::WorkView::default());
         world.insert_resource(home::HomeView::default());
+        world.insert_resource(play::FishView::default());
+        world.insert_resource(play::BallView::default());
         world.insert_resource(OrbitCamera::new());
 
         if options.offline {
@@ -157,6 +160,8 @@ impl Client {
         schedule.add("player_actions", actions::player_actions);
         schedule.add("local_simulation", local::local_simulation);
         schedule.add("remote_interpolation", net::remote_interpolation);
+        schedule.add("ball", play::ball_system);
+        schedule.add("fishing_marker", play::fishing_marker);
         schedule.add("walk_animation", systems::walk_animation);
         schedule.add("camera_follow", systems::camera_follow);
         schedule.add("bubble_timer", hud::bubble_timer);
@@ -222,6 +227,13 @@ impl Client {
                 self.world.resource::<Meshes>(),
                 &mut self.draws,
             );
+            if terrive_shared::play::festival_on(clock.hour()) {
+                scenery::festival_draws(
+                    self.world.resource::<Meshes>(),
+                    seconds as f32 % 1000.0,
+                    &mut self.draws,
+                );
+            }
             l
         };
         let network = self.network_status();
@@ -235,6 +247,7 @@ impl Client {
         let status = hud::Status {
             place: &place,
             weather: now.kind.name(),
+            play: play::status_lines(&self.world, zone, clock.hour()),
             day: clock.day(),
             hour: clock.hour(),
             work: if self.online() {

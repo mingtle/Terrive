@@ -602,7 +602,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             shot.zone,
             (WIDTH as f32, HEIGHT as f32),
             &status,
-            crate::CONTROLS,
+            &crate::controls::Bindings::default().hint(),
             &chat,
             if shot.name == "6_office" {
                 &shop_open
@@ -612,6 +612,16 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             &wallet,
             &mut overlay,
         );
+        // 조작 키 메뉴 (22_shop 장면 위에)
+        if shot.name == "22_shop" {
+            let mut menu = crate::controls::Menu::default();
+            let mut b = crate::controls::Bindings::default();
+            menu.open();
+            menu.key(terrive_platform::Key::Down, &mut b);
+            menu.key(terrive_platform::Key::Enter, &mut b);
+            menu.key(terrive_platform::Key::Down, &mut b);
+            menu.draw(&b, (WIDTH as f32, HEIGHT as f32), &mut overlay);
+        }
         let scene = Scene {
             camera: camera.camera(),
             time: 12.0,

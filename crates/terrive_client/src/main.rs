@@ -3,6 +3,7 @@ mod camera;
 mod character;
 mod chat;
 mod components;
+mod controls;
 mod environment;
 mod garden;
 mod home;
@@ -42,7 +43,6 @@ use net::{NetClient, NetState};
 
 /// T를 누르고 있으면 시간이 이만큼 빨리 흐른다 (오프라인일 때만)
 const FAST_TIME: f64 = 40.0;
-const CONTROLS: &str = "WASD 이동 · Shift 달리기 · Space 점프 · 우클릭 드래그 시점 · Enter 채팅 · 1 손 흔들기 · 2 박수 · 3 춤 · F 앉기/가게/집/낚시 · I 가방";
 
 /// 한글 글꼴 (Noto Sans KR, SIL OFL 1.1 — assets/fonts/OFL.txt)
 pub const FONT: &[u8] = include_bytes!("../../../assets/fonts/NotoSansKR-VF.ttf");
@@ -115,6 +115,10 @@ struct Client {
     scene_ms: f32,
     /// 프로그램을 켠 때 (구름·바람·물결 시간)
     born: std::time::Instant,
+    /// 일시정지 메뉴 (조작 키 바꾸기)
+    menu: controls::Menu,
+    /// 창이 앞에 있는지
+    focused: bool,
 }
 
 /// 실행 옵션:
@@ -163,7 +167,9 @@ impl Client {
         let mut world = World::new();
         world.insert_resource(terrive_shared::new_world_clock());
         world.insert_resource::<SharedMap>(WorldMap::shared());
-        world.insert_resource(Input::default());
+        let mut input = Input::default();
+        input.bindings = controls::Bindings::load();
+        world.insert_resource(input);
         world.insert_resource(chat::ChatState::default());
         world.insert_resource(actions::ActionState::default());
         world.insert_resource(net::WalletView::default());
@@ -233,6 +239,8 @@ impl Client {
             bench: options.bench,
             scene_ms: 0.0,
             born: std::time::Instant::now(),
+            menu: controls::Menu::default(),
+            focused: false,
         }
     }
 
@@ -329,13 +337,15 @@ impl Client {
             zone,
             (w as f32, h as f32),
             &status,
-            CONTROLS,
+            &self.world.resource::<Input>().bindings.hint(),
             self.world.resource::<chat::ChatState>(),
             self.world.resource::<actions::ActionState>(),
             self.world.resource::<net::WalletView>(),
             &mut self.overlay,
         );
         self.perf.draw(&mut self.overlay, h as f32);
+        let bindings = self.world.resource::<Input>().bindings.clone();
+        self.menu.draw(&bindings, (w as f32, h as f32), &mut self.overlay);
         self.scene_ms = started.elapsed().as_secs_f32() * 1000.0;
         let scene = Scene {
             camera,
@@ -446,6 +456,15 @@ impl Client {
         }
     }
 
+    /// 게임 중(메뉴가 닫혀 있고 창이 앞에 있을 때)에는 마우스를 가둬 시점을 돌리고, 아니면 커서를 보인다
+    fn update_cursor(&mut self) {
+        let capture = self.focused && !self.menu.is_open() && self.bench.is_none();
+        self.world.resource_mut::<Input>().captured = capture;
+        if let Some(w) = &self.window {
+            w.set_cursor_captured(capture);
+        }
+    }
+
     fn quit(&mut self) -> Flow {
         if let Some(net) = self.world.try_resource_mut::<NetClient>() {
             net.say_goodbye();
@@ -487,6 +506,8 @@ impl App for Client {
 
         self.renderer = Some(renderer);
         self.window = Some(window.clone());
+        self.focused = true;
+        self.update_cursor();
     }
 
     fn event(&mut self, event: Event) {
@@ -495,21 +516,64 @@ impl App for Client {
         {
             r.resize(width, height);
         }
+        match &event {
+            Event::Focused(on) => {
+                self.focused = *on;
+                if !on {
+                    self.world.resource_mut::<Input>().release_all();
+                }
+                self.update_cursor();
+                return;
+            }
+            Event::CursorMoved { x, y } => {
+                self.menu.cursor_moved(*x, *y);
+                return;
+            }
+            _ => {}
+        }
+        // 메뉴가 열려 있으면 메뉴가 입력을 모두 받는다
+        if self.menu.is_open() {
+            let mut bindings = self.world.resource::<Input>().bindings.clone();
+            let result = match event {
+                Event::Key { key, pressed: true } => self.menu.key(key, &mut bindings),
+                Event::MouseButton {
+                    button: terrive_platform::MouseButton::Left,
+                    pressed: true,
+                } => self.menu.click(&mut bindings),
+                _ => controls::MenuResult::None,
+            };
+            self.world.resource_mut::<Input>().bindings = bindings;
+            match result {
+                controls::MenuResult::Quit => self.exit = true,
+                controls::MenuResult::Resume => self.update_cursor(),
+                controls::MenuResult::None => {}
+            }
+            return;
+        }
         if self.world.resource::<chat::ChatState>().typing {
             self.chat_event(event);
             return;
         }
         match event {
+            // 창을 누르면 다시 마우스로 시점을 돌린다 (다른 창에 갔다 왔을 때)
+            Event::MouseButton {
+                button: terrive_platform::MouseButton::Left,
+                pressed: true,
+            } if !self.world.resource::<Input>().captured => {
+                self.update_cursor();
+            }
             Event::Key {
                 key: Key::Escape,
                 pressed: true,
             } => {
-                // 열린 창이 있으면 닫고, 없으면 끝낸다
+                // 열린 창이 있으면 닫고, 없으면 메뉴를 연다
                 let actions = self.world.resource_mut::<actions::ActionState>();
                 if actions.window != actions::Window::None {
                     actions.window = actions::Window::None;
                 } else {
-                    self.exit = true;
+                    self.world.resource_mut::<Input>().release_all();
+                    self.menu.open();
+                    self.update_cursor();
                 }
                 return;
             }

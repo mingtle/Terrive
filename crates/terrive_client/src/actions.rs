@@ -183,11 +183,18 @@ pub fn player_actions(world: &mut World, dt: f32) {
     };
     let (moving, digit, keys) = {
         let input = world.resource::<Input>();
-        let moving = [Key::W, Key::A, Key::S, Key::D, Key::Space]
-            .iter()
-            .any(|k| input.held(*k));
+        use crate::controls::Control;
+        let moving = [
+            Control::Forward,
+            Control::Back,
+            Control::Left,
+            Control::Right,
+            Control::Jump,
+        ]
+        .iter()
+        .any(|c| input.control_held(*c));
         let digit = DIGITS.iter().position(|k| input.pressed(*k));
-        let keys = [Key::F, Key::I].map(|k| input.pressed(k));
+        let keys = [Control::Interact, Control::Bag].map(|c| input.control_pressed(c));
         (moving, digit, keys)
     };
     let [interact, bag] = keys;

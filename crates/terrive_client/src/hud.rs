@@ -448,7 +448,18 @@ pub fn build(
     } else if let Some(prompt) = actions.prompt
         && !chat.typing
     {
-        center(prompt.to_string(), out);
+        // 바꾼 키 이름으로 안내한다
+        let b = world
+            .try_resource::<crate::input::Input>()
+            .map(|i| i.bindings.clone())
+            .unwrap_or_default();
+        let interact = b.key(crate::controls::Control::Interact).name();
+        let bag = b.key(crate::controls::Control::Bag).name();
+        let text = prompt
+            .replace("F ", &format!("{interact} "))
+            .replace("(I)", &format!("({bag})"))
+            .replace("I 닫기", &format!("{bag} 닫기"));
+        center(text, out);
     }
 
     // 아래 가운데: 조작 안내

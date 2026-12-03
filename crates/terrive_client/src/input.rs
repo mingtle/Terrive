@@ -2,11 +2,17 @@ use std::collections::HashSet;
 
 use terrive_platform::{Event, Key, MouseButton};
 
+use crate::controls::{Bindings, Control};
+
 /// 현재 눌린 키와 이번 프레임의 마우스 이동량
 #[derive(Default)]
 pub struct Input {
     held: HashSet<Key>,
     pressed_this_frame: HashSet<Key>,
+    /// 동작별 키 설정
+    pub bindings: Bindings,
+    /// 마우스가 창에 갇혀 있어 움직이기만 해도 시점이 도는지
+    pub captured: bool,
     pub right_mouse: bool,
     pub mouse_delta: (f32, f32),
     pub scroll: f32,
@@ -37,6 +43,16 @@ impl Input {
             Event::Scroll { lines } => self.scroll += lines,
             _ => {}
         }
+    }
+
+    /// 동작 키가 눌려 있는지
+    pub fn control_held(&self, c: Control) -> bool {
+        self.held(self.bindings.key(c))
+    }
+
+    /// 동작 키가 이번 프레임에 새로 눌렸는지
+    pub fn control_pressed(&self, c: Control) -> bool {
+        self.pressed(self.bindings.key(c))
     }
 
     pub fn held(&self, key: Key) -> bool {

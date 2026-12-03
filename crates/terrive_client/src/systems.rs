@@ -9,6 +9,7 @@ use terrive_shared::map::{HOME, OUTDOOR, ZoneId, is_home};
 use crate::Meshes;
 use crate::camera::OrbitCamera;
 use crate::character;
+use crate::controls::Control;
 use crate::components::{CharacterLook, LocalPlayer, Model, NightLight, WalkAnim};
 use crate::input::Input;
 
@@ -19,24 +20,29 @@ const KEY_TURN_SPEED: f32 = 2.2;
 pub fn player_input(world: &mut World, dt: f32) {
     world.resource_scope(|world, input: &mut Input| {
         let camera = world.resource_mut::<OrbitCamera>();
-        if input.right_mouse {
-            camera.rotate(
-                -input.mouse_delta.0 * MOUSE_SENSITIVITY,
-                input.mouse_delta.1 * MOUSE_SENSITIVITY,
-            );
+        // 마우스가 갇혀 있으면 움직이기만 해도, 아니면 우클릭으로 끌 때 시점이 돈다
+        if input.captured || input.right_mouse {
+            let k = MOUSE_SENSITIVITY * input.bindings.sensitivity;
+            let flip = if input.bindings.invert_y { -1.0 } else { 1.0 };
+            camera.rotate(-input.mouse_delta.0 * k, input.mouse_delta.1 * k * flip);
         }
-        let turn = axis(input, &[Key::Q, Key::Left], &[Key::E, Key::Right]);
+        let b = &input.bindings;
+        let turn = axis(
+            input,
+            &[b.key(Control::TurnLeft), Key::Left],
+            &[b.key(Control::TurnRight), Key::Right],
+        );
         let tilt = axis(input, &[Key::Up], &[Key::Down]);
         camera.rotate(turn * KEY_TURN_SPEED * dt, tilt * KEY_TURN_SPEED * 0.5 * dt);
         camera.zoom(input.scroll);
 
         let (forward, right) = (camera.forward(), camera.right());
-        let ahead = axis(input, &[Key::W], &[Key::S]);
-        let side = axis(input, &[Key::D], &[Key::A]);
+        let ahead = axis(input, &[b.key(Control::Forward)], &[b.key(Control::Back)]);
+        let side = axis(input, &[b.key(Control::Right)], &[b.key(Control::Left)]);
         let move_input = MoveInput {
             direction: (forward * ahead + right * side).normalize(),
-            run: input.held(Key::Shift),
-            jump: input.pressed(Key::Space),
+            run: input.control_held(Control::Run),
+            jump: input.control_pressed(Control::Jump),
             // 동작은 player_actions가 채운다
             ..Default::default()
         };

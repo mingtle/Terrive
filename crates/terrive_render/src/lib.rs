@@ -2,6 +2,7 @@
 //! 창 쪽은 표준 인터페이스(raw-window-handle)만 요구하므로 특정 창 라이브러리에 묶이지 않는다.
 
 mod mesh;
+pub mod png;
 
 use std::error::Error;
 
@@ -75,11 +76,39 @@ struct GpuMesh {
     index_count: u32,
 }
 
+/// 그린 결과가 나가는 곳: 창, 또는 메모리 속 그림(스크린샷용)
+enum Output {
+    Window {
+        surface: wgpu::Surface<'static>,
+        config: wgpu::SurfaceConfiguration,
+    },
+    Image {
+        texture: wgpu::Texture,
+    },
+}
+
+/// 화면 밖에서 그려 읽어 온 그림. 한 픽셀에 RGBA 4바이트(sRGB), 위쪽 줄부터.
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Image {
+    pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {
+        png::save_rgba(path, self.width, self.height, &self.rgba)
+    }
+}
+
+const IMAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
 pub struct Renderer {
-    surface: wgpu::Surface<'static>,
+    output: Output,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
     sample_count: u32,
     depth_view: wgpu::TextureView,
     msaa_view: Option<wgpu::TextureView>,
@@ -111,9 +140,53 @@ impl Renderer {
             .get_default_config(&adapter, width.max(1), height.max(1))
             .ok_or("이 그래픽 장치는 창 출력을 지원하지 않습니다")?;
         surface.configure(&device, &config);
+        let (width, height, format) = (config.width, config.height, config.format);
+        Self::build(
+            &adapter,
+            device,
+            queue,
+            format,
+            width,
+            height,
+            Output::Window { surface, config },
+        )
+    }
 
+    /// 창 없이 메모리 속 그림에 그리는 렌더러 (스크린샷, 자동 검사용).
+    /// 그래픽 카드가 없으면 소프트웨어 렌더러라도 쓴다.
+    pub fn headless(width: u32, height: u32) -> Result<Self> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+        let (width, height) = (width.max(1), height.max(1));
+        let texture = create_image_texture(&device, width, height);
+        Self::build(
+            &adapter,
+            device,
+            queue,
+            IMAGE_FORMAT,
+            width,
+            height,
+            Output::Image { texture },
+        )
+    }
+
+    fn build(
+        adapter: &wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        output: Output,
+    ) -> Result<Self> {
         let sample_count = if adapter
-            .get_texture_format_features(config.format)
+            .get_texture_format_features(format)
             .flags
             .sample_count_supported(4)
         {
@@ -125,7 +198,7 @@ impl Renderer {
         let info = adapter.get_info();
         println!(
             "[render] {} ({:?}), {:?}, MSAA x{sample_count}",
-            info.name, info.backend, config.format
+            info.name, info.backend, format
         );
 
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
@@ -213,7 +286,7 @@ impl Renderer {
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: config.format,
+                        format,
                         blend: Some(wgpu::BlendState::REPLACE),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -254,13 +327,15 @@ impl Renderer {
 
         let instance_capacity = 1024;
         let instances = create_instance_buffer(&device, instance_capacity);
-        let (depth_view, msaa_view) = create_targets(&device, &config, sample_count);
+        let (depth_view, msaa_view) = create_targets(&device, format, width, height, sample_count);
 
         Ok(Self {
-            surface,
+            output,
             device,
             queue,
-            config,
+            format,
+            width,
+            height,
             sample_count,
             depth_view,
             msaa_view,
@@ -302,35 +377,124 @@ impl Renderer {
         if width == 0 || height == 0 {
             return; // 최소화
         }
-        self.config.width = width;
-        self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
-        let (depth, msaa) = create_targets(&self.device, &self.config, self.sample_count);
+        self.width = width;
+        self.height = height;
+        match &mut self.output {
+            Output::Window { surface, config } => {
+                config.width = width;
+                config.height = height;
+                surface.configure(&self.device, config);
+            }
+            Output::Image { texture } => {
+                *texture = create_image_texture(&self.device, width, height);
+            }
+        }
+        let (depth, msaa) =
+            create_targets(&self.device, self.format, width, height, self.sample_count);
         self.depth_view = depth;
         self.msaa_view = msaa;
     }
 
     pub fn aspect(&self) -> f32 {
-        self.config.width as f32 / self.config.height.max(1) as f32
+        self.width as f32 / self.height.max(1) as f32
     }
 
     pub fn render(&mut self, scene: &Scene) -> Result<()> {
-        let frame = match self.surface.get_current_texture() {
-            Ok(f) => f,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&self.device, &self.config);
-                return Ok(());
-            }
-            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
-            Err(e) => return Err(e.into()),
+        let frame = match &self.output {
+            Output::Window { surface, config } => match surface.get_current_texture() {
+                Ok(f) => Some(f),
+                Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                    surface.configure(&self.device, config);
+                    return Ok(());
+                }
+                Err(wgpu::SurfaceError::Timeout) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            },
+            Output::Image { .. } => None,
         };
+        let target = match (&frame, &self.output) {
+            (Some(f), _) => f.texture.clone(),
+            (None, Output::Image { texture }) => texture.clone(),
+            (None, Output::Window { .. }) => unreachable!(),
+        };
+        let encoder = self.encode(scene, &target);
+        self.queue.submit([encoder.finish()]);
+        if let Some(f) = frame {
+            f.present();
+        }
+        Ok(())
+    }
 
+    /// 장면을 그려 그림으로 읽어 온다. `headless`로 만든 렌더러에서만 쓸 수 있다.
+    pub fn capture(&mut self, scene: &Scene) -> Result<Image> {
+        let Output::Image { texture } = &self.output else {
+            return Err("창에 그리는 렌더러는 capture를 쓸 수 없습니다".into());
+        };
+        let texture = texture.clone();
+        let (width, height) = (self.width, self.height);
+        let row = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row = row.div_ceil(align) * align;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (padded_row * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self.encode(scene, &texture);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::PollType::Wait)?;
+        rx.recv()??;
+
+        let mut rgba = Vec::with_capacity((row * height) as usize);
+        {
+            let data = slice.get_mapped_range();
+            for y in 0..height as usize {
+                let start = y * padded_row as usize;
+                rgba.extend_from_slice(&data[start..start + row as usize]);
+            }
+        }
+        readback.unmap();
+        Ok(Image {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    fn encode(&mut self, scene: &Scene, target: &wgpu::Texture) -> wgpu::CommandEncoder {
         self.write_globals(scene);
         self.write_instances(scene.draws);
 
-        let frame_view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let frame_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let (color_view, resolve) = match &self.msaa_view {
             Some(msaa) => (msaa, Some(&frame_view)),
             None => (&frame_view, None),
@@ -385,9 +549,7 @@ impl Renderer {
                 pass.draw_indexed(0..m.index_count, 0, i as u32..i as u32 + 1);
             }
         }
-        self.queue.submit([encoder.finish()]);
-        frame.present();
-        Ok(())
+        encoder
     }
 
     fn write_globals(&self, scene: &Scene) {
@@ -447,14 +609,33 @@ fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffe
     })
 }
 
+fn create_image_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("image"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: IMAGE_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
 fn create_targets(
     device: &wgpu::Device,
-    config: &wgpu::SurfaceConfiguration,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
     sample_count: u32,
 ) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
     let size = wgpu::Extent3d {
-        width: config.width,
-        height: config.height,
+        width,
+        height,
         depth_or_array_layers: 1,
     };
     let texture = |label: &str, format: wgpu::TextureFormat| {
@@ -472,7 +653,7 @@ fn create_targets(
             .create_view(&wgpu::TextureViewDescriptor::default())
     };
     let depth = texture("depth", DEPTH_FORMAT);
-    let msaa = (sample_count > 1).then(|| texture("msaa color", config.format));
+    let msaa = (sample_count > 1).then(|| texture("msaa color", format));
     (depth, msaa)
 }
 

@@ -5,6 +5,7 @@ mod environment;
 mod input;
 mod net;
 mod scenery;
+mod screenshot;
 mod systems;
 
 use terrive_core::WorldClock;
@@ -44,11 +45,13 @@ struct Client {
     exit: bool,
 }
 
-/// 실행 옵션: terrive_client [--server 주소:포트] [--name 이름] [--offline]
+/// 실행 옵션: terrive_client [--server 주소:포트] [--name 이름] [--offline] [--screenshot 폴더]
 struct Options {
     server: String,
     name: String,
     offline: bool,
+    /// 지정하면 창을 띄우지 않고 이 폴더에 스크린샷만 저장하고 끝낸다
+    screenshot: Option<String>,
 }
 
 impl Options {
@@ -63,6 +66,7 @@ impl Options {
                 .unwrap_or_else(|| format!("127.0.0.1:{}", terrive_shared::protocol::DEFAULT_PORT)),
             name: value("--name").unwrap_or_default(),
             offline: args.iter().any(|a| a == "--offline"),
+            screenshot: value("--screenshot"),
         }
     }
 }
@@ -252,12 +256,20 @@ impl App for Client {
 }
 
 fn main() {
+    let options = Options::parse();
+    if let Some(dir) = &options.screenshot {
+        if let Err(e) = screenshot::run(std::path::Path::new(dir)) {
+            eprintln!("스크린샷 실패: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let config = WindowConfig {
         title: "Terrive".into(),
         width: 1280,
         height: 720,
     };
-    if let Err(e) = terrive_platform::run(config, Client::new(Options::parse())) {
+    if let Err(e) = terrive_platform::run(config, Client::new(options)) {
         eprintln!("실행 오류: {e}");
         std::process::exit(1);
     }

@@ -27,7 +27,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev mesa-vulkan-drivers
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -58,6 +58,19 @@ jobs:
           path: |
             target/release/terrive_client${{ runner.os == 'Windows' && '.exe' || '' }}
             target/release/terrive_server${{ runner.os == 'Windows' && '.exe' || '' }}
+          if-no-files-found: error
+
+      # 그래픽 카드 없는 서버에서 소프트웨어 렌더러(lavapipe)로 실제 화면을 그려 본다
+      - name: 스크린샷 찍기
+        if: runner.os == 'Linux'
+        run: target/release/terrive_client --screenshot screenshots
+
+      - name: 스크린샷 업로드
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: terrive-screenshots
+          path: screenshots/*.png
           if-no-files-found: error
 
   licenses:

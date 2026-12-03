@@ -1,5 +1,6 @@
 //! 서버 게임 상태: 접속 관리, 입력 반영, 시뮬레이션, 스냅샷 전송, 저장.
 
+mod garden;
 mod home;
 mod play;
 
@@ -113,6 +114,8 @@ pub struct Server {
     chat_echoes: Vec<ChatEcho>,
     /// 계정별 집에 놓인 가구 (접속한 적 있는 사람의 것을 기억한다)
     homes: HashMap<u64, Vec<DecorPiece>>,
+    /// 계정별 집 화분
+    gardens: HashMap<u64, [terrive_shared::garden::Plot; terrive_shared::garden::PLOTS]>,
     /// 집주인 이름 (집에 손님만 남아 있을 때도 보여 주려고)
     home_owner_names: HashMap<u64, String>,
     rng: terrive_core::Rng,
@@ -171,6 +174,7 @@ impl Server {
             next_chat_id: 1,
             chat_echoes: Vec::new(),
             homes: HashMap::new(),
+            gardens: HashMap::new(),
             home_owner_names: HashMap::new(),
             rng: terrive_core::Rng::new(
                 std::time::SystemTime::now()
@@ -246,6 +250,7 @@ impl Server {
             ClientMsg::ListHomes => self.on_list_homes(from),
             ClientMsg::PickUp { request, piece } => self.on_pickup(from, request, piece),
             ClientMsg::Reel { request } => self.on_reel(from, request),
+            ClientMsg::Tend { request, slot } => self.on_tend(from, request, slot),
         }
     }
 
@@ -345,7 +350,7 @@ impl Server {
         let Some(def) = items::item(item) else {
             return;
         };
-        if self.try_place(from, item) {
+        if self.try_plant(from, item) || self.try_place(from, item) {
             return;
         }
         let Some(c) = self.clients.get_mut(&from) else {
@@ -668,6 +673,7 @@ impl Server {
         });
         self.home_owner_names.insert(id, name.clone());
         self.refresh_obstacles(id);
+        self.load_garden(id, &account.garden);
         let client = Client {
             id,
             entity,
@@ -1991,6 +1997,157 @@ mod tests {
         assert!(
             !fp.grow(body - 0.01).contains(p.x, p.z),
             "가구 안으로 들어가면 안 된다: {p:?} / {fp:?}"
+        );
+    }
+
+    #[test]
+    fn garden_plant_water_grow_harvest_and_sell() {
+        use terrive_shared::garden::{self, Stage};
+        use terrive_shared::protocol::PlotView;
+        let store = MemoryStore::new();
+        let (mut server, server_addr) = new_server(&store);
+        let mut a = client_of(server_addr);
+        let (me, account) = join(&mut server, server_addr, &mut a, 12);
+        let map = server.world.resource::<SharedMap>().clone();
+        let send = |ep: &mut SecureClient, msg: ClientMsg| ep.send(server_addr, &msg.encode());
+        let wallet = |s: &Server| {
+            s.clients
+                .values()
+                .find(|c| c.id == account)
+                .unwrap()
+                .wallet
+                .clone()
+        };
+        let seeds = map
+            .shops
+            .iter()
+            .position(|s| s.name == "씨앗 가게")
+            .unwrap() as u16;
+        set_time(&mut server, 8.0);
+
+        // 씨앗 가게에서 상추 씨앗을 산다
+        server
+            .world
+            .insert(me, Transform::at(map.shop(seeds).unwrap().position));
+        send(
+            &mut a,
+            ClientMsg::Buy {
+                request: 1,
+                shop: seeds,
+                item: items::LETTUCE_SEED,
+            },
+        );
+        deliver(&mut server);
+        assert_eq!(wallet(&server).count(items::LETTUCE_SEED), 1);
+
+        // 집 밖에서 쓰면 심어지지 않는다
+        send(
+            &mut a,
+            ClientMsg::UseItem {
+                request: 2,
+                item: items::LETTUCE_SEED,
+            },
+        );
+        deliver(&mut server);
+        assert_eq!(wallet(&server).count(items::LETTUCE_SEED), 1);
+
+        // 집 화분 앞에서 쓰면 심는다
+        let front = garden::planter(0) + Vec3::X * 1.0;
+        server.world.insert(me, InZone(home_zone_of(account)));
+        server.world.insert(me, Transform::at(front));
+        send(
+            &mut a,
+            ClientMsg::UseItem {
+                request: 3,
+                item: items::LETTUCE_SEED,
+            },
+        );
+        deliver(&mut server);
+        assert_eq!(wallet(&server).count(items::LETTUCE_SEED), 0);
+        assert_eq!(server.gardens[&account][0].seed, Some(items::LETTUCE_SEED));
+        let plots = |msgs: &[ServerMsg]| -> Option<Vec<PlotView>> {
+            msgs.iter().rev().find_map(|m| match m {
+                ServerMsg::Garden { plots, .. } => Some(plots.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(plots(&drain(&mut a)).unwrap()[0].stage, Stage::Seed);
+
+        // 물을 안 주면 자라지 않는다
+        set_time(&mut server, 11.0);
+        send(
+            &mut a,
+            ClientMsg::Tend {
+                request: 4,
+                slot: 0,
+            },
+        );
+        deliver(&mut server);
+        assert_eq!(
+            wallet(&server).count(items::LETTUCE),
+            0,
+            "아직 거둘 수 없다"
+        );
+        let view = plots(&drain(&mut a)).unwrap()[0];
+        assert!(view.wet, "방금 물을 줬다");
+        assert_eq!(view.stage, Stage::Seed);
+
+        // 두 시간 뒤 거둔다
+        set_time(&mut server, 13.5);
+        send(
+            &mut a,
+            ClientMsg::Tend {
+                request: 5,
+                slot: 0,
+            },
+        );
+        deliver(&mut server);
+        assert_eq!(wallet(&server).count(items::LETTUCE), 3);
+        assert_eq!(server.gardens[&account][0].seed, None);
+
+        // 씨앗 가게에 판다
+        let before = wallet(&server).coins;
+        server.world.insert(me, InZone(OUTDOOR));
+        server
+            .world
+            .insert(me, Transform::at(map.shop(seeds).unwrap().position));
+        send(
+            &mut a,
+            ClientMsg::Buy {
+                request: 6,
+                shop: seeds,
+                item: items::LETTUCE,
+            },
+        );
+        deliver(&mut server);
+        assert_eq!(wallet(&server).coins, before + 25);
+
+        // 다시 심어 두면 저장된다
+        server
+            .clients
+            .values_mut()
+            .find(|c| c.id == account)
+            .unwrap()
+            .wallet
+            .add(items::TOMATO_SEED, 1);
+        server.world.insert(me, InZone(home_zone_of(account)));
+        server
+            .world
+            .insert(me, Transform::at(garden::planter(2) + Vec3::X * 1.0));
+        send(
+            &mut a,
+            ClientMsg::UseItem {
+                request: 7,
+                item: items::TOMATO_SEED,
+            },
+        );
+        deliver(&mut server);
+        drop(server);
+        let saved = store.clone().login(&sha256(&[12; TOKEN_LEN]), "").unwrap();
+        assert_eq!(saved.garden.len(), 1);
+        assert_eq!(
+            (saved.garden[0].slot, saved.garden[0].seed),
+            (2, items::TOMATO_SEED)
         );
     }
 

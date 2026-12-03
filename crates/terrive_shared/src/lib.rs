@@ -1,6 +1,7 @@
 //! 클라이언트와 서버가 함께 쓰는 월드 규칙과 프로토콜 정의.
 
 pub mod components;
+pub mod garden;
 pub mod home;
 pub mod interpolation;
 pub mod items;
@@ -14,7 +15,7 @@ pub mod work;
 pub mod worldgen;
 
 /// 프로토콜이 호환되지 않게 바뀔 때마다 올린다.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// 시뮬레이션 틱 (초당). 서버와 클라이언트 예측이 같은 간격으로 움직여야 결과가 일치한다.
 pub const TICK_RATE: u32 = 60;

@@ -275,6 +275,9 @@ pub const FISHING_STALL: Vec3 = Vec3::new(
     crate::play::POND_CENTER.z - crate::play::POND_RADIUS + 1.0,
 );
 
+/// 씨앗 가게 가판대 (광장 서북쪽, 동서 길 옆)
+pub const SEED_STALL: Vec3 = Vec3::new(-8.0, 0.0, 7.5);
+
 /// 이 거리(m) 안에서만 가게를 쓸 수 있다
 pub const SHOP_REACH: f32 = 2.5;
 
@@ -314,7 +317,8 @@ fn rotate_local(origin: Vec3, yaw: f32, x: f32, z: f32) -> Vec3 {
 fn shops_of(buildings: &[Building], furniture: &[Furniture]) -> Vec<Shop> {
     use crate::items::{
         BED, BOOKSHELF, CARP, CHAIR, COFFEE, COOKIE, CRUCIAN, FISHING_ROD, FLOWERS, GOLDEN_CARP,
-        LAMP, MINNOW, POTTED_PLANT, RUG, SANDWICH, SOFA, TABLE, TROUT,
+        LAMP, LETTUCE, LETTUCE_SEED, MINNOW, POTTED_PLANT, RUG, SANDWICH, SOFA, STRAWBERRY,
+        STRAWBERRY_SEED, SUNFLOWER, SUNFLOWER_SEED, TABLE, TOMATO, TOMATO_SEED, TROUT,
     };
     let mut shops = Vec::new();
     // 사무실 계산대: 카페 (계산대 앞 남쪽에 선다)
@@ -351,6 +355,24 @@ fn shops_of(buildings: &[Building], furniture: &[Furniture]) -> Vec<Shop> {
         });
     }
     // 연못가 낚시터 매점: 낚싯대를 팔고 물고기를 사 준다
+    // 씨앗 가게: 씨앗을 팔고 텃밭에서 거둔 것을 사 준다
+    shops.push(Shop {
+        zone: OUTDOOR,
+        name: "씨앗 가게",
+        position: SEED_STALL + Vec3::new(0.0, 0.0, -1.3),
+        stock: &[
+            (LETTUCE_SEED, 30),
+            (TOMATO_SEED, 60),
+            (STRAWBERRY_SEED, 100),
+            (SUNFLOWER_SEED, 150),
+        ],
+        buys: &[
+            (LETTUCE, 25),
+            (TOMATO, 40),
+            (STRAWBERRY, 50),
+            (SUNFLOWER, 600),
+        ],
+    });
     shops.push(Shop {
         zone: OUTDOOR,
         name: "낚시터 매점",
@@ -542,6 +564,7 @@ impl WorldMap {
                     pond.z + pond_r,
                 ),
                 crate::play::FIELD.grow(3.0),
+                Rect::centered(SEED_STALL.x, SEED_STALL.z, 6.0, 6.0),
             ])
             .collect();
         let props: Vec<Prop> = worldgen::generate(worldgen::WORLD_SEED)
@@ -565,6 +588,9 @@ impl WorldMap {
         outdoor
             .boxes
             .push(Rect::centered(FISHING_STALL.x, FISHING_STALL.z, 2.0, 1.2));
+        outdoor
+            .boxes
+            .push(Rect::centered(SEED_STALL.x, SEED_STALL.z, 2.0, 1.2));
 
         let (mut office, furniture) = office_interior();
         office.name = "회사";
@@ -613,6 +639,9 @@ impl WorldMap {
             .collect();
         let mut home = ZoneDef::empty(HOME, ZoneKind::Indoor, HOME_HALF_X, HOME_HALF_Z);
         home.name = "집";
+        // 서쪽 벽의 화분 (텃밭)
+        home.boxes
+            .extend((0..crate::garden::PLOTS).map(crate::garden::planter_box));
         Self {
             zones: vec![outdoor, office, home],
             props,
@@ -720,7 +749,7 @@ mod tests {
     #[test]
     fn shops_are_reachable_and_sell_known_items() {
         let map = WorldMap::build();
-        assert_eq!(map.shops.len(), 3);
+        assert_eq!(map.shops.len(), 4);
         for (i, shop) in map.shops.iter().enumerate() {
             assert_eq!(map.nearest_shop(shop.zone, shop.position), Some(i as u16));
             assert!(

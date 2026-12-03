@@ -55,6 +55,7 @@ enum Nearby {
     HouseDoor,
     HomeExit,
     Decor(u32),
+    Plot(usize, terrive_shared::garden::Stage),
     Pond,
     Seat(u16),
     None,
@@ -146,12 +147,28 @@ pub fn player_actions(world: &mut World, dt: f32) {
     } else {
         None
     };
+    // 내 집 화분 앞
+    let plot_here = if my_home {
+        terrive_shared::garden::nearest_plot(position).map(|slot| {
+            let view = world.resource::<crate::garden::GardenView>();
+            let stage = view
+                .plots
+                .get(slot)
+                .filter(|_| view.zone == Some(zone))
+                .map_or(terrive_shared::garden::Stage::Empty, |p| p.stage);
+            (slot, stage)
+        })
+    } else {
+        None
+    };
     let nearby = if let Some(s) = shop_here {
         Nearby::Shop(s)
     } else if map.nearest_house_entrance(zone, position).is_some() {
         Nearby::HouseDoor
     } else if map.near_home_exit(zone, position) {
         Nearby::HomeExit
+    } else if let Some((slot, stage)) = plot_here {
+        Nearby::Plot(slot, stage)
     } else if let Some(id) = decor_here {
         Nearby::Decor(id)
     } else if near_pond(zone, position) {
@@ -219,6 +236,13 @@ pub fn player_actions(world: &mut World, dt: f32) {
                 }
                 Nearby::HomeExit => {
                     request = Some(Box::new(|request| ClientMsg::LeaveHome { request }));
+                }
+                Nearby::Plot(_, terrive_shared::garden::Stage::Empty) => {
+                    state.notify("빈 화분이에요. 가방(I)에서 씨앗을 쓰면 심어요");
+                }
+                Nearby::Plot(slot, _) => {
+                    let slot = slot as u8;
+                    request = Some(Box::new(move |request| ClientMsg::Tend { request, slot }));
                 }
                 Nearby::Decor(piece) => {
                     request = Some(Box::new(move |request| ClientMsg::PickUp {
@@ -328,7 +352,7 @@ pub fn player_actions(world: &mut World, dt: f32) {
             _ => "찌를 보며 기다리는 중 · 움직이면 그만",
         }),
         (Window::Bag, ..) => Some(if my_home {
-            "숫자 키로 쓰기 (가구는 앞에 놓기) · I 닫기"
+            "숫자 키로 쓰기 (가구는 앞에 놓기, 씨앗은 화분에 심기) · I 닫기"
         } else {
             "숫자 키로 쓰기 · I 닫기"
         }),
@@ -338,6 +362,11 @@ pub fn player_actions(world: &mut World, dt: f32) {
         (_, _, Nearby::HouseDoor) => Some("F 집"),
         (_, _, Nearby::HomeExit) => Some("F 나가기"),
         (_, _, Nearby::Decor(_)) => Some("F 가방에 넣기"),
+        (_, _, Nearby::Plot(_, stage)) => Some(match stage {
+            terrive_shared::garden::Stage::Empty => "빈 화분 · 가방(I)에서 씨앗 쓰기",
+            terrive_shared::garden::Stage::Ripe => "F 거두기",
+            _ => "F 물 주기",
+        }),
         (_, _, Nearby::Seat(_)) => Some("F 앉기"),
         (_, _, Nearby::Pond) => Some("F 낚시"),
         _ => None,

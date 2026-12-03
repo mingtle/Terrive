@@ -62,7 +62,7 @@ impl Server {
     }
 
     /// 이 집 구역의 주인 계정
-    fn owner_of(&self, zone: ZoneId) -> Option<u64> {
+    pub(super) fn owner_of(&self, zone: ZoneId) -> Option<u64> {
         self.homes
             .keys()
             .copied()
@@ -117,6 +117,7 @@ impl Server {
         zones.dedup();
         for zone in zones {
             self.send_decor_to_zone(zone);
+            self.send_garden_to_zone(zone);
         }
     }
 
@@ -202,6 +203,7 @@ impl Server {
         }
         self.teleport(from, target, map.home_arrival, std::f32::consts::PI);
         self.send(from, &self.decor_msg(target));
+        self.send_garden_to_zone(target);
         match owner_name {
             None => self.notice(from, "집에 왔어요. 가방(I)에서 가구를 쓰면 놓을 수 있어요"),
             Some(name) => self.notice(from, format!("{name}님 집에 놀러 왔어요")),
@@ -293,8 +295,18 @@ impl Server {
         }
         let (x, z, yaw) = home::placement(t.position, t.yaw, &shape);
         let map: SharedMap = self.world.resource::<SharedMap>().clone();
-        if home::blocks_doorway(x, z, yaw, &shape, &[map.home_exit, map.home_arrival]) {
-            self.notice(from, "문 앞은 비워 둬야 해요. 다른 곳을 보고 놓아 주세요");
+        // 문 앞과 화분 앞은 비워 둔다
+        let mut keep_clear = vec![map.home_exit, map.home_arrival];
+        for i in 0..terrive_shared::garden::PLOTS {
+            let p = terrive_shared::garden::planter(i);
+            keep_clear.push(p);
+            keep_clear.push(p + terrive_math::Vec3::X * 1.0);
+        }
+        if home::blocks_doorway(x, z, yaw, &shape, &keep_clear) {
+            self.notice(
+                from,
+                "문 앞과 화분 앞은 비워 둬야 해요. 다른 곳을 보고 놓아 주세요",
+            );
             return true;
         }
         let pieces = self.homes.entry(account).or_default();

@@ -100,6 +100,29 @@ pub fn build(
         .next()
         .unwrap_or(Vec3::ZERO);
     if zone == OUTDOOR {
+        // 가판대 간판 (건물 없는 바깥 가게)
+        let stalls = [
+            (terrive_shared::map::FISHING_STALL, "낚시터 매점"),
+            (terrive_shared::map::SEED_STALL, "씨앗 가게"),
+        ];
+        for (at, name) in stalls {
+            let at = at + Vec3::Y * 2.9;
+            if horizontal_distance(at, me) > SIGN_DISTANCE {
+                continue;
+            }
+            let mut t = Text::new(
+                name,
+                Anchor::World {
+                    position: at,
+                    lift: 0.0,
+                },
+                17.0,
+                [1.0, 0.95, 0.82, 1.0],
+            );
+            t.background = Some([0.36, 0.22, 0.13, 0.92]);
+            t.pivot = (0.5, 0.5);
+            out.texts.push(t);
+        }
         for b in &map.buildings {
             let Some(sign) = b.sign else { continue };
             let at = Vec3::new(

@@ -44,6 +44,17 @@ pub const CRUCIAN: ItemId = 21;
 pub const CARP: ItemId = 22;
 pub const TROUT: ItemId = 23;
 pub const GOLDEN_CARP: ItemId = 24;
+pub const LETTUCE_SEED: ItemId = 30;
+pub const TOMATO_SEED: ItemId = 31;
+pub const STRAWBERRY_SEED: ItemId = 32;
+pub const SUNFLOWER_SEED: ItemId = 33;
+pub const LETTUCE: ItemId = 34;
+pub const TOMATO: ItemId = 35;
+pub const STRAWBERRY: ItemId = 36;
+pub const SUNFLOWER: ItemId = 37;
+
+/// 씨앗을 쓰면 보여 줄 말 (화분 앞이 아닐 때)
+const PLANT_AT_HOME: &str = "씨앗은 내 집 화분 앞에서 쓰면 심어요";
 
 /// 물고기를 쓰면 보여 줄 말
 const RELEASE: &str = "물고기를 연못에 놓아 줬어요. 잘 가!";
@@ -158,6 +169,54 @@ pub const ITEMS: &[ItemDef] = &[
         id: GOLDEN_CARP,
         name: "황금 잉어",
         use_text: RELEASE,
+        furniture: None,
+    },
+    ItemDef {
+        id: LETTUCE_SEED,
+        name: "상추 씨앗",
+        use_text: PLANT_AT_HOME,
+        furniture: None,
+    },
+    ItemDef {
+        id: TOMATO_SEED,
+        name: "토마토 씨앗",
+        use_text: PLANT_AT_HOME,
+        furniture: None,
+    },
+    ItemDef {
+        id: STRAWBERRY_SEED,
+        name: "딸기 씨앗",
+        use_text: PLANT_AT_HOME,
+        furniture: None,
+    },
+    ItemDef {
+        id: SUNFLOWER_SEED,
+        name: "해바라기 씨앗",
+        use_text: PLANT_AT_HOME,
+        furniture: None,
+    },
+    ItemDef {
+        id: LETTUCE,
+        name: "상추",
+        use_text: "아삭한 상추를 먹었어요.",
+        furniture: None,
+    },
+    ItemDef {
+        id: TOMATO,
+        name: "토마토",
+        use_text: "새콤달콤한 토마토를 먹었어요.",
+        furniture: None,
+    },
+    ItemDef {
+        id: STRAWBERRY,
+        name: "딸기",
+        use_text: "달콤한 딸기를 먹었어요!",
+        furniture: None,
+    },
+    ItemDef {
+        id: SUNFLOWER,
+        name: "해바라기",
+        use_text: "커다란 해바라기를 바라봤어요. 기분이 환해져요.",
         furniture: None,
     },
 ];

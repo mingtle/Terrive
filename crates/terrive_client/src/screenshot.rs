@@ -49,7 +49,7 @@ const SAMPLE_DECOR: [(u16, f32, f32, f32); 8] = [
     (items::RUG, 0.0, 0.5, 0.0),
     (items::SOFA, 0.0, -1.5, 0.0),
     (items::TABLE, 0.0, 1.0, 0.0),
-    (items::BED, -4.5, -3.25, 0.0),
+    (items::BED, -2.5, -3.75, 0.0),
     (items::BOOKSHELF, 3.0, -4.75, 0.0),
     (items::LAMP, 2.0, -2.25, 0.0),
     (items::POTTED_PLANT, 5.25, -4.25, 0.0),
@@ -398,6 +398,29 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     scenery::spawn_decor(&mut world, SAMPLE_HOME, &decor, &meshes);
 
+    // 집 화분: 다 자란 상추, 토마토, 물 준 해바라기
+    let plot = |seed, stage, wet| terrive_shared::protocol::PlotView { seed, stage, wet };
+    let garden_view = crate::garden::GardenView {
+        zone: Some(SAMPLE_HOME),
+        plots: vec![
+            plot(
+                items::LETTUCE_SEED,
+                terrive_shared::garden::Stage::Ripe,
+                false,
+            ),
+            plot(
+                items::TOMATO_SEED,
+                terrive_shared::garden::Stage::Ripe,
+                true,
+            ),
+            plot(
+                items::SUNFLOWER_SEED,
+                terrive_shared::garden::Stage::Ripe,
+                true,
+            ),
+        ],
+    };
+
     let mut draws: Vec<Draw> = Vec::new();
     let mut overlay = Overlay::default();
     for shot in &SHOTS {
@@ -452,6 +475,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             snow: if kind == Weather::Snow { 1.0 } else { 0.0 },
         };
         let lighting = if is_indoor(&map, shot.zone) {
+            crate::garden::draws(&garden_view, shot.zone, 2.0, &meshes, &mut draws);
             environment::indoor_lighting()
         } else {
             let mut l = environment::lighting(&clock);

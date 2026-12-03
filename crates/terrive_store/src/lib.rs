@@ -34,6 +34,21 @@ pub struct Account {
     pub last_work_day: Option<WorkDayRecord>,
     /// 집에 놓은 가구
     pub home: Vec<DecorRecord>,
+    /// 집 화분
+    pub garden: Vec<GardenRecord>,
+}
+
+/// 화분 하나 (빈 화분은 저장하지 않는다)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GardenRecord {
+    pub slot: u8,
+    pub seed: u16,
+    /// 자란 시간 (게임 분)
+    pub grown: u64,
+    /// 이 절대 게임 분까지 촉촉하다
+    pub wet_until: u64,
+    /// 마지막으로 자람을 계산한 절대 게임 분
+    pub updated: u64,
 }
 
 /// 집에 놓인 가구 하나 (집 안 좌표)
@@ -88,6 +103,8 @@ pub trait Store: Send {
     fn save_character(&mut self, account: u64, character: &CharacterRecord) -> Result<()>;
     /// 지갑과 가방 전체를 한 번에 (원자적으로) 바꾼다
     fn save_wallet(&mut self, account: u64, wallet: &WalletRecord) -> Result<()>;
+    /// 집 화분 전체를 한 번에 (원자적으로) 바꾼다
+    fn save_garden(&mut self, account: u64, plots: &[GardenRecord]) -> Result<()>;
     /// 집에 놓인 가구 전체를 한 번에 (원자적으로) 바꾼다
     fn save_home(&mut self, account: u64, pieces: &[DecorRecord]) -> Result<()>;
     /// 그날의 근무 기록을 저장한다 (같은 날이면 덮어쓴다)
@@ -225,6 +242,22 @@ pub(crate) fn check_store_contract(store: &mut dyn Store) {
         "치운 가구는 지워진다"
     );
     assert!(store.login(&other, "").unwrap().home.is_empty());
+
+    assert!(store.login(&token, "").unwrap().garden.is_empty());
+    let tomato = GardenRecord {
+        slot: 1,
+        seed: 31,
+        grown: 90,
+        wet_until: 5000,
+        updated: 4800,
+    };
+    store.save_garden(a.id, &[tomato]).unwrap();
+    assert_eq!(store.login(&token, "").unwrap().garden, vec![tomato]);
+    store.save_garden(a.id, &[]).unwrap();
+    assert!(
+        store.login(&token, "").unwrap().garden.is_empty(),
+        "거둔 화분은 비워진다"
+    );
 
     let w = WorldRecord {
         day: 3,

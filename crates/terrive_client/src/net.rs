@@ -286,6 +286,11 @@ pub fn net_receive(world: &mut World, dt: f32) {
                     clean_text(&owner, MAX_NAME_CHARS),
                     pieces,
                 ),
+                ServerMsg::Garden { zone, plots } => {
+                    let view = world.resource_mut::<crate::garden::GardenView>();
+                    view.zone = Some(zone);
+                    view.plots = plots;
+                }
                 ServerMsg::Fishing { state } => {
                     world.resource_mut::<crate::play::FishView>().state = state;
                 }

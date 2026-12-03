@@ -4,6 +4,7 @@ mod character;
 mod chat;
 mod components;
 mod environment;
+mod garden;
 mod home;
 mod hud;
 mod identity;
@@ -132,6 +133,7 @@ impl Client {
         world.insert_resource(hud::WorkView::default());
         world.insert_resource(home::HomeView::default());
         world.insert_resource(play::FishView::default());
+        world.insert_resource(garden::GardenView::default());
         world.insert_resource(play::BallView::default());
         world.insert_resource(OrbitCamera::new());
 
@@ -222,6 +224,13 @@ impl Client {
         let indoor = is_indoor(self.world.resource::<SharedMap>(), zone);
         let camera = self.world.resource::<OrbitCamera>().camera();
         let lighting = if indoor {
+            garden::draws(
+                self.world.resource::<garden::GardenView>(),
+                zone,
+                (clock.hour() * 60.0) as f32 % 1000.0,
+                self.world.resource::<Meshes>(),
+                &mut self.draws,
+            );
             environment::indoor_lighting()
         } else {
             let mut l = environment::lighting(clock);

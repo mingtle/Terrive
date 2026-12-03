@@ -7,8 +7,8 @@ use postgres::{Client, NoTls};
 use terrive_math::Vec3;
 
 use crate::{
-    Account, CharacterRecord, DecorRecord, Result, Store, TokenHash, WalletRecord, WorkDayRecord,
-    WorldRecord,
+    Account, CharacterRecord, DecorRecord, GardenRecord, Result, Store, TokenHash, WalletRecord,
+    WorkDayRecord, WorldRecord,
 };
 
 /// 순서대로 한 번씩 적용되는 스키마 변경. 이미 배포된 항목은 고치지 말고 뒤에 추가한다.
@@ -68,6 +68,16 @@ const MIGRATIONS: &[&str] = &[
         z           REAL NOT NULL,
         yaw         REAL NOT NULL,
         PRIMARY KEY (account_id, piece_id)
+    );",
+    // 6: 집 화분 (빈 화분은 줄이 없다)
+    "CREATE TABLE garden_plots (
+        account_id  BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        slot        SMALLINT NOT NULL,
+        seed        INT NOT NULL,
+        grown       BIGINT NOT NULL,
+        wet_until   BIGINT NOT NULL,
+        updated     BIGINT NOT NULL,
+        PRIMARY KEY (account_id, slot)
     );",
 ];
 
@@ -225,6 +235,22 @@ impl Store for PostgresStore {
                 yaw: r.get(4),
             })
             .collect();
+        let garden = self
+            .client
+            .query(
+                "SELECT slot, seed, grown, wet_until, updated FROM garden_plots
+                 WHERE account_id = $1 ORDER BY slot",
+                &[&id],
+            )?
+            .iter()
+            .map(|r| GardenRecord {
+                slot: r.get::<_, i16>(0).clamp(0, u8::MAX as i16) as u8,
+                seed: r.get::<_, i32>(1).clamp(0, u16::MAX as i32) as u16,
+                grown: r.get::<_, i64>(2).max(0) as u64,
+                wet_until: r.get::<_, i64>(3).max(0) as u64,
+                updated: r.get::<_, i64>(4).max(0) as u64,
+            })
+            .collect();
         Ok(Account {
             id: id as u64,
             name,
@@ -232,6 +258,7 @@ impl Store for PostgresStore {
             wallet,
             last_work_day,
             home,
+            garden,
         })
     }
 
@@ -270,6 +297,28 @@ impl Store for PostgresStore {
                     &id,
                     &(*item as i32),
                     &(*count).min(i32::MAX as u32).cast_signed(),
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn save_garden(&mut self, account: u64, plots: &[GardenRecord]) -> Result<()> {
+        let id = account as i64;
+        let mut tx = self.client.transaction()?;
+        tx.execute("DELETE FROM garden_plots WHERE account_id = $1", &[&id])?;
+        for p in plots {
+            tx.execute(
+                "INSERT INTO garden_plots (account_id, slot, seed, grown, wet_until, updated)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[
+                    &id,
+                    &(p.slot as i16),
+                    &(p.seed as i32),
+                    &(p.grown.min(i64::MAX as u64) as i64),
+                    &(p.wet_until.min(i64::MAX as u64) as i64),
+                    &(p.updated.min(i64::MAX as u64) as i64),
                 ],
             )?;
         }

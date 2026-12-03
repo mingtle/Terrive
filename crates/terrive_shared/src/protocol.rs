@@ -101,6 +101,20 @@ pub enum ClientMsg {
     Reel {
         request: u32,
     },
+    /// 내 집 화분 돌보기: 다 자랐으면 거두고, 아니면 물을 준다
+    Tend {
+        request: u32,
+        slot: u8,
+    },
+}
+
+/// 화분 하나의 보이는 상태
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlotView {
+    /// 심은 씨앗 (0이면 빈 화분)
+    pub seed: ItemId,
+    pub stage: crate::garden::Stage,
+    pub wet: bool,
 }
 
 /// 낚시 상태
@@ -217,6 +231,11 @@ pub enum ServerMsg {
     /// 내 낚시 상태
     Fishing {
         state: FishState,
+    },
+    /// 이 집 구역의 화분들
+    Garden {
+        zone: u16,
+        plots: Vec<PlotView>,
     },
     /// 운동장 공 (바깥에 있는 사람에게 스냅샷과 함께 보낸다)
     Ball {
@@ -361,6 +380,11 @@ impl ClientMsg {
                 w.u32(*request);
                 w
             }
+            ClientMsg::Tend { request, slot } => {
+                let mut w = header(13);
+                w.u32(*request).u8(*slot);
+                w
+            }
             ClientMsg::WhoIs { ids } => {
                 debug_assert!(ids.len() <= MAX_WHOIS);
                 let mut w = header(5);
@@ -445,6 +469,10 @@ impl ClientMsg {
             9 => ClientMsg::LeaveHome { request: r.u32()? },
             10 => ClientMsg::ListHomes,
             12 => ClientMsg::Reel { request: r.u32()? },
+            13 => ClientMsg::Tend {
+                request: r.u32()?,
+                slot: r.u8()?,
+            },
             11 => ClientMsg::PickUp {
                 request: r.u32()?,
                 piece: r.u32()?,
@@ -559,6 +587,15 @@ impl ServerMsg {
             ServerMsg::Fishing { state } => {
                 let mut w = header(11);
                 w.u8(*state as u8);
+                w
+            }
+            ServerMsg::Garden { zone, plots } => {
+                debug_assert!(plots.len() <= crate::garden::PLOTS);
+                let mut w = header(13);
+                w.u16(*zone).u8(plots.len() as u8);
+                for p in plots {
+                    w.u16(p.seed).u8(p.stage.code()).bool(p.wet);
+                }
                 w
             }
             ServerMsg::Ball {
@@ -706,6 +743,22 @@ impl ServerMsg {
                     _ => return None,
                 },
             },
+            13 => {
+                let zone = r.u16()?;
+                let count = r.u8()? as usize;
+                if count > crate::garden::PLOTS {
+                    return None;
+                }
+                let mut plots = Vec::with_capacity(count);
+                for _ in 0..count {
+                    plots.push(PlotView {
+                        seed: r.u16()?,
+                        stage: crate::garden::Stage::from_code(r.u8()?)?,
+                        wet: r.bool()?,
+                    });
+                }
+                ServerMsg::Garden { zone, plots }
+            }
             12 => ServerMsg::Ball {
                 tick: r.u32()?,
                 position: r.vec3()?,
@@ -820,6 +873,10 @@ mod tests {
             ClientMsg::LeaveHome { request: 13 },
             ClientMsg::ListHomes,
             ClientMsg::Reel { request: 15 },
+            ClientMsg::Tend {
+                request: 16,
+                slot: 2,
+            },
             ClientMsg::PickUp {
                 request: 14,
                 piece: 3,
@@ -878,6 +935,21 @@ mod tests {
             },
             ServerMsg::Fishing {
                 state: FishState::Bite,
+            },
+            ServerMsg::Garden {
+                zone: 1003,
+                plots: vec![
+                    PlotView {
+                        seed: 31,
+                        stage: crate::garden::Stage::Sprout,
+                        wet: true,
+                    },
+                    PlotView {
+                        seed: 0,
+                        stage: crate::garden::Stage::Empty,
+                        wet: false,
+                    },
+                ],
             },
             ServerMsg::Ball {
                 tick: 99,

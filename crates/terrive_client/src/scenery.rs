@@ -7,11 +7,11 @@ use terrive_core::ecs::World;
 use terrive_math::{Mat4, Vec3};
 use terrive_render::{MeshId, Rgb};
 use terrive_shared::components::{InZone, Transform};
-use terrive_shared::map::FISHING_STALL;
 use terrive_shared::map::{
     Building, BuildingKind, Furniture, FurnitureKind, HOME, INTERIOR_WALL_HEIGHT, OFFICE, OUTDOOR,
     WorldMap, ZoneId, ZoneKind,
 };
+use terrive_shared::map::{FISHING_STALL, SEED_STALL};
 use terrive_shared::play::{FIELD, GOAL_WIDTH, POND_CENTER, POND_RADIUS};
 use terrive_shared::worldgen::{Prop, PropKind};
 
@@ -84,6 +84,7 @@ const WATER_DEEP: Rgb = [0.20, 0.48, 0.85];
 const SAND: Rgb = [0.90, 0.82, 0.62];
 const REED: Rgb = [0.45, 0.62, 0.25];
 const AWNING: [Rgb; 2] = [[0.95, 0.40, 0.35], [1.0, 1.0, 1.0]];
+const SEED_AWNING: [Rgb; 2] = [[0.45, 0.75, 0.35], [1.0, 0.97, 0.85]];
 const PITCH: Rgb = [0.42, 0.74, 0.30];
 const LINE_WHITE: Rgb = [0.97, 0.97, 0.95];
 const GOAL_POST: Rgb = [0.98, 0.98, 0.98];
@@ -150,7 +151,13 @@ fn pond_parts(meshes: &Meshes) -> Vec<Part> {
 }
 
 /// 낚시터 매점 가판대: 계산대와 줄무늬 차양
-fn stall_parts(meshes: &Meshes) -> Vec<Part> {
+/// 가판대에 올려 둔 물건 모양
+enum Goods {
+    Fish,
+    Seeds,
+}
+
+fn stall_parts(meshes: &Meshes, awning: [Rgb; 2], goods: Goods) -> Vec<Part> {
     let mut parts = vec![
         part(
             meshes.cube,
@@ -179,18 +186,46 @@ fn stall_parts(meshes: &Meshes) -> Vec<Part> {
             meshes.cube,
             Vec3::new(-0.8 + i as f32 * 0.4, 2.35, -0.2),
             Vec3::new(0.4, 0.1, 1.6),
-            AWNING[i % 2],
+            awning[i % 2],
             true,
         ));
     }
-    // 나무 상자 위 물고기 모형
-    parts.push(part(
-        meshes.sphere,
-        Vec3::new(0.3, 1.1, 0.0),
-        Vec3::new(0.5, 0.18, 0.2),
-        WATER_DEEP,
-        true,
-    ));
+    match goods {
+        // 나무 상자 위 물고기 모형
+        Goods::Fish => parts.push(part(
+            meshes.sphere,
+            Vec3::new(0.3, 1.1, 0.0),
+            Vec3::new(0.5, 0.18, 0.2),
+            WATER_DEEP,
+            true,
+        )),
+        // 씨앗 봉투와 작은 화분
+        Goods::Seeds => {
+            for (i, color) in LANTERNS.iter().enumerate() {
+                parts.push(part(
+                    meshes.cube,
+                    Vec3::new(-0.7 + i as f32 * 0.3, 1.15, 0.1),
+                    Vec3::new(0.22, 0.3, 0.05),
+                    *color,
+                    true,
+                ));
+            }
+            parts.push(part(
+                meshes.cube,
+                Vec3::new(0.55, 1.12, 0.0),
+                Vec3::new(0.3, 0.24, 0.3),
+                POT,
+                true,
+            ));
+            parts.push(part(
+                meshes.sphere,
+                Vec3::new(0.55, 1.35, 0.0),
+                Vec3::splat(0.35),
+                LEAF_GREENS[1],
+                true,
+            ));
+        }
+    }
     parts
 }
 
@@ -428,7 +463,13 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
         world,
         OUTDOOR,
         Transform::at(FISHING_STALL),
-        stall_parts(meshes),
+        stall_parts(meshes, AWNING, Goods::Fish),
+    );
+    spawn_model(
+        world,
+        OUTDOOR,
+        Transform::at(SEED_STALL),
+        stall_parts(meshes, SEED_AWNING, Goods::Seeds),
     );
     spawn_model(
         world,
@@ -639,6 +680,23 @@ fn room_parts(zone: ZoneId, hx: f32, hz: f32, meshes: &Meshes) -> Vec<Part> {
                 Vec3::new(6.5, 1.0, 8.5),
                 CARPET,
                 false,
+            ));
+        }
+    }
+    if home {
+        // 서쪽 벽 화분 (텃밭): 나무 틀
+        for slot in 0..terrive_shared::garden::PLOTS {
+            let p = terrive_shared::garden::planter(slot);
+            parts.push(part(
+                meshes.cube,
+                p + Vec3::Y * (crate::garden::PLANTER_TOP / 2.0),
+                Vec3::new(
+                    terrive_shared::garden::PLANTER_WIDTH,
+                    crate::garden::PLANTER_TOP,
+                    terrive_shared::garden::PLANTER_DEPTH,
+                ),
+                WOOD,
+                true,
             ));
         }
     }

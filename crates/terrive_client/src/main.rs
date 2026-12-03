@@ -3,6 +3,7 @@ mod character;
 mod components;
 mod environment;
 mod input;
+mod net;
 mod scenery;
 mod systems;
 
@@ -17,10 +18,12 @@ use terrive_shared::movement::movement_system;
 use camera::OrbitCamera;
 use components::{CharacterLook, LocalPlayer, WalkAnim};
 use input::Input;
+use net::{NetClient, NetState};
 
-/// T를 누르고 있으면 시간이 이만큼 빨리 흐른다
+/// T를 누르고 있으면 시간이 이만큼 빨리 흐른다 (오프라인일 때만)
 const FAST_TIME: f64 = 40.0;
-const WORLD_SEED: u64 = 20261203;
+const CONTROLS: &str =
+    "WASD 이동 · Shift 달리기 · Space 점프 · 우클릭 드래그 시점 · 휠 줌 · T 시간 빨리(오프라인)";
 
 /// 공용 도형 (한 번만 GPU에 올린다). 월드 리소스로 들어간다.
 #[derive(Debug, Clone, Copy)]
@@ -37,20 +40,63 @@ struct Client {
     world: World,
     schedule: Schedule,
     draws: Vec<Draw>,
-    shown_hour: u32,
+    title: String,
     exit: bool,
 }
 
+/// 실행 옵션: terrive_client [--server 주소:포트] [--name 이름] [--offline]
+struct Options {
+    server: String,
+    name: String,
+    offline: bool,
+}
+
+impl Options {
+    fn parse() -> Self {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let value = |flag: &str| {
+            let i = args.iter().position(|a| a == flag)?;
+            args.get(i + 1).cloned()
+        };
+        Self {
+            server: value("--server")
+                .unwrap_or_else(|| format!("127.0.0.1:{}", terrive_shared::protocol::DEFAULT_PORT)),
+            name: value("--name").unwrap_or_default(),
+            offline: args.iter().any(|a| a == "--offline"),
+        }
+    }
+}
+
 impl Client {
-    fn new() -> Self {
+    fn new(options: Options) -> Self {
         let mut world = World::new();
         world.insert_resource(terrive_shared::new_world_clock());
         world.insert_resource(Input::default());
         world.insert_resource(OrbitCamera::new());
 
+        if options.offline {
+            println!("[net] 오프라인 모드");
+        } else {
+            match terrive_net::resolve(&options.server)
+                .and_then(|addr| NetClient::connect(addr, options.name.clone()))
+            {
+                Ok(net) => {
+                    println!("[net] 서버 {}에 접속 시도 중...", net.server());
+                    world.insert_resource(net);
+                }
+                Err(e) => eprintln!(
+                    "[net] 서버 주소 오류 ({}): {e}. 오프라인으로 실행합니다.",
+                    options.server
+                ),
+            }
+        }
+
         let mut schedule = Schedule::new();
+        schedule.add("net_receive", net::net_receive);
         schedule.add("player_input", systems::player_input);
         schedule.add("movement", movement_system);
+        schedule.add("net_send", net::net_send);
+        schedule.add("remote_smoothing", net::remote_smoothing);
         schedule.add("walk_animation", systems::walk_animation);
         schedule.add("camera_follow", systems::camera_follow);
 
@@ -60,7 +106,7 @@ impl Client {
             world,
             schedule,
             draws: Vec::new(),
-            shown_hour: u32::MAX,
+            title: String::new(),
             exit: false,
         }
     }
@@ -75,11 +121,7 @@ impl Client {
                 ..Default::default()
             },
             WalkAnim::default(),
-            CharacterLook {
-                outfit: [0.95, 0.42, 0.32],
-                skin: [1.00, 0.84, 0.70],
-                hat: [0.25, 0.45, 0.95],
-            },
+            CharacterLook::from_index(0),
             LocalPlayer,
         ));
     }
@@ -97,20 +139,38 @@ impl Client {
         renderer.render(&scene)
     }
 
+    fn online(&self) -> bool {
+        self.world
+            .try_resource::<NetClient>()
+            .is_some_and(|n| matches!(n.state, NetState::Connected { .. }))
+    }
+
     fn update_title(&mut self) {
         let clock = self.world.resource::<WorldClock>();
-        let hour = clock.hour() as u32;
-        if hour == self.shown_hour {
-            return;
+        let status = match self.world.try_resource::<NetClient>().map(|n| &n.state) {
+            None => "오프라인".to_string(),
+            Some(NetState::Connecting) => "서버 접속 중...".to_string(),
+            Some(NetState::Connected { players, .. }) => format!("온라인 {players}명"),
+            Some(NetState::Rejected(reason)) => format!("접속 거부: {reason}"),
+        };
+        let title = format!(
+            "Terrive — {}일차 {:02}시 · {status}   [{CONTROLS}]",
+            clock.day() + 1,
+            clock.hour() as u32
+        );
+        if title != self.title {
+            if let Some(win) = &self.window {
+                win.set_title(&title);
+            }
+            self.title = title;
         }
-        self.shown_hour = hour;
-        if let Some(win) = &self.window {
-            win.set_title(&format!(
-                "Terrive — {}일차 {:02}시   [WASD 이동 · Shift 달리기 · Space 점프 · 우클릭 드래그 시점 · 휠 줌 · T 시간 빨리]",
-                clock.day() + 1,
-                hour
-            ));
+    }
+
+    fn quit(&mut self) -> Flow {
+        if let Some(net) = self.world.try_resource_mut::<NetClient>() {
+            net.say_goodbye();
         }
+        Flow::Exit
     }
 }
 
@@ -132,7 +192,11 @@ impl App for Client {
             cone: renderer.upload_mesh(&MeshData::cone(10)),
         };
         self.world.insert_resource(meshes);
-        scenery::spawn(&mut self.world, WORLD_SEED, &meshes);
+        scenery::spawn(
+            &mut self.world,
+            terrive_shared::worldgen::WORLD_SEED,
+            &meshes,
+        );
         self.spawn_local_player();
         println!(
             "[client] 엔티티 {}개, 시스템: {}",
@@ -162,10 +226,11 @@ impl App for Client {
 
     fn frame(&mut self, dt: f64) -> Flow {
         if self.exit {
-            return Flow::Exit;
+            return self.quit();
         }
         let dt = dt.min(0.1); // 창을 끌거나 멈췄다 돌아와도 순간이동하지 않게
-        let time_scale = if self.world.resource::<Input>().held(Key::T) {
+        // 온라인이면 시각은 서버가 정한다
+        let time_scale = if !self.online() && self.world.resource::<Input>().held(Key::T) {
             FAST_TIME
         } else {
             1.0
@@ -180,7 +245,7 @@ impl App for Client {
 
         if let Err(e) = self.render() {
             eprintln!("렌더링 오류: {e}");
-            return Flow::Exit;
+            return self.quit();
         }
         Flow::Continue
     }
@@ -192,7 +257,7 @@ fn main() {
         width: 1280,
         height: 720,
     };
-    if let Err(e) = terrive_platform::run(config, Client::new()) {
+    if let Err(e) = terrive_platform::run(config, Client::new(Options::parse())) {
         eprintln!("실행 오류: {e}");
         std::process::exit(1);
     }

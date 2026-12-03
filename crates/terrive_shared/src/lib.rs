@@ -2,6 +2,8 @@
 
 pub mod components;
 pub mod movement;
+pub mod protocol;
+pub mod worldgen;
 
 /// 프로토콜이 호환되지 않게 바뀔 때마다 올린다.
 pub const PROTOCOL_VERSION: u32 = 1;

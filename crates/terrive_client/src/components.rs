@@ -26,6 +26,60 @@ pub struct CharacterLook {
     pub hat: Rgb,
 }
 
+const OUTFITS: [Rgb; 8] = [
+    [0.95, 0.42, 0.32],
+    [0.30, 0.62, 0.95],
+    [0.98, 0.78, 0.25],
+    [0.55, 0.85, 0.45],
+    [0.80, 0.50, 0.95],
+    [0.98, 0.60, 0.75],
+    [0.35, 0.80, 0.80],
+    [0.95, 0.95, 0.92],
+];
+const HATS: [Rgb; 8] = [
+    [0.25, 0.45, 0.95],
+    [0.95, 0.35, 0.35],
+    [0.40, 0.30, 0.75],
+    [0.95, 0.60, 0.20],
+    [0.25, 0.65, 0.45],
+    [0.30, 0.30, 0.38],
+    [0.98, 0.85, 0.35],
+    [0.85, 0.30, 0.55],
+];
+const SKINS: [Rgb; 4] = [
+    [1.00, 0.84, 0.70],
+    [0.92, 0.72, 0.56],
+    [0.75, 0.55, 0.40],
+    [0.55, 0.38, 0.28],
+];
+
+impl CharacterLook {
+    /// 서버가 정해준 생김새 번호 → 색 조합
+    pub fn from_index(i: u8) -> Self {
+        let i = i as usize;
+        Self {
+            outfit: OUTFITS[i % OUTFITS.len()],
+            hat: HATS[i % HATS.len()],
+            skin: SKINS[(i / 2) % SKINS.len()],
+        }
+    }
+}
+
+/// 서버에서 온 다른 플레이어 (서버 엔티티 번호)
+#[derive(Debug, Clone, Copy)]
+pub struct Remote {
+    pub id: u64,
+}
+
+/// 서버가 알려준 최신 상태. 화면에서는 이 값을 향해 부드럽게 따라간다.
+#[derive(Debug, Clone, Copy)]
+pub struct NetTarget {
+    pub position: terrive_math::Vec3,
+    pub yaw: f32,
+    /// 마지막 갱신 후 지난 시간 (초). 오래되면 사라진 것으로 본다.
+    pub age: f32,
+}
+
 /// 걷기 애니메이션 진행 상태
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WalkAnim {

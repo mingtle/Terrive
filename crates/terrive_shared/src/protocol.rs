@@ -1,0 +1,360 @@
+//! Terrive 네트워크 프로토콜 (UDP)
+//!
+//! 패킷 = MAGIC(u32) + 종류(u8) + 내용
+//!
+//! 접속 흐름:
+//!   클라이언트 → Hello (응답이 올 때까지 0.5초마다 재전송)
+//!   서버 → Welcome (클라이언트 번호, 내 엔티티, 월드 시드, 시각)
+//!   클라이언트 → Input (매 프레임, 순번 포함)
+//!   서버 → Snapshot (매 틱, 주변 존재들의 상태. 여러 패킷으로 나뉠 수 있음)
+//!   클라이언트 → Bye (종료 시). 5초간 소식이 없으면 서버가 정리한다.
+
+use terrive_math::Vec3;
+use terrive_net::{MAX_PACKET, Reader, Writer};
+
+pub const MAGIC: u32 = 0x5452_5631; // "TRV1"
+pub const DEFAULT_PORT: u16 = 7777;
+/// 이 시간 동안 아무 패킷도 없으면 연결이 끊긴 것으로 본다
+pub const TIMEOUT_SECS: f32 = 5.0;
+pub const MAX_PLAYERS: usize = 64;
+
+const HEADER: usize = 5;
+const SNAPSHOT_HEADER: usize = 4 + 8 + 8 + 4 + 2;
+const ENTITY_STATE_SIZE: usize = 8 + 12 + 4 + 4 + 4 + 1 + 1;
+/// 스냅샷 패킷 하나에 담을 수 있는 엔티티 수
+pub const ENTITIES_PER_SNAPSHOT: usize =
+    (MAX_PACKET - HEADER - SNAPSHOT_HEADER) / ENTITY_STATE_SIZE;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClientMsg {
+    Hello {
+        version: u32,
+        name: String,
+    },
+    Input {
+        seq: u32,
+        /// 월드 기준 수평 이동 방향 (x, z), 길이 0~1
+        dir_x: f32,
+        dir_z: f32,
+        run: bool,
+        jump: bool,
+    },
+    Bye,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerMsg {
+    Welcome {
+        client_id: u32,
+        /// 서버 월드에서 내 캐릭터의 엔티티 번호
+        entity: u64,
+        world_seed: u64,
+        tick_rate: u32,
+    },
+    Reject {
+        reason: String,
+    },
+    Snapshot(Snapshot),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub tick: u32,
+    pub day: u64,
+    pub time_of_day: f64,
+    /// 서버가 마지막으로 처리한 이 클라이언트의 입력 순번
+    pub ack_input: u32,
+    pub entities: Vec<EntityState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EntityState {
+    pub id: u64,
+    pub position: Vec3,
+    pub yaw: f32,
+    pub vertical_speed: f32,
+    pub ground_speed: f32,
+    pub on_ground: bool,
+    /// 생김새 번호 (클라이언트 팔레트에서 색을 고른다)
+    pub look: u8,
+}
+
+fn header(kind: u8) -> Writer {
+    let mut w = Writer::new();
+    w.u32(MAGIC).u8(kind);
+    w
+}
+
+fn open(bytes: &[u8]) -> Option<(u8, Reader<'_>)> {
+    let mut r = Reader::new(bytes);
+    if r.u32()? != MAGIC {
+        return None;
+    }
+    let kind = r.u8()?;
+    Some((kind, r))
+}
+
+impl ClientMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let w = match self {
+            ClientMsg::Hello { version, name } => {
+                let mut w = header(1);
+                w.u32(*version).string(name);
+                w
+            }
+            ClientMsg::Input {
+                seq,
+                dir_x,
+                dir_z,
+                run,
+                jump,
+            } => {
+                let mut w = header(2);
+                w.u32(*seq).f32(*dir_x).f32(*dir_z).bool(*run).bool(*jump);
+                w
+            }
+            ClientMsg::Bye => header(3),
+        };
+        w.into_bytes()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (kind, mut r) = open(bytes)?;
+        let msg = match kind {
+            1 => ClientMsg::Hello {
+                version: r.u32()?,
+                name: r.string()?,
+            },
+            2 => ClientMsg::Input {
+                seq: r.u32()?,
+                dir_x: r.f32()?,
+                dir_z: r.f32()?,
+                run: r.bool()?,
+                jump: r.bool()?,
+            },
+            3 => ClientMsg::Bye,
+            _ => return None,
+        };
+        r.is_empty().then_some(msg)
+    }
+}
+
+impl ServerMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let w = match self {
+            ServerMsg::Welcome {
+                client_id,
+                entity,
+                world_seed,
+                tick_rate,
+            } => {
+                let mut w = header(1);
+                w.u32(*client_id)
+                    .u64(*entity)
+                    .u64(*world_seed)
+                    .u32(*tick_rate);
+                w
+            }
+            ServerMsg::Reject { reason } => {
+                let mut w = header(2);
+                w.string(reason);
+                w
+            }
+            ServerMsg::Snapshot(s) => {
+                let mut w = header(3);
+                w.u32(s.tick)
+                    .u64(s.day)
+                    .f64(s.time_of_day)
+                    .u32(s.ack_input)
+                    .u16(s.entities.len() as u16);
+                for e in &s.entities {
+                    w.u64(e.id)
+                        .vec3(e.position)
+                        .f32(e.yaw)
+                        .f32(e.vertical_speed)
+                        .f32(e.ground_speed)
+                        .bool(e.on_ground)
+                        .u8(e.look);
+                }
+                w
+            }
+        };
+        w.into_bytes()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (kind, mut r) = open(bytes)?;
+        let msg = match kind {
+            1 => ServerMsg::Welcome {
+                client_id: r.u32()?,
+                entity: r.u64()?,
+                world_seed: r.u64()?,
+                tick_rate: r.u32()?,
+            },
+            2 => ServerMsg::Reject {
+                reason: r.string()?,
+            },
+            3 => {
+                let tick = r.u32()?;
+                let day = r.u64()?;
+                let time_of_day = r.f64()?;
+                let ack_input = r.u32()?;
+                let count = r.u16()? as usize;
+                if count > ENTITIES_PER_SNAPSHOT {
+                    return None;
+                }
+                let mut entities = Vec::with_capacity(count);
+                for _ in 0..count {
+                    entities.push(EntityState {
+                        id: r.u64()?,
+                        position: r.vec3()?,
+                        yaw: r.f32()?,
+                        vertical_speed: r.f32()?,
+                        ground_speed: r.f32()?,
+                        on_ground: r.bool()?,
+                        look: r.u8()?,
+                    });
+                }
+                ServerMsg::Snapshot(Snapshot {
+                    tick,
+                    day,
+                    time_of_day,
+                    ack_input,
+                    entities,
+                })
+            }
+            _ => return None,
+        };
+        r.is_empty().then_some(msg)
+    }
+}
+
+/// 엔티티가 많으면 스냅샷을 패킷 크기에 맞게 여러 개로 나눈다.
+pub fn split_snapshot(
+    tick: u32,
+    day: u64,
+    time_of_day: f64,
+    ack_input: u32,
+    entities: &[EntityState],
+) -> Vec<Vec<u8>> {
+    let chunks: Vec<&[EntityState]> = if entities.is_empty() {
+        vec![&entities[..0]]
+    } else {
+        entities.chunks(ENTITIES_PER_SNAPSHOT).collect()
+    };
+    chunks
+        .into_iter()
+        .map(|chunk| {
+            ServerMsg::Snapshot(Snapshot {
+                tick,
+                day,
+                time_of_day,
+                ack_input,
+                entities: chunk.to_vec(),
+            })
+            .encode()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(id: u64) -> EntityState {
+        EntityState {
+            id,
+            position: Vec3::new(id as f32, 0.5, -2.0),
+            yaw: 1.25,
+            vertical_speed: -3.0,
+            ground_speed: 5.0,
+            on_ground: false,
+            look: 3,
+        }
+    }
+
+    #[test]
+    fn client_messages_roundtrip() {
+        for m in [
+            ClientMsg::Hello {
+                version: 1,
+                name: "민트".into(),
+            },
+            ClientMsg::Input {
+                seq: 42,
+                dir_x: 0.6,
+                dir_z: -0.8,
+                run: true,
+                jump: false,
+            },
+            ClientMsg::Bye,
+        ] {
+            assert_eq!(ClientMsg::decode(&m.encode()), Some(m));
+        }
+    }
+
+    #[test]
+    fn server_messages_roundtrip() {
+        for m in [
+            ServerMsg::Welcome {
+                client_id: 7,
+                entity: 99,
+                world_seed: 5,
+                tick_rate: 20,
+            },
+            ServerMsg::Reject {
+                reason: "가득 참".into(),
+            },
+            ServerMsg::Snapshot(Snapshot {
+                tick: 100,
+                day: 2,
+                time_of_day: 43200.5,
+                ack_input: 41,
+                entities: vec![state(1), state(2)],
+            }),
+        ] {
+            assert_eq!(ServerMsg::decode(&m.encode()), Some(m));
+        }
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert_eq!(ClientMsg::decode(b"hello world"), None);
+        assert_eq!(ServerMsg::decode(&[]), None);
+        let mut bytes = ClientMsg::Bye.encode();
+        bytes.push(0); // 뒤에 쓰레기
+        assert_eq!(ClientMsg::decode(&bytes), None);
+        let truncated = &ServerMsg::Snapshot(Snapshot {
+            tick: 1,
+            day: 0,
+            time_of_day: 0.0,
+            ack_input: 0,
+            entities: vec![state(1)],
+        })
+        .encode()[..20];
+        assert_eq!(ServerMsg::decode(truncated), None);
+    }
+
+    #[test]
+    fn snapshots_fit_in_packets() {
+        let many: Vec<_> = (0..(ENTITIES_PER_SNAPSHOT as u64 * 2 + 5))
+            .map(state)
+            .collect();
+        let packets = split_snapshot(1, 0, 0.0, 0, &many);
+        assert_eq!(packets.len(), 3);
+        let mut total = 0;
+        for p in &packets {
+            assert!(p.len() <= MAX_PACKET);
+            match ServerMsg::decode(p) {
+                Some(ServerMsg::Snapshot(s)) => total += s.entities.len(),
+                _ => panic!("디코드 실패"),
+            }
+        }
+        assert_eq!(total, many.len());
+        assert_eq!(
+            split_snapshot(1, 0, 0.0, 0, &[]).len(),
+            1,
+            "빈 스냅샷도 시각 동기화용으로 보냄"
+        );
+    }
+}

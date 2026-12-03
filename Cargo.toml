@@ -10,6 +10,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 terrive_core = { path = "crates/terrive_core" }
 terrive_math = { path = "crates/terrive_math" }
+terrive_net = { path = "crates/terrive_net" }
 terrive_shared = { path = "crates/terrive_shared" }
 terrive_platform = { path = "crates/terrive_platform" }
 terrive_render = { path = "crates/terrive_render" }

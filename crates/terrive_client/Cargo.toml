@@ -10,3 +10,4 @@ terrive_shared.workspace = true
 terrive_platform.workspace = true
 terrive_render.workspace = true
 terrive_math.workspace = true
+terrive_net.workspace = true

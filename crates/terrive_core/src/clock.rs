@@ -27,6 +27,17 @@ impl WorldClock {
         self.time_of_day = total.rem_euclid(SECONDS_PER_DAY);
     }
 
+    /// 서버 시각에 맞춘다 (네트워크 동기화)
+    pub fn set(&mut self, day: u64, time_of_day: f64) {
+        self.day = day;
+        self.time_of_day = time_of_day.rem_euclid(SECONDS_PER_DAY);
+    }
+
+    /// 하루 중 경과한 게임 초
+    pub fn time_of_day(&self) -> f64 {
+        self.time_of_day
+    }
+
     pub fn day(&self) -> u64 {
         self.day
     }

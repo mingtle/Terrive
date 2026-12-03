@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 terrive_core.workspace = true
 terrive_shared.workspace = true
+terrive_math.workspace = true
+terrive_net.workspace = true

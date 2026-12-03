@@ -1,19 +1,35 @@
-//! Terrive 서버: 월드의 최종 판정자. 지금은 월드 시간만 진행한다.
+//! Terrive 서버: 월드의 최종 판정자.
+//!
+//! 사용법: terrive_server [--port 7777]
+
+mod game;
 
 use std::thread;
 use std::time::{Duration, Instant};
 
 use terrive_core::FixedTimestep;
+use terrive_net::Endpoint;
+use terrive_shared::protocol::DEFAULT_PORT;
 use terrive_shared::{PROTOCOL_VERSION, TICK_RATE};
 
 fn main() {
-    let mut clock = terrive_shared::new_world_clock();
-    let mut timestep = FixedTimestep::from_rate(TICK_RATE);
-    let tick_interval = Duration::from_secs_f64(timestep.step());
-    let mut tick: u64 = 0;
-    let mut shown_hour = u32::MAX;
+    let port = parse_port().unwrap_or(DEFAULT_PORT);
+    let endpoint = match Endpoint::bind(("0.0.0.0", port)) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("[server] 포트 {port}를 열 수 없습니다: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!(
+        "[server] Terrive 서버 시작: UDP {port} (protocol v{PROTOCOL_VERSION}, {TICK_RATE} tick/s)"
+    );
 
-    println!("[server] Terrive 서버 시작 (protocol v{PROTOCOL_VERSION}, {TICK_RATE} tick/s)");
+    let mut server = game::Server::new(endpoint);
+    let mut timestep = FixedTimestep::from_rate(TICK_RATE);
+    let step = timestep.step();
+    let tick_interval = Duration::from_secs_f64(step);
+    let mut shown_hour = u32::MAX;
 
     let mut last = Instant::now();
     loop {
@@ -21,24 +37,34 @@ fn main() {
         let ticks = timestep.accumulate(now.duration_since(last).as_secs_f64());
         last = now;
 
-        for _ in 0..ticks {
-            tick += 1;
-            clock.advance(timestep.step());
-            // 이후 여기에 이동, 경제, NPC 등 월드 시뮬레이션이 들어간다.
+        server.receive();
+        for _ in 0..ticks.min(5) {
+            server.tick(step as f32);
+        }
+        if ticks > 0 {
+            server.broadcast();
         }
 
-        let hour = clock.hour() as u32;
+        let hour = server.clock().hour() as u32;
         if hour != shown_hour {
             shown_hour = hour;
             println!(
-                "[server] tick {tick:>8} | {}일차 {hour:02}:00",
-                clock.day() + 1
+                "[server] {}일차 {hour:02}:00 | 접속 {}명",
+                server.clock().day() + 1,
+                server.player_count()
             );
         }
 
+        // 다음 틱까지 쉬되, 입력에 빨리 반응하도록 짧게 나눠 잔다
         let elapsed = now.elapsed();
         if elapsed < tick_interval {
-            thread::sleep(tick_interval - elapsed);
+            thread::sleep((tick_interval - elapsed).min(Duration::from_millis(5)));
         }
     }
+}
+
+fn parse_port() -> Option<u16> {
+    let args: Vec<String> = std::env::args().collect();
+    let i = args.iter().position(|a| a == "--port")?;
+    args.get(i + 1)?.parse().ok()
 }

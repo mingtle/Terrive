@@ -1,17 +1,14 @@
-//! 임시 풍경: 들판, 나무, 바위, 꽃을 엔티티로 만든다. 시드가 같으면 항상 같은 배치.
-//! 나중에는 서버가 월드 데이터를 내려주게 된다.
+//! 풍경: 공용 월드 생성 규칙(terrive_shared::worldgen)의 결과에 모양과 색을 입힌다.
+//! 서버도 같은 시드로 같은 배치를 만들어 충돌을 판정한다.
 
-use terrive_core::Rng;
 use terrive_core::ecs::World;
 use terrive_math::{Mat4, Vec3};
 use terrive_render::{MeshId, Rgb};
-use terrive_shared::WORLD_HALF;
 use terrive_shared::components::{Collider, Transform};
+use terrive_shared::worldgen::{self, Prop, PropKind};
 
 use crate::Meshes;
 use crate::components::{Model, Part};
-
-const SPAWN_CLEAR_RADIUS: f32 = 7.0;
 
 const GRASS: Rgb = [0.36, 0.66, 0.24];
 const LEAF_GREENS: [Rgb; 4] = [
@@ -40,8 +37,6 @@ fn part(mesh: MeshId, pos: Vec3, scale: Vec3, color: Rgb, outline: bool) -> Part
 }
 
 pub fn spawn(world: &mut World, seed: u64, meshes: &Meshes) {
-    let mut rng = Rng::new(seed);
-
     world.spawn_with((
         Transform::default(),
         Model {
@@ -49,116 +44,86 @@ pub fn spawn(world: &mut World, seed: u64, meshes: &Meshes) {
         },
     ));
 
-    let spot = |rng: &mut Rng| loop {
-        let x = rng.range(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
-        let z = rng.range(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
-        if x * x + z * z > SPAWN_CLEAR_RADIUS * SPAWN_CLEAR_RADIUS {
-            return Vec3::new(x, 0.0, z);
-        }
-    };
-    let random_yaw = |rng: &mut Rng| rng.range(0.0, std::f32::consts::TAU);
-
-    // 둥근 활엽수 (가끔 꽃나무)
-    for _ in 0..110 {
-        let p = spot(&mut rng);
-        let s = rng.range(0.8, 1.4);
-        let yaw = random_yaw(&mut rng);
-        let leaf = if rng.next_f32() < 0.15 {
-            *rng.pick(&BLOSSOMS)
-        } else {
-            *rng.pick(&LEAF_GREENS)
+    for prop in worldgen::generate(seed) {
+        let model = Model {
+            parts: parts(&prop, meshes),
         };
-        let trunk_h = 1.6 * s;
-        let crown = 2.4 * s;
-        let parts = vec![
-            part(
+        let transform = Transform::at(prop.position).with_yaw(prop.yaw);
+        match prop.collider_radius() {
+            Some(radius) => world.spawn_with((transform, model, Collider { radius })),
+            None => world.spawn_with((transform, model)),
+        };
+    }
+}
+
+fn parts(prop: &Prop, meshes: &Meshes) -> Vec<Part> {
+    let s = prop.size;
+    match &prop.kind {
+        PropKind::RoundTree { leaf, blossom } => {
+            let leaf = if *blossom {
+                BLOSSOMS[*leaf as usize % BLOSSOMS.len()]
+            } else {
+                LEAF_GREENS[*leaf as usize % LEAF_GREENS.len()]
+            };
+            let trunk_h = 1.6 * s;
+            let crown = 2.4 * s;
+            vec![
+                part(
+                    meshes.cube,
+                    Vec3::Y * (trunk_h * 0.5),
+                    Vec3::new(0.35 * s, trunk_h, 0.35 * s),
+                    TRUNK,
+                    true,
+                ),
+                part(
+                    meshes.sphere,
+                    Vec3::Y * (trunk_h + crown * 0.35),
+                    Vec3::splat(crown),
+                    leaf,
+                    true,
+                ),
+                part(
+                    meshes.sphere,
+                    Vec3::new(crown * 0.35, trunk_h + crown * 0.15, 0.0),
+                    Vec3::splat(crown * 0.65),
+                    leaf,
+                    true,
+                ),
+            ]
+        }
+        PropKind::Pine { leaf } => {
+            let green = LEAF_GREENS[*leaf as usize % LEAF_GREENS.len()];
+            let mut parts = vec![part(
                 meshes.cube,
-                Vec3::Y * (trunk_h * 0.5),
-                Vec3::new(0.35 * s, trunk_h, 0.35 * s),
+                Vec3::Y * (0.5 * s),
+                Vec3::new(0.3 * s, s, 0.3 * s),
                 TRUNK,
                 true,
-            ),
-            part(
-                meshes.sphere,
-                Vec3::Y * (trunk_h + crown * 0.35),
-                Vec3::splat(crown),
-                leaf,
-                true,
-            ),
-            part(
-                meshes.sphere,
-                Vec3::new(crown * 0.35, trunk_h + crown * 0.15, 0.0),
-                Vec3::splat(crown * 0.65),
-                leaf,
-                true,
-            ),
-        ];
-        world.spawn_with((
-            Transform::at(p).with_yaw(yaw),
-            Model { parts },
-            Collider { radius: 0.35 * s },
-        ));
-    }
-
-    // 뾰족한 침엽수
-    for _ in 0..60 {
-        let p = spot(&mut rng);
-        let s = rng.range(0.9, 1.6);
-        let yaw = random_yaw(&mut rng);
-        let green = *rng.pick(&LEAF_GREENS);
-        let mut parts = vec![part(
-            meshes.cube,
-            Vec3::Y * (0.5 * s),
-            Vec3::new(0.3 * s, s, 0.3 * s),
-            TRUNK,
-            true,
-        )];
-        for (i, (w, h)) in [(2.2, 1.8), (1.7, 1.5), (1.1, 1.3)].into_iter().enumerate() {
-            parts.push(part(
-                meshes.cone,
-                Vec3::Y * (s * (0.8 + i as f32 * 0.95)),
-                Vec3::new(w * s, h * s, w * s),
-                green,
-                true,
-            ));
-        }
-        world.spawn_with((
-            Transform::at(p).with_yaw(yaw),
-            Model { parts },
-            Collider { radius: 0.3 * s },
-        ));
-    }
-
-    // 납작한 바위
-    for _ in 0..45 {
-        let p = spot(&mut rng);
-        let s = rng.range(0.6, 1.8);
-        let yaw = random_yaw(&mut rng);
-        world.spawn_with((
-            Transform::at(p).with_yaw(yaw),
-            Model {
-                parts: vec![part(
-                    meshes.sphere,
-                    Vec3::Y * (0.15 * s),
-                    Vec3::new(1.3 * s, 0.8 * s, s),
-                    ROCK,
+            )];
+            for (i, (w, h)) in [(2.2, 1.8), (1.7, 1.5), (1.1, 1.3)].into_iter().enumerate() {
+                parts.push(part(
+                    meshes.cone,
+                    Vec3::Y * (s * (0.8 + i as f32 * 0.95)),
+                    Vec3::new(w * s, h * s, w * s),
+                    green,
                     true,
-                )],
-            },
-            Collider { radius: 0.55 * s },
-        ));
-    }
-
-    // 꽃 무리 (충돌 없음): 무리 하나 = 엔티티 하나
-    for _ in 0..70 {
-        let center = spot(&mut rng);
-        let color = *rng.pick(&FLOWERS);
-        let parts = (0..6)
-            .map(|_| {
-                let offset = Vec3::new(rng.range(-1.2, 1.2), 0.18, rng.range(-1.2, 1.2));
-                part(meshes.sphere, offset, Vec3::splat(0.22), color, false)
-            })
-            .collect();
-        world.spawn_with((Transform::at(center), Model { parts }));
+                ));
+            }
+            parts
+        }
+        PropKind::Rock => vec![part(
+            meshes.sphere,
+            Vec3::Y * (0.15 * s),
+            Vec3::new(1.3 * s, 0.8 * s, s),
+            ROCK,
+            true,
+        )],
+        PropKind::Flowers { color, offsets } => {
+            let color = FLOWERS[*color as usize % FLOWERS.len()];
+            offsets
+                .iter()
+                .map(|o| part(meshes.sphere, *o, Vec3::splat(0.22), color, false))
+                .collect()
+        }
     }
 }

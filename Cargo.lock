@@ -1612,6 +1612,7 @@ version = "0.1.0"
 dependencies = [
  "terrive_core",
  "terrive_math",
+ "terrive_net",
  "terrive_platform",
  "terrive_render",
  "terrive_shared",
@@ -1624,6 +1625,13 @@ version = "0.1.0"
 [[package]]
 name = "terrive_math"
 version = "0.1.0"
+
+[[package]]
+name = "terrive_net"
+version = "0.1.0"
+dependencies = [
+ "terrive_math",
+]
 
 [[package]]
 name = "terrive_platform"
@@ -1648,6 +1656,8 @@ name = "terrive_server"
 version = "0.1.0"
 dependencies = [
  "terrive_core",
+ "terrive_math",
+ "terrive_net",
  "terrive_shared",
 ]
 
@@ -1657,6 +1667,7 @@ version = "0.1.0"
 dependencies = [
  "terrive_core",
  "terrive_math",
+ "terrive_net",
 ]
 
 [[package]]

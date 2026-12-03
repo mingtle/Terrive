@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use terrive_core::WorldClock;
 use terrive_core::ecs::{Entity, World};
+use terrive_net::secure::{SecureClient, SecureError, fingerprint};
 use terrive_net::{Conditions, Endpoint};
 use terrive_shared::PROTOCOL_VERSION;
 use terrive_shared::components::{Action, InZone, Motion, Pose, Transform};
@@ -54,8 +55,12 @@ pub enum NetState {
 }
 
 pub struct NetClient {
-    endpoint: Endpoint,
+    endpoint: SecureClient,
     server: SocketAddr,
+    /// 사용자가 적은 서버 주소 (서버 신원 키를 기억할 때 이름으로 쓴다)
+    server_label: String,
+    /// 처음 접속하는 서버라 키를 아직 기억하지 않았다
+    learning_key: bool,
     name: String,
     token: [u8; TOKEN_LEN],
     pub state: NetState,
@@ -80,6 +85,8 @@ pub struct NetClient {
 impl NetClient {
     pub fn connect(
         server: SocketAddr,
+        server_label: String,
+        trusted: Option<[u8; 32]>,
         name: String,
         token: [u8; TOKEN_LEN],
         conditions: Conditions,
@@ -95,8 +102,10 @@ impl NetClient {
             endpoint.simulate(conditions);
         }
         Ok(Self {
-            endpoint,
+            endpoint: SecureClient::new(endpoint, server, trusted),
             server,
+            server_label,
+            learning_key: trusted.is_none(),
             name,
             token,
             state: NetState::Connecting,
@@ -200,6 +209,15 @@ pub fn net_receive(world: &mut World, dt: f32) {
         net.endpoint.flush();
 
         while let Some((from, bytes)) = net.endpoint.receive() {
+            if net.learning_key
+                && let Some(key) = net.endpoint.server_key()
+            {
+                net.learning_key = false;
+                println!("[net] 처음 접속하는 서버: 키 지문 {}를 기억합니다", fingerprint(&key));
+                if let Err(e) = crate::identity::remember_server_key(&net.server_label, &key) {
+                    eprintln!("[net] 서버 키를 저장하지 못함: {e}");
+                }
+            }
             if from != net.server {
                 continue; // 서버가 아닌 곳에서 온 패킷은 무시
             }
@@ -323,12 +341,26 @@ pub fn net_receive(world: &mut World, dt: f32) {
             }
         }
 
+        // 서버 신원 키가 기억과 다르다: 가짜 서버일 수 있으니 접속하지 않는다
+        if let Some(SecureError::KeyMismatch { expected, got }) = net.endpoint.error()
+            && !matches!(net.state, NetState::Rejected(_))
+        {
+            let reason = format!(
+                "서버 키가 바뀌었습니다 (기억 {} / 지금 {}). 서버를 다시 설치한 게 확실하면 known_servers.txt에서 그 줄을 지우세요",
+                fingerprint(expected),
+                fingerprint(got)
+            );
+            eprintln!("[net] {reason}");
+            net.state = NetState::Rejected(reason);
+        }
+
         // 서버가 사라짐 → 다시 접속 시도
         if matches!(net.state, NetState::Connected { .. })
             && net.last_heard.elapsed().as_secs_f32() > TIMEOUT_SECS
         {
             eprintln!("[net] 서버 응답 없음. 다시 접속을 시도합니다.");
             net.state = NetState::Connecting;
+            net.endpoint.reset();
             net.my_id = None;
             net.clock.reset();
             net.ping_ms = None;

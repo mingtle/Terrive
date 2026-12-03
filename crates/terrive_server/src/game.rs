@@ -11,7 +11,7 @@ use terrive_core::WorldClock;
 use terrive_core::ecs::{Entity, World};
 use terrive_core::sha256::sha256;
 use terrive_math::Vec3;
-use terrive_net::Endpoint;
+use terrive_net::secure::SecureServer;
 use terrive_shared::components::{Action, InZone, Motion, MoveInput, Mover, Transform};
 use terrive_shared::home::DecorPiece;
 use terrive_shared::items::{self, Inventory, ItemId, format_coins, object_particle};
@@ -102,7 +102,7 @@ struct PendingLogin {
 }
 
 pub struct Server {
-    endpoint: Endpoint,
+    endpoint: SecureServer,
     world: World,
     clients: HashMap<SocketAddr, Client>,
     store: StoreWorker,
@@ -127,7 +127,7 @@ pub struct Server {
 
 impl Server {
     /// 저장소에서 월드 상태(시각)를 불러오고, 이후 저장 작업은 별도 스레드로 넘긴다.
-    pub fn new(endpoint: Endpoint, mut store: Box<dyn Store>) -> Self {
+    pub fn new(endpoint: SecureServer, mut store: Box<dyn Store>) -> Self {
         let mut world = World::new();
         let mut clock = terrive_shared::new_world_clock();
         println!("[server] 저장소: {}", store.describe());
@@ -725,6 +725,7 @@ impl Server {
                 });
             }
             self.world.despawn(c.entity);
+            self.endpoint.forget(addr);
             println!("[server] 퇴장: 계정 {} {} ({reason})", c.id, c.name);
         }
     }
@@ -1035,15 +1036,28 @@ fn welcome(c: &Client) -> ServerMsg {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use terrive_net::Conditions;
+    use terrive_net::secure::{SecureClient, ServerIdentity};
+    use terrive_net::{Conditions, Endpoint};
     use terrive_shared::TICK_DT;
     use terrive_shared::prediction::{Body, Predictor};
     use terrive_shared::protocol::{MAX_INPUTS_PER_PACKET, Snapshot, TOKEN_LEN};
     use terrive_store::MemoryStore;
 
+    /// 시험용 서버에 붙는 암호화된 클라이언트
+    fn client_of(server_addr: SocketAddr) -> SecureClient {
+        SecureClient::new(
+            Endpoint::bind("127.0.0.1:0").unwrap(),
+            server_addr,
+            Some(ServerIdentity::from_seed([42; 32]).public_key()),
+        )
+    }
+
     fn new_server(store: &MemoryStore) -> (Server, SocketAddr) {
         let server = Server::new(
-            Endpoint::bind("127.0.0.1:0").unwrap(),
+            SecureServer::new(
+                Endpoint::bind("127.0.0.1:0").unwrap(),
+                ServerIdentity::from_seed([42; 32]),
+            ),
             Box::new(store.clone()),
         );
         let addr = server.endpoint.local_addr().unwrap();
@@ -1063,7 +1077,7 @@ mod tests {
     fn join(
         server: &mut Server,
         server_addr: SocketAddr,
-        client: &mut Endpoint,
+        client: &mut SecureClient,
         token: u8,
     ) -> (Entity, u64) {
         drain(client); // 이전 접속에서 남은 패킷
@@ -1081,7 +1095,7 @@ mod tests {
     }
 
     /// 서버가 처리할 시간을 주며 클라이언트 쪽 패킷을 기다린다
-    fn pump(server: &mut Server, client: &mut Endpoint) -> Vec<ServerMsg> {
+    fn pump(server: &mut Server, client: &mut SecureClient) -> Vec<ServerMsg> {
         pump_for(server, client, |_| true)
     }
 
@@ -1089,7 +1103,7 @@ mod tests {
     /// 주기적으로 다시 보내는 지갑·근무 같은 패킷이 먼저 와도 기다린 것을 놓치지 않는다.
     fn pump_for(
         server: &mut Server,
-        client: &mut Endpoint,
+        client: &mut SecureClient,
         wanted: impl Fn(&ServerMsg) -> bool,
     ) -> Vec<ServerMsg> {
         let mut out = Vec::new();
@@ -1134,9 +1148,9 @@ mod tests {
     }
 
     /// 새 서버와 접속한 클라이언트 하나. (서버, 서버 주소, 클라이언트, 내 엔티티)
-    fn connected() -> (Server, SocketAddr, Endpoint, Entity) {
+    fn connected() -> (Server, SocketAddr, SecureClient, Entity) {
         let (mut server, server_addr) = new_server(&MemoryStore::new());
-        let mut client = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut client = client_of(server_addr);
         let (me, _) = join(&mut server, server_addr, &mut client, 1);
         (server, server_addr, client, me)
     }
@@ -1249,7 +1263,7 @@ mod tests {
         let account;
         {
             let (mut server, server_addr) = new_server(&store);
-            let mut client = Endpoint::bind("127.0.0.1:0").unwrap();
+            let mut client = client_of(server_addr);
             let (me, id) = join(&mut server, server_addr, &mut client, 42);
             account = id;
             let frames: Vec<_> = (1..=8).map(|seq| frame(seq, 1.0, 0.0)).collect();
@@ -1266,7 +1280,7 @@ mod tests {
 
         // 서버를 다시 켜고 같은 토큰으로 접속 → 같은 계정, 같은 자리
         let (mut server, server_addr) = new_server(&store);
-        let mut client = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut client = client_of(server_addr);
         let (me, id) = join(&mut server, server_addr, &mut client, 42);
         assert_eq!(id, account);
         let restored = position(&server, me);
@@ -1276,7 +1290,7 @@ mod tests {
         );
 
         // 다른 토큰은 다른 계정
-        let mut other = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut other = client_of(server_addr);
         let (_, other_id) = join(&mut server, server_addr, &mut other, 43);
         assert_ne!(other_id, account);
     }
@@ -1299,8 +1313,8 @@ mod tests {
     #[test]
     fn same_account_elsewhere_kicks_old_connection() {
         let (mut server, server_addr) = new_server(&MemoryStore::new());
-        let mut first = Endpoint::bind("127.0.0.1:0").unwrap();
-        let mut second = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut first = client_of(server_addr);
+        let mut second = client_of(server_addr);
         let (_, a) = join(&mut server, server_addr, &mut first, 9);
         let (_, b) = join(&mut server, server_addr, &mut second, 9);
         assert_eq!(a, b);
@@ -1313,7 +1327,7 @@ mod tests {
     }
 
     /// 스냅샷에 담긴 다른 존재들 (내 캐릭터 제외)
-    fn others_seen(server: &mut Server, client: &mut Endpoint, me: Entity) -> Vec<EntityState> {
+    fn others_seen(server: &mut Server, client: &mut SecureClient, me: Entity) -> Vec<EntityState> {
         server.broadcast();
         let msgs = pump_for(server, client, is_snapshot);
         snapshot(&msgs)
@@ -1328,8 +1342,8 @@ mod tests {
     #[test]
     fn only_nearby_people_in_same_zone_are_sent() {
         let (mut server, server_addr) = new_server(&MemoryStore::new());
-        let mut a = Endpoint::bind("127.0.0.1:0").unwrap();
-        let mut b = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut a = client_of(server_addr);
+        let mut b = client_of(server_addr);
         let (me, _) = join(&mut server, server_addr, &mut a, 1);
         let (other, _) = join(&mut server, server_addr, &mut b, 2);
         assert_eq!(
@@ -1362,7 +1376,7 @@ mod tests {
     }
 
     /// 잠깐 기다렸다가 도착한 메시지를 모두 받는다
-    fn drain(client: &mut Endpoint) -> Vec<ServerMsg> {
+    fn drain(client: &mut SecureClient) -> Vec<ServerMsg> {
         std::thread::sleep(Duration::from_millis(30));
         let mut out = Vec::new();
         while let Some((_, bytes)) = client.receive() {
@@ -1383,9 +1397,9 @@ mod tests {
     #[test]
     fn chat_reaches_nearby_people_twice_and_not_far_ones() {
         let (mut server, server_addr) = new_server(&MemoryStore::new());
-        let mut a = Endpoint::bind("127.0.0.1:0").unwrap();
-        let mut b = Endpoint::bind("127.0.0.1:0").unwrap();
-        let mut c = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut a = client_of(server_addr);
+        let mut b = client_of(server_addr);
+        let mut c = client_of(server_addr);
         let (speaker, _) = join(&mut server, server_addr, &mut a, 1);
         join(&mut server, server_addr, &mut b, 2);
         let (far, _) = join(&mut server, server_addr, &mut c, 3);
@@ -1435,8 +1449,8 @@ mod tests {
     #[test]
     fn names_are_given_on_request() {
         let (mut server, server_addr) = new_server(&MemoryStore::new());
-        let mut a = Endpoint::bind("127.0.0.1:0").unwrap();
-        let mut b = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut a = client_of(server_addr);
+        let mut b = client_of(server_addr);
         join(&mut server, server_addr, &mut a, 1);
         let (other, _) = join(&mut server, server_addr, &mut b, 2);
         a.send(
@@ -1462,8 +1476,8 @@ mod tests {
     fn one_seat_holds_one_person() {
         use terrive_shared::map::OFFICE;
         let (mut server, server_addr) = new_server(&MemoryStore::new());
-        let mut a = Endpoint::bind("127.0.0.1:0").unwrap();
-        let mut b = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut a = client_of(server_addr);
+        let mut b = client_of(server_addr);
         let (pa, _) = join(&mut server, server_addr, &mut a, 1);
         let (pb, _) = join(&mut server, server_addr, &mut b, 2);
         let seat = server.world.resource::<SharedMap>().seats[0];
@@ -1477,7 +1491,7 @@ mod tests {
             action: Action::Sit(0),
             ..frame(seq, 0.0, 0.0)
         };
-        let send = |ep: &mut Endpoint, f: InputFrame| {
+        let send = |ep: &mut SecureClient, f: InputFrame| {
             ep.send(server_addr, &ClientMsg::Input { frames: vec![f] }.encode());
         };
         let action = |server: &Server, p| server.world.get::<Motion>(p).unwrap().action;
@@ -1547,7 +1561,7 @@ mod tests {
     fn new_players_get_starting_money_and_it_is_saved() {
         let store = MemoryStore::new();
         let (mut server, server_addr) = new_server(&store);
-        let mut client = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut client = client_of(server_addr);
         client.send(server_addr, &hello(3));
         let mut msgs = pump(&mut server, &mut client);
         msgs.extend(drain(&mut client));
@@ -1564,7 +1578,7 @@ mod tests {
     fn buying_and_using_items() {
         let store = MemoryStore::new();
         let (mut server, server_addr) = new_server(&store);
-        let mut client = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut client = client_of(server_addr);
         let (me, _) = join(&mut server, server_addr, &mut client, 4);
         let map = server.world.resource::<SharedMap>().clone();
         let cafe_index = map
@@ -1646,7 +1660,7 @@ mod tests {
         use terrive_shared::protocol::FishState;
         let store = MemoryStore::new();
         let (mut server, server_addr) = new_server(&store);
-        let mut client = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut client = client_of(server_addr);
         let (me, account) = join(&mut server, server_addr, &mut client, 3);
         let map = server.world.resource::<SharedMap>().clone();
         let stall = map
@@ -1654,7 +1668,7 @@ mod tests {
             .iter()
             .position(|s| s.name == "낚시터 매점")
             .unwrap() as u16;
-        let send = |ep: &mut Endpoint, msg: ClientMsg| ep.send(server_addr, &msg.encode());
+        let send = |ep: &mut SecureClient, msg: ClientMsg| ep.send(server_addr, &msg.encode());
         let cast = |s: &Server| s.clients.values().find(|c| c.id == account).unwrap().cast;
         let wallet = |s: &Server| {
             s.clients
@@ -1831,7 +1845,7 @@ mod tests {
         use terrive_shared::map::{OFFICE, SeatKind};
         let store = MemoryStore::new();
         let (mut server, server_addr) = new_server(&store);
-        let mut client = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut client = client_of(server_addr);
         let (me, _) = join(&mut server, server_addr, &mut client, 6);
         let map = server.world.resource::<SharedMap>().clone();
         let desk = map
@@ -1910,14 +1924,14 @@ mod tests {
     fn homes_decorating_and_visiting_neighbors() {
         let store = MemoryStore::new();
         let (mut server, server_addr) = new_server(&store);
-        let mut a = Endpoint::bind("127.0.0.1:0").unwrap();
-        let mut b = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut a = client_of(server_addr);
+        let mut b = client_of(server_addr);
         let (pa, account_a) = join(&mut server, server_addr, &mut a, 7);
         let (pb, _) = join(&mut server, server_addr, &mut b, 8);
         let map = server.world.resource::<SharedMap>().clone();
         let entrance = map.house_entrances[0];
         let zone_of = |s: &Server, p| s.world.get::<InZone>(p).unwrap().0;
-        let send = |ep: &mut Endpoint, msg: ClientMsg| ep.send(server_addr, &msg.encode());
+        let send = |ep: &mut SecureClient, msg: ClientMsg| ep.send(server_addr, &msg.encode());
 
         // 입구에서 멀면 못 들어간다
         server
@@ -2070,10 +2084,25 @@ mod tests {
     }
 
     #[test]
+    fn plaintext_packets_are_ignored() {
+        let (mut server, server_addr) = new_server(&MemoryStore::new());
+        let mut raw = Endpoint::bind("127.0.0.1:0").unwrap();
+        raw.send(server_addr, &hello(9));
+        deliver(&mut server);
+        assert_eq!(
+            server.player_count(),
+            0,
+            "암호화하지 않은 접속은 받지 않는다"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(raw.receive().is_none(), "아무 답도 하지 않는다");
+    }
+
+    #[test]
     fn walking_into_the_office_door_enters_and_is_saved() {
         let store = MemoryStore::new();
         let (mut server, server_addr) = new_server(&store);
-        let mut client = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut client = client_of(server_addr);
         let (me, _) = join(&mut server, server_addr, &mut client, 5);
         // 회사 정문 앞에 세워 두고 북쪽(-z)으로 걷기
         server
@@ -2105,6 +2134,7 @@ mod tests {
 
         // 다시 접속하면 사무실 안에서 시작
         let (mut server, server_addr) = new_server(&store);
+        let mut client = client_of(server_addr);
         let (me, _) = join(&mut server, server_addr, &mut client, 5);
         assert_eq!(
             server.world.get::<InZone>(me).unwrap().0,
@@ -2115,7 +2145,7 @@ mod tests {
     #[test]
     fn rejects_wrong_version() {
         let (mut server, server_addr) = new_server(&MemoryStore::new());
-        let mut client = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut client = client_of(server_addr);
         client.send(
             server_addr,
             &ClientMsg::Hello {

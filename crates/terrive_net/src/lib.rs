@@ -5,6 +5,7 @@
 //! 읽기는 모두 `Option`을 돌려주고, 잘못된 패킷은 패닉 없이 버린다.
 
 mod lag;
+pub mod secure;
 
 use std::cell::RefCell;
 use std::io::ErrorKind;
@@ -257,7 +258,11 @@ impl Endpoint {
 
     /// 보내기 실패(상대가 없음 등)는 UDP 특성상 무시하고 false만 돌려준다.
     pub fn send(&self, to: SocketAddr, bytes: &[u8]) -> bool {
-        debug_assert!(bytes.len() <= MAX_PACKET, "패킷이 너무 큼: {}", bytes.len());
+        debug_assert!(
+            bytes.len() <= secure::MAX_WIRE,
+            "패킷이 너무 큼: {}",
+            bytes.len()
+        );
         if let Some((outgoing, _)) = &self.lag {
             outgoing
                 .borrow_mut()
@@ -297,7 +302,7 @@ impl Endpoint {
         loop {
             match self.socket.recv_from(&mut self.buf[..]) {
                 Ok((n, from)) => {
-                    if n > MAX_PACKET {
+                    if n > secure::MAX_WIRE {
                         continue; // 규격보다 큰 패킷은 버린다
                     }
                     return Some((from, self.buf[..n].to_vec()));

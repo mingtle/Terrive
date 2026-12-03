@@ -140,7 +140,15 @@ impl Client {
         } else {
             let connect = identity::load_or_create(&options.profile).and_then(|token| {
                 let addr = terrive_net::resolve(&options.server)?;
-                NetClient::connect(addr, options.name.clone(), token, options.conditions)
+                let trusted = identity::known_server_key(&options.server);
+                NetClient::connect(
+                    addr,
+                    options.server.clone(),
+                    trusted,
+                    options.name.clone(),
+                    token,
+                    options.conditions,
+                )
             });
             match connect {
                 Ok(net) => {

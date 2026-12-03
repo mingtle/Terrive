@@ -47,3 +47,35 @@ fn token_path(profile: &str) -> std::io::Result<PathBuf> {
         .ok_or_else(|| std::io::Error::other("사용자 데이터 폴더를 찾을 수 없음"))?;
     Ok(base.join("profiles").join(safe).join("account.token"))
 }
+
+/// 접속해 본 서버의 신원 키 목록 파일 (한 줄에 "서버주소 키(16진수)")
+fn known_servers_path() -> Option<PathBuf> {
+    Some(terrive_platform::os::data_dir()?.join("known_servers.txt"))
+}
+
+/// 이 서버에 전에 접속했을 때 기억해 둔 신원 키
+pub fn known_server_key(server: &str) -> Option<[u8; 32]> {
+    let text = std::fs::read_to_string(known_servers_path()?).ok()?;
+    text.lines().find_map(|line| {
+        let (addr, key) = line.split_once(' ')?;
+        (addr == server)
+            .then(|| from_hex(key.trim()))
+            .flatten()
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+    })
+}
+
+/// 처음 접속한 서버의 신원 키를 기억한다 (다음부터 다른 키면 접속을 거부한다)
+pub fn remember_server_key(server: &str, key: &[u8; 32]) -> std::io::Result<()> {
+    let path = known_servers_path()
+        .ok_or_else(|| std::io::Error::other("사용자 데이터 폴더를 찾을 수 없음"))?;
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!("{server} {}\n", to_hex(key)));
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, text)
+}

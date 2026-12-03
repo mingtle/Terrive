@@ -21,11 +21,14 @@ impl FixedTimestep {
     /// 경과 시간을 누적하고, 이번에 실행해야 할 틱 수를 돌려준다.
     pub fn accumulate(&mut self, dt: f64) -> u32 {
         self.accumulator += dt;
-        let ticks = (self.accumulator / self.step).floor();
-        self.accumulator -= ticks * self.step;
+        // 부동소수 오차(예: 0.02 + 0.03 = 0.0499999…) 때문에 경계에서 틱을 놓치지 않도록 여유를 둔다.
+        let ticks = ((self.accumulator + EPSILON) / self.step).floor();
+        self.accumulator = (self.accumulator - ticks * self.step).max(0.0);
         ticks as u32
     }
 }
+
+const EPSILON: f64 = 1e-9;
 
 #[cfg(test)]
 mod tests {
@@ -36,5 +39,13 @@ mod tests {
         let mut t = FixedTimestep::from_rate(20);
         assert_eq!(t.accumulate(0.12), 2);
         assert_eq!(t.accumulate(0.03), 1);
+    }
+
+    #[test]
+    fn no_drift_over_long_run() {
+        // 60fps로 10분 = 정확히 12000틱이어야 한다
+        let mut t = FixedTimestep::from_rate(20);
+        let total: u32 = (0..36_000).map(|_| t.accumulate(1.0 / 60.0)).sum();
+        assert_eq!(total, 12_000);
     }
 }

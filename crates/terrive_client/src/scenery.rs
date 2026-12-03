@@ -23,12 +23,12 @@ use crate::models::Models;
 const GRASS: Rgb = [0.78, 1.00, 0.55];
 const ROAD: Rgb = [1.00, 0.97, 0.92];
 const LEAF_GREENS: [Rgb; 4] = [
-    [0.22, 0.58, 0.20],
-    [0.35, 0.70, 0.22],
-    [0.18, 0.50, 0.30],
-    [0.55, 0.75, 0.20],
+    [0.09, 0.22, 0.05],
+    [0.14, 0.28, 0.06],
+    [0.07, 0.19, 0.08],
+    [0.20, 0.32, 0.07],
 ];
-const BLOSSOMS: [Rgb; 2] = [[1.00, 0.62, 0.75], [1.00, 0.80, 0.55]];
+const BLOSSOMS: [Rgb; 2] = [[0.95, 0.55, 0.68], [0.95, 0.75, 0.50]];
 const FLOWERS: [Rgb; 4] = [
     [1.00, 0.85, 0.20],
     [1.00, 0.45, 0.55],
@@ -610,22 +610,34 @@ fn prop_parts(prop: &Prop, meshes: &Meshes) -> Vec<Part> {
                     true,
                 )
                 .material(terrive_render::Material::Bark),
+                // 잎 갓 셋이 겹쳐 둥근 나무 모양
                 part(
-                    meshes.sphere,
+                    meshes.leaf_crowns[0],
                     Vec3::Y * (trunk_h + crown * 0.35),
                     Vec3::splat(crown),
                     leaf,
-                    true,
+                    false,
                 )
-                .surface(Surface::Foliage),
+                .surface(Surface::Foliage)
+                .material(terrive_render::Material::Leaves),
                 part(
-                    meshes.sphere,
+                    meshes.leaf_crowns[1],
                     Vec3::new(crown * 0.35, trunk_h + crown * 0.15, 0.0),
                     Vec3::splat(crown * 0.65),
                     leaf,
-                    true,
+                    false,
                 )
-                .surface(Surface::Foliage),
+                .surface(Surface::Foliage)
+                .material(terrive_render::Material::Leaves),
+                part(
+                    meshes.leaf_crowns[2],
+                    Vec3::new(-crown * 0.28, trunk_h + crown * 0.2, crown * 0.18),
+                    Vec3::splat(crown * 0.6),
+                    leaf,
+                    false,
+                )
+                .surface(Surface::Foliage)
+                .material(terrive_render::Material::Leaves),
             ]
         }
         PropKind::Pine { leaf } => {

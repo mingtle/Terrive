@@ -105,8 +105,78 @@ pub fn spawn_all(world: &mut World, map: &WorldMap) {
     stepping_stones(map, &models, &mut rng, &mut items);
     fences(map, &models, &mut items);
 
+    if let Some(meshes) = world.try_resource::<crate::Meshes>().copied() {
+        meadow(&ground, &meshes, &mut rng, &mut items);
+    }
+
     for (position, yaw, parts) in items {
         spawn(world, position, yaw, parts);
+    }
+}
+
+/// 풀밭 색: 짙은 풀, 밝은 풀, 마른 풀 (군데군데 섞인다)
+const BLADE_GREENS: [[f32; 3]; 3] = [[0.16, 0.30, 0.06], [0.24, 0.38, 0.08], [0.34, 0.38, 0.13]];
+const WILDFLOWERS: [[f32; 3]; 4] = [
+    [0.95, 0.95, 0.90],
+    [0.98, 0.80, 0.18],
+    [0.85, 0.45, 0.65],
+    [0.55, 0.50, 0.95],
+];
+
+fn blade_part(mesh: terrive_render::MeshId, color: [f32; 3], scale: f32) -> Part {
+    Part {
+        mesh,
+        local: Mat4::from_scale(Vec3::new(1.0, scale, 1.0)),
+        color,
+        outline: false,
+        night: Default::default(),
+        surface: terrive_render::Surface::Foliage,
+        material: terrive_render::Material::Blades,
+    }
+}
+
+/// 촘촘한 풀밭: 마을 잔디를 2m 조각으로 덮고 (길가·건물 둘레는 비움), 들꽃이 무리 지어 핀다
+fn meadow(
+    ground: &Ground,
+    meshes: &crate::Meshes,
+    rng: &mut Rng,
+    out: &mut Vec<(Vec3, f32, Vec<Part>)>,
+) {
+    use crate::vegetation::PATCH;
+    let n = (WORLD_HALF * 2.0 / PATCH) as i32;
+    for i in 0..n {
+        for j in 0..n {
+            let x = -WORLD_HALF + (i as f32 + 0.5) * PATCH + rng.range(-0.3, 0.3);
+            let z = -WORLD_HALF + (j as f32 + 0.5) * PATCH + rng.range(-0.3, 0.3);
+            // 조각 가운데와 네 귀퉁이가 모두 풀밭이어야 (길 위로 풀이 넘지 않게)
+            let h = PATCH * 0.5;
+            let corners = [(0.0, 0.0), (-h, -h), (h, -h), (-h, h), (h, h)];
+            if !corners
+                .iter()
+                .all(|(dx, dz)| ground.open(x + dx, z + dz, 0.15))
+            {
+                continue;
+            }
+            // 큰 얼룩 무늬로 풀 색과 키가 자리마다 다르다
+            let k = ((x * 0.05).sin() * (z * 0.043).cos() * 0.5 + 0.5 + rng.range(-0.15, 0.15))
+                .clamp(0.0, 0.999);
+            let color = BLADE_GREENS[(k * BLADE_GREENS.len() as f32) as usize];
+            let mesh = meshes.grass_patches[rng.next_u64() as usize % meshes.grass_patches.len()];
+            let yaw = (rng.next_u64() % 4) as f32 * FRAC_PI_2;
+            out.push((
+                Vec3::new(x, 0.0, z),
+                yaw,
+                vec![blade_part(mesh, color, rng.range(0.8, 1.25))],
+            ));
+            // 들꽃
+            if ((x * 0.11 + 1.3).sin() * (z * 0.09).sin()) > 0.55 && rng.next_f32() < 0.5 {
+                let color = WILDFLOWERS[rng.next_u64() as usize % WILDFLOWERS.len()];
+                let mesh =
+                    meshes.flower_patches[rng.next_u64() as usize % meshes.flower_patches.len()];
+                let at = Vec3::new(x + rng.range(-0.5, 0.5), 0.0, z + rng.range(-0.5, 0.5));
+                out.push((at, rng.range(0.0, TAU), vec![blade_part(mesh, color, 1.0)]));
+            }
+        }
     }
 }
 

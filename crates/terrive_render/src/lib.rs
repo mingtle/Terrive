@@ -15,7 +15,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use terrive_math::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
-pub use material::{Material, MaterialImages};
+pub use material::{BLADE_DISTANCE, Material, MaterialImages};
 pub use mesh::MeshData;
 pub use model::{ModelPart, load_glb};
 pub use post::PostSettings;
@@ -1233,11 +1233,17 @@ impl Renderer {
         self.shadow_batches.clear();
         let cam = &scene.camera;
         let view = batch::Frustum::from_view_proj(&self.view_proj(cam));
+        let eye = cam.position;
         batch::build(
             scene.draws,
             &self.bounds,
             &view,
-            |_| true,
+            // 풀잎은 가까이에서만
+            |d| {
+                d.material != Material::Blades
+                    || (d.transform.transform_point(Vec3::ZERO) - eye).length()
+                        < BLADE_DISTANCE + 4.0
+            },
             &mut self.order,
             &mut self.camera_batches,
         );
@@ -1249,7 +1255,7 @@ impl Renderer {
                 scene.draws,
                 &self.bounds,
                 &light,
-                |d| d.glow <= 0.0,
+                |d| d.glow <= 0.0 && d.material != Material::Blades,
                 &mut self.order,
                 &mut self.shadow_batches,
             );

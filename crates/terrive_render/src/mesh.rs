@@ -104,6 +104,19 @@ impl MeshData {
         &self.positions
     }
 
+    /// 정점 위치와 법선
+    pub fn positions_and_normals(&self) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        self.positions
+            .iter()
+            .copied()
+            .zip(self.normals.iter().copied())
+    }
+
+    /// 삼각형 정점 번호
+    pub fn index_list(&self) -> &[u32] {
+        &self.indices
+    }
+
     pub fn vertex_count(&self) -> usize {
         self.positions.len()
     }

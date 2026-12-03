@@ -111,12 +111,37 @@ fn fbm(p0: vec2<f32>) -> f32 {
 
 /// 바람: 메시 위쪽일수록 많이, 자리마다 조금씩 다르게 흔든다
 fn sway(world: vec3<f32>, local_y: f32, amount: f32) -> vec3<f32> {
+    return sway_from(world, clamp(local_y + 0.5, 0.0, 1.5), amount);
+}
+
+const BLADES: f32 = 101.0;
+const BLADE_DISTANCE: f32 = 55.0;
+
+/// 풀잎: 뿌리는 그대로, 끝만 흔들리고, 멀어지면 땅속으로 잦아든다
+fn blade_world(model: mat4x4<f32>, pos: vec3<f32>) -> vec3<f32> {
+    let root = (model * vec4<f32>(0.0, 0.0, 0.0, 1.0)).xyz;
+    let fade = 1.0 - smoothstep(BLADE_DISTANCE - 25.0, BLADE_DISTANCE, distance(root, g.camera_pos.xyz));
+    let p = vec3<f32>(pos.x, pos.y * fade, pos.z);
+    let world = (model * vec4<f32>(p, 1.0)).xyz;
+    // 사람이 지나가는 것처럼 바람 결이 땅 위를 흘러간다
+    let wave = 0.6 + 0.4 * sin(g.extra.x * 0.9 - world.x * 0.18 - world.z * 0.11);
+    return sway_from(world, pos.y * 3.2 * wave, 1.6);
+}
+
+fn place(v: VIn) -> vec3<f32> {
+    let model = model_of(v);
+    if (v.surface.w > BLADES - 0.5 && v.surface.w < BLADES + 0.5) {
+        return blade_world(model, v.pos);
+    }
+    return sway((model * vec4<f32>(v.pos, 1.0)).xyz, v.pos.y, v.surface.x);
+}
+
+fn sway_from(world: vec3<f32>, h: f32, amount: f32) -> vec3<f32> {
     if (amount <= 0.0) {
         return world;
     }
     let t = g.extra.x;
     let wind = 0.25 + g.extra.z;
-    let h = clamp(local_y + 0.5, 0.0, 1.5);
     let phase = world.x * 0.35 + world.z * 0.27;
     let gust = 0.65 + 0.35 * sin(t * 0.37 + phase * 0.15);
     let dx = sin(t * 1.55 + phase) * 0.07 + sin(t * 3.9 + phase * 2.3) * 0.02;
@@ -151,7 +176,7 @@ fn sun_visibility(world: vec3<f32>, n: vec3<f32>) -> f32 {
 
 @vertex
 fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
-    let world = sway((model_of(v) * vec4<f32>(v.pos, 1.0)).xyz, v.pos.y, v.surface.x);
+    let world = place(v);
     return g.light_view_proj * vec4<f32>(world, 1.0);
 }
 
@@ -165,7 +190,7 @@ fn model_normal(model: mat4x4<f32>, n: vec3<f32>) -> vec3<f32> {
 @vertex
 fn vs_main(v: VIn) -> VOut {
     let model = model_of(v);
-    let world = sway((model * vec4<f32>(v.pos, 1.0)).xyz, v.pos.y, v.surface.x);
+    let world = place(v);
     var o: VOut;
     o.clip = g.view_proj * vec4<f32>(world, 1.0);
     o.world = world;
@@ -365,13 +390,28 @@ fn fs_main(i: VOut) -> FOut {
         s.albedo *= 0.82 + big * 0.36;
         s.albedo = mix(s.albedo, s.albedo * vec3<f32>(1.1, 1.04, 0.78), smoothstep(0.55, 0.75, big) * 0.45);
     }
-    let skin = i.material > 50.0;
+    let blades = i.material > BLADES - 0.5 && i.material < BLADES + 0.5;
+    let skin = i.material > 50.0 && !blades;
     let foliage = i.sway > 0.5;
     if (skin) {
         s.rough = 0.5;
     }
     if (foliage) {
         s.rough = 0.7;
+    }
+    if (i.material > 101.5 && i.material < 102.5) {
+        // 잎 갓: 겉 잎은 밝고, 속은 잎에 가려 어둡다. 잎마다 조금씩 다른 색.
+        let depth = smoothstep(0.36, 0.52, length(i.local));
+        s.ao *= mix(0.35, 1.0, depth);
+        s.albedo *= 0.8 + 0.4 * hash2(floor(i.local.xz * 40.0) + floor(i.local.y * 40.0));
+        s.rough = 0.65;
+    }
+    if (blades) {
+        // 뿌리 쪽은 잎에 가려 어둡고, 끝은 햇빛에 바랜다
+        let up = smoothstep(0.0, 0.32, i.local.y);
+        s.albedo *= mix(0.32, 1.0, up);
+        s.albedo = mix(s.albedo, s.albedo * vec3<f32>(1.25, 1.2, 0.8), smoothstep(0.25, 0.5, i.local.y));
+        s.rough = 0.75;
     }
     if (i.water > 0.0) {
         s.rough = 0.06;

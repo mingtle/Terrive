@@ -38,7 +38,15 @@ pub enum Material {
     Knit,
     /// 피부: 텍스처 없이 부드럽게 빛이 스민다
     Skin,
+    /// 풀잎·들꽃: 뿌리는 땅에 붙어 있고 끝만 흔들리며, 뿌리 쪽이 어둡다.
+    /// 그림자를 드리우지 않고 카메라에서 멀면 땅속으로 잦아든다 (`BLADE_DISTANCE`).
+    Blades,
+    /// 잎 갓 (지름 1 메시): 속으로 갈수록 잎에 가려 어둡다
+    Leaves,
 }
+
+/// 풀잎을 그리는 거리 (m). 그 밖은 잔디 텍스처만.
+pub const BLADE_DISTANCE: f32 = 55.0;
 
 impl Material {
     pub const TEXTURED: [Material; 12] = [
@@ -61,6 +69,8 @@ impl Material {
         match self {
             Material::Plain => 0.0,
             Material::Skin => 100.0,
+            Material::Blades => 101.0,
+            Material::Leaves => 102.0,
             m => (Self::TEXTURED.iter().position(|t| *t == m).unwrap() + 1) as f32,
         }
     }
@@ -82,6 +92,8 @@ impl Material {
             Material::Cloth => "cloth",
             Material::Knit => "knit",
             Material::Skin => "skin",
+            Material::Blades => "blades",
+            Material::Leaves => "leaves",
         }
     }
 }

@@ -22,6 +22,7 @@ mod skeleton;
 mod systems;
 mod terrain;
 mod textures;
+mod vegetation;
 mod weather;
 
 use terrive_core::WorldClock;
@@ -60,6 +61,12 @@ pub struct Meshes {
     pub pyramid: MeshId,
     /// 마을 밖 언덕과 먼 산 (월드 좌표)
     pub terrain: MeshId,
+    /// 풀 조각 (2m 네모, 모양 여럿)
+    pub grass_patches: [MeshId; 6],
+    /// 들꽃 무리
+    pub flower_patches: [MeshId; 3],
+    /// 잎이 달린 나무 갓 (지름 1)
+    pub leaf_crowns: [MeshId; 3],
 }
 
 impl Meshes {
@@ -72,6 +79,15 @@ impl Meshes {
             cone: renderer.upload_mesh(&MeshData::cone(10)),
             pyramid: renderer.upload_mesh(&MeshData::cone(4)),
             terrain: renderer.upload_mesh(&terrain::mesh()),
+            grass_patches: std::array::from_fn(|i| {
+                renderer.upload_mesh(&vegetation::grass_patch(0x6772_6173 + i as u64))
+            }),
+            flower_patches: std::array::from_fn(|i| {
+                renderer.upload_mesh(&vegetation::flower_patch(0x666c_6f77 + i as u64))
+            }),
+            leaf_crowns: std::array::from_fn(|i| {
+                renderer.upload_mesh(&vegetation::leaf_crown(0x6c65_6166 + i as u64))
+            }),
         }
     }
 }

@@ -35,6 +35,12 @@ pub fn player_input(world: &mut World, dt: f32) {
         let tilt = axis(input, &[Key::Up], &[Key::Down]);
         camera.rotate(turn * KEY_TURN_SPEED * dt, tilt * KEY_TURN_SPEED * 0.5 * dt);
         camera.zoom(input.scroll);
+        if input.control_pressed(Control::BigMap)
+            && let Some(state) = world.try_resource_mut::<crate::minimap::MapState>()
+        {
+            state.big = !state.big;
+        }
+        let camera = world.resource_mut::<OrbitCamera>();
 
         let (forward, right) = (camera.forward(), camera.right());
         let ahead = axis(input, &[b.key(Control::Forward)], &[b.key(Control::Back)]);

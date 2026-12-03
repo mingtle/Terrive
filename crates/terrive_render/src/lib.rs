@@ -116,13 +116,88 @@ pub type Rgba = [f32; 4];
 pub struct Overlay {
     pub panels: Vec<Panel>,
     pub texts: Vec<Text>,
+    /// 지도 그림 (`Renderer::set_map_image`로 올린 그림). 판 다음, 표시 앞에 그린다.
+    pub maps: Vec<MapView>,
+    /// 점·화살표 표시 (지도 위)
+    pub shapes: Vec<Shape>,
 }
 
 impl Overlay {
     pub fn clear(&mut self) {
         self.panels.clear();
         self.texts.clear();
+        self.maps.clear();
+        self.shapes.clear();
     }
+}
+
+/// 지도 그림의 한 변 (px). 월드 ±`MAP_HALF_METERS`를 덮는다.
+pub const MAP_SIZE: u32 = 1024;
+
+/// 화면에 지도 보이기
+#[derive(Debug, Clone, Copy)]
+pub struct MapView {
+    /// 화면 가운데 (px)
+    pub x: f32,
+    pub y: f32,
+    /// 둥글면 반지름, 네모면 반 너비·반 높이 (px)
+    pub half_w: f32,
+    pub half_h: f32,
+    pub round: bool,
+    /// 가운데에 보일 월드 위치 (x, z)
+    pub world: (f32, f32),
+    /// 화면 1px에 해당하는 미터
+    pub meters_per_px: f32,
+    /// 화면 위쪽이 가리킬 방향 (월드 yaw, 0이면 북쪽(-z)이 위)
+    pub yaw: f32,
+    /// 지도 그림이 덮는 월드 반 너비 (m)
+    pub map_half: f32,
+    pub alpha: f32,
+}
+
+impl MapView {
+    /// 월드 위치 → 화면 위치 (px)
+    pub fn to_screen(&self, x: f32, z: f32) -> (f32, f32) {
+        let (dx, dz) = (x - self.world.0, z - self.world.1);
+        let (s, c) = self.yaw.sin_cos();
+        // 월드 → 화면: yaw만큼 되돌린다
+        let sx = dx * c - dz * s;
+        let sy = dx * s + dz * c;
+        (
+            self.x + sx / self.meters_per_px,
+            self.y + sy / self.meters_per_px,
+        )
+    }
+
+    /// 화면 점이 지도 안에 있는지 (가장자리에서 `margin` px 안쪽)
+    pub fn contains(&self, px: f32, py: f32, margin: f32) -> bool {
+        let (dx, dy) = (px - self.x, py - self.y);
+        if self.round {
+            (dx * dx + dy * dy).sqrt() <= self.half_w - margin
+        } else {
+            dx.abs() <= self.half_w - margin && dy.abs() <= self.half_h - margin
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShapeKind {
+    Dot,
+    /// 끝이 뾰족한 화살표 (`direction` 쪽을 가리킨다)
+    Arrow,
+}
+
+/// 지도 표시
+#[derive(Debug, Clone, Copy)]
+pub struct Shape {
+    pub kind: ShapeKind,
+    pub x: f32,
+    pub y: f32,
+    /// 반지름 (px)
+    pub size: f32,
+    /// 화면에서 가리키는 방향 (단위 벡터, 화면 y는 아래가 +)
+    pub direction: (f32, f32),
+    pub color: Rgba,
 }
 
 /// 단색 사각형
@@ -273,6 +348,7 @@ struct UiResources {
     bind: wgpu::BindGroup,
     screen: wgpu::Buffer,
     atlas: wgpu::Texture,
+    map: wgpu::Texture,
     vertices: wgpu::Buffer,
     vertex_capacity: usize,
     vertex_count: u32,
@@ -731,6 +807,32 @@ impl Renderer {
         Ok(())
     }
 
+    /// 지도 그림을 올린다: `MAP_SIZE`×`MAP_SIZE` RGBA (위 줄이 북쪽)
+    pub fn set_map_image(&mut self, rgba: &[u8]) {
+        if rgba.len() != (MAP_SIZE * MAP_SIZE * 4) as usize {
+            return;
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.ui.map,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(MAP_SIZE * 4),
+                rows_per_image: Some(MAP_SIZE),
+            },
+            wgpu::Extent3d {
+                width: MAP_SIZE,
+                height: MAP_SIZE,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
     pub fn upload_mesh(&mut self, data: &MeshData) -> MeshId {
         let vertices = self
             .device
@@ -1093,6 +1195,12 @@ impl Renderer {
         for p in &scene.overlay.panels {
             push_quad(&mut v, p.x, p.y, p.width, p.height, None, p.color);
         }
+        for m in &scene.overlay.maps {
+            push_map(&mut v, m);
+        }
+        for s in &scene.overlay.shapes {
+            push_shape(&mut v, s);
+        }
         if let Some(cache) = &mut self.glyphs {
             for t in &scene.overlay.texts {
                 let (ax, ay) = match t.anchor {
@@ -1340,6 +1448,92 @@ fn push_quad(v: &mut Vec<f32>, x: f32, y: f32, w: f32, h: f32, uv: Option<[f32; 
     }
 }
 
+/// 네 귀퉁이(왼위, 오위, 왼아래, 오아래)로 사각형 (돌아간 것도)
+fn push_corners(v: &mut Vec<f32>, p: [(f32, f32); 4], uv: [(f32, f32); 4], c: [Rgba; 4]) {
+    for i in [0, 1, 2, 1, 3, 2] {
+        let ((x, y), (u, w), k) = (p[i], uv[i], c[i]);
+        v.extend_from_slice(&[x, y, u, w, k[0], k[1], k[2], k[3]]);
+    }
+}
+
+/// 지도: 셰이더가 uv ≥ 5이면 지도 그림 (uv - 10)을 읽고, 색 rg에 담은 귀퉁이 좌표(-1~1)로 둥글게 자른다.
+/// 테두리와 그늘은 지도보다 조금 큰 점으로 먼저 그린다.
+fn push_map(v: &mut Vec<f32>, m: &MapView) {
+    if m.round {
+        let ring = Shape {
+            kind: ShapeKind::Dot,
+            x: m.x,
+            y: m.y + 2.0,
+            size: m.half_w + 6.0,
+            direction: (0.0, -1.0),
+            color: [0.0, 0.0, 0.0, 0.35 * m.alpha],
+        };
+        push_shape(v, &ring);
+        push_shape(
+            v,
+            &Shape {
+                y: m.y,
+                size: m.half_w + 3.0,
+                color: [0.08, 0.09, 0.11, 0.9 * m.alpha],
+                ..ring
+            },
+        );
+    } else {
+        push_quad(
+            v,
+            m.x - m.half_w - 3.0,
+            m.y - m.half_h - 3.0,
+            m.half_w * 2.0 + 6.0,
+            m.half_h * 2.0 + 6.0,
+            None,
+            [0.08, 0.09, 0.11, 0.9 * m.alpha],
+        );
+    }
+    let (s, c) = m.yaw.sin_cos();
+    let local = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
+    let mut p = [(0.0, 0.0); 4];
+    let mut uv = [(0.0, 0.0); 4];
+    let mut col = [[0.0; 4]; 4];
+    for (i, (lx, ly)) in local.iter().enumerate() {
+        let (dx, dy) = (lx * m.half_w, ly * m.half_h);
+        p[i] = (m.x + dx, m.y + dy);
+        // 화면 → 월드: yaw만큼 돌린다
+        let wx = m.world.0 + (dx * c + dy * s) * m.meters_per_px;
+        let wz = m.world.1 + (-dx * s + dy * c) * m.meters_per_px;
+        let size = m.map_half * 2.0;
+        uv[i] = (
+            10.0 + (wx + m.map_half) / size,
+            10.0 + (wz + m.map_half) / size,
+        );
+        col[i] = [*lx, *ly, if m.round { 1.0 } else { 0.0 }, m.alpha];
+    }
+    push_corners(v, p, uv, col);
+}
+
+/// 점·화살표: uv.x < -5이면 모양 (uv.x + 20, uv.y는 모양 안 좌표 -1~1, 화살표는 uv.y에 10을 더한다)
+fn push_shape(v: &mut Vec<f32>, s: &Shape) {
+    let (dx, dy) = s.direction;
+    let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+    let (fx, fy) = (dx / len, dy / len);
+    // 모양의 위(-y)가 direction, 오른쪽(+x)은 그에 수직
+    let (rx, ry) = (-fy, fx);
+    let local = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
+    let shift = if s.kind == ShapeKind::Arrow {
+        10.0
+    } else {
+        0.0
+    };
+    let mut p = [(0.0, 0.0); 4];
+    let mut uv = [(0.0, 0.0); 4];
+    for (i, (lx, ly)) in local.iter().enumerate() {
+        let x = s.x + s.size * (lx * rx - ly * fx);
+        let y = s.y + s.size * (lx * ry - ly * fy);
+        p[i] = (x, y);
+        uv[i] = (lx - 20.0, ly + shift);
+    }
+    push_corners(v, p, uv, [s.color; 4]);
+}
+
 fn create_ui_vertex_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("ui vertices"),
@@ -1405,7 +1599,46 @@ fn create_ui(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
         ],
+    });
+    let map = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("map image"),
+        size: wgpu::Extent3d {
+            width: MAP_SIZE,
+            height: MAP_SIZE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let map_view = map.create_view(&wgpu::TextureViewDescriptor::default());
+    let map_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("map sampler"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        ..Default::default()
     });
     let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1423,6 +1656,14 @@ fn create_ui(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&map_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(&map_sampler),
             },
         ],
     });
@@ -1476,6 +1717,7 @@ fn create_ui(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u
         bind,
         screen,
         atlas,
+        map,
         vertices: create_ui_vertex_buffer(device, 1024),
         vertex_capacity: 1024,
         vertex_count: 0,

@@ -11,6 +11,7 @@ mod hud;
 mod identity;
 mod input;
 mod local;
+mod minimap;
 mod models;
 mod nature;
 mod net;
@@ -174,6 +175,7 @@ impl Client {
         world.insert_resource(actions::ActionState::default());
         world.insert_resource(net::WalletView::default());
         world.insert_resource(hud::WorkView::default());
+        world.insert_resource(minimap::MapState::default());
         world.insert_resource(home::HomeView::default());
         world.insert_resource(play::FishView::default());
         world.insert_resource(garden::GardenView::default());
@@ -485,6 +487,7 @@ impl App for Client {
         let models = models::Models::upload(&mut renderer);
         self.world.insert_resource(models);
         let map = self.world.resource::<SharedMap>().clone();
+        renderer.set_map_image(&minimap::image(&map));
         scenery::spawn(&mut self.world, &map, &meshes);
         self.spawn_local_player();
         println!(

@@ -430,7 +430,10 @@ pub fn build(
         let fade = |c: Rgba| [c[0], c[1], c[2], c[3] * alpha];
         let mut line = Text::new(
             format!("{}: {}", entry.name, entry.text),
-            Anchor::Screen { x: 18.0, y },
+            Anchor::Screen {
+                x: crate::minimap::chat_x(zone),
+                y,
+            },
             16.0,
             fade(if entry.mine { MINE } else { WHITE }),
         );
@@ -485,6 +488,8 @@ pub fn build(
     help.outline = Some([0.0, 0.0, 0.0, 0.6]);
     help.pivot = (0.5, 1.0);
     out.texts.push(help);
+
+    crate::minimap::draw(world, zone, screen, out);
 }
 
 /// 내가 회의 자리에 앉아 있으면, 회의 자리에 앉은 사람 수

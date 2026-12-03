@@ -56,7 +56,7 @@ const SAMPLE_DECOR: [(u16, f32, f32, f32); 8] = [
     (items::CHAIR, 1.25, 1.0, -PI / 2.0),
 ];
 
-const SHOTS: [Shot; 29] = [
+const SHOTS: [Shot; 30] = [
     Shot {
         name: "1_morning_town",
         zone: OUTDOOR,
@@ -338,6 +338,16 @@ const SHOTS: [Shot; 29] = [
         weather: None,
     },
     Shot {
+        name: "31_big_map",
+        zone: OUTDOOR,
+        hour: 13.0,
+        focus: (0.0, 0.0),
+        yaw: 0.3,
+        pitch: 0.4,
+        distance: 14.0,
+        weather: None,
+    },
+    Shot {
         name: "30_downtown_night",
         zone: OUTDOOR,
         hour: 21.0,
@@ -435,6 +445,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     crate::textures::load(&mut renderer);
     let meshes = Meshes::upload(&mut renderer);
     let map = WorldMap::shared();
+    renderer.set_map_image(&crate::minimap::image(&map));
 
     let mut world = World::new();
     world.insert_resource(meshes);
@@ -625,6 +636,13 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             camera.camera().position,
             &mut draws,
         );
+        // 미니맵이 카메라 방향으로 돌아가게, 큰 지도 장면은 큰 지도를 연다
+        let mut map_camera = OrbitCamera::new();
+        map_camera.yaw = shot.yaw;
+        world.insert_resource(map_camera);
+        world.insert_resource(crate::minimap::MapState {
+            big: shot.name == "31_big_map",
+        });
         if festival {
             scenery::festival_draws(&meshes, 1.3, &mut draws);
         }

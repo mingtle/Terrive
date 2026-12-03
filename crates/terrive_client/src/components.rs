@@ -86,3 +86,18 @@ pub struct WalkAnim {
 /// 이 클라이언트의 키보드·마우스로 조종되는 엔티티
 #[derive(Debug, Clone, Copy)]
 pub struct LocalPlayer;
+
+/// 머리 위에 보이는 이름
+#[derive(Debug, Clone, Default)]
+pub struct DisplayName(pub String);
+
+/// 머리 위 말풍선 (최근에 한 말)
+#[derive(Debug, Clone)]
+pub struct ChatBubble {
+    pub text: String,
+    /// 남은 표시 시간 (초)
+    pub remaining: f32,
+}
+
+/// 말풍선이 떠 있는 시간
+pub const BUBBLE_SECS: f32 = 6.0;

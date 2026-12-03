@@ -2,6 +2,7 @@ mod camera;
 mod character;
 mod components;
 mod environment;
+mod hud;
 mod identity;
 mod input;
 mod local;
@@ -15,12 +16,12 @@ use terrive_core::ecs::{Schedule, World};
 use terrive_math::Vec3;
 use terrive_net::Conditions;
 use terrive_platform::{App, Event, Flow, Key, Window, WindowConfig};
-use terrive_render::{Draw, MeshData, MeshId, Renderer, Scene};
+use terrive_render::{Draw, MeshData, MeshId, Overlay, Renderer, Scene};
 use terrive_shared::components::{InZone, Motion, MoveInput, Mover, Transform};
 use terrive_shared::map::{OUTDOOR, SharedMap, WorldMap, ZoneId, ZoneKind};
 
 use camera::OrbitCamera;
-use components::{CharacterLook, LocalPlayer, WalkAnim};
+use components::{CharacterLook, DisplayName, LocalPlayer, WalkAnim};
 use input::Input;
 use local::LocalSim;
 use net::{NetClient, NetState};
@@ -29,6 +30,9 @@ use net::{NetClient, NetState};
 const FAST_TIME: f64 = 40.0;
 const CONTROLS: &str =
     "WASD 이동 · Shift 달리기 · Space 점프 · 우클릭 드래그 시점 · 휠 줌 · T 시간 빨리(오프라인)";
+
+/// 한글 글꼴 (Noto Sans KR, SIL OFL 1.1 — assets/fonts/OFL.txt)
+pub const FONT: &[u8] = include_bytes!("../../../assets/fonts/NotoSansKR-VF.ttf");
 
 /// 공용 도형 (한 번만 GPU에 올린다). 월드 리소스로 들어간다.
 #[derive(Debug, Clone, Copy)]
@@ -68,6 +72,9 @@ struct Client {
     world: World,
     schedule: Schedule,
     draws: Vec<Draw>,
+    overlay: Overlay,
+    /// 내 이름 (이름표에 표시)
+    name: String,
     title: String,
     exit: bool,
 }
@@ -143,6 +150,7 @@ impl Client {
         schedule.add("remote_interpolation", net::remote_interpolation);
         schedule.add("walk_animation", systems::walk_animation);
         schedule.add("camera_follow", systems::camera_follow);
+        schedule.add("bubble_timer", hud::bubble_timer);
 
         Self {
             window: None,
@@ -150,6 +158,12 @@ impl Client {
             world,
             schedule,
             draws: Vec::new(),
+            overlay: Overlay::default(),
+            name: if options.name.trim().is_empty() {
+                "나".into()
+            } else {
+                options.name.trim().to_string()
+            },
             title: String::new(),
             exit: false,
         }
@@ -170,11 +184,12 @@ impl Client {
             CharacterLook::from_index(0),
             LocalPlayer,
             InZone(OUTDOOR),
+            DisplayName(self.name.clone()),
         ));
     }
 
     fn render(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        let Some(renderer) = &mut self.renderer else {
+        let Some((w, h)) = self.renderer.as_ref().map(|r| r.size()) else {
             return Ok(());
         };
         let zone = systems::current_zone(&self.world);
@@ -184,12 +199,51 @@ impl Client {
         } else {
             environment::lighting(self.world.resource::<WorldClock>())
         };
+        let network = self.network_status();
+        let clock = self.world.resource::<WorldClock>();
+        let status = hud::Status {
+            place: self
+                .world
+                .resource::<SharedMap>()
+                .zone(zone)
+                .map_or("", |z| z.name),
+            day: clock.day(),
+            hour: clock.hour(),
+            network: &network,
+        };
+        hud::build(
+            &self.world,
+            zone,
+            (w as f32, h as f32),
+            &status,
+            CONTROLS,
+            &mut self.overlay,
+        );
         let scene = Scene {
             camera: self.world.resource::<OrbitCamera>().camera(),
             lighting,
             draws: &self.draws,
+            overlay: &self.overlay,
         };
-        renderer.render(&scene)
+        match &mut self.renderer {
+            Some(r) => r.render(&scene),
+            None => Ok(()),
+        }
+    }
+
+    fn network_status(&self) -> String {
+        match self.world.try_resource::<NetClient>().map(|n| &n.state) {
+            None => "오프라인".to_string(),
+            Some(NetState::Connecting) => "서버 접속 중...".to_string(),
+            Some(NetState::Connected { players, .. }) => {
+                let ping = self.world.resource::<NetClient>().ping_ms();
+                match ping {
+                    Some(ms) => format!("온라인 {players}명 · 핑 {ms:.0}ms"),
+                    None => format!("온라인 {players}명"),
+                }
+            }
+            Some(NetState::Rejected(reason)) => format!("접속 거부: {reason}"),
+        }
     }
 
     fn online(&self) -> bool {
@@ -199,29 +253,13 @@ impl Client {
     }
 
     fn update_title(&mut self) {
-        let clock = self.world.resource::<WorldClock>();
-        let status = match self.world.try_resource::<NetClient>().map(|n| &n.state) {
-            None => "오프라인".to_string(),
-            Some(NetState::Connecting) => "서버 접속 중...".to_string(),
-            Some(NetState::Connected { players, .. }) => {
-                let ping = self.world.resource::<NetClient>().ping_ms();
-                match ping {
-                    Some(ms) => format!("온라인 {players}명 · 핑 {:.0}ms", ms),
-                    None => format!("온라인 {players}명"),
-                }
-            }
-            Some(NetState::Rejected(reason)) => format!("접속 거부: {reason}"),
-        };
+        let zone = systems::current_zone(&self.world);
         let place = self
             .world
             .resource::<SharedMap>()
-            .zone(systems::current_zone(&self.world))
+            .zone(zone)
             .map_or("", |z| z.name);
-        let title = format!(
-            "Terrive — {place} · {}일차 {:02}시 · {status}   [{CONTROLS}]",
-            clock.day() + 1,
-            clock.hour() as u32
-        );
+        let title = format!("Terrive — {place}");
         if title != self.title {
             if let Some(win) = &self.window {
                 win.set_title(&title);
@@ -249,6 +287,9 @@ impl App for Client {
                 return;
             }
         };
+        if let Err(e) = renderer.set_font(FONT) {
+            eprintln!("글꼴을 읽지 못했습니다 (글자 없이 실행): {e}");
+        }
         let meshes = Meshes::upload(&mut renderer);
         self.world.insert_resource(meshes);
         let map = self.world.resource::<SharedMap>().clone();

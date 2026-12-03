@@ -70,4 +70,5 @@ cargo run -p terrive_server -- --db postgres://terrive:비밀번호@localhost/te
 ## 라이선스 원칙
 
 의존성은 MIT/Apache-2.0/BSD/Zlib 등 허용적 라이선스만 쓴다 (`deny.toml`, CI에서 검사).
-에셋은 직접 제작하거나 CC0만 사용한다.
+에셋은 직접 제작하거나 CC0만 사용한다. 예외: 한글 글꼴 Noto Sans KR (SIL Open Font License 1.1,
+`assets/fonts/OFL.txt`) — 게임과 함께 무료로 배포할 수 있고, 라이선스 문서를 함께 넣는다.

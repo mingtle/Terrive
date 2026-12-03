@@ -10,13 +10,15 @@ use std::path::Path;
 use terrive_core::WorldClock;
 use terrive_core::ecs::World;
 use terrive_math::Vec3;
-use terrive_render::{Draw, Renderer, Scene};
+use terrive_render::{Draw, Overlay, Renderer, Scene};
 use terrive_shared::components::{InZone, Motion, Transform};
 use terrive_shared::map::{OFFICE, OUTDOOR, WorldMap, ZoneId};
 
 use crate::camera::OrbitCamera;
-use crate::components::{CharacterLook, WalkAnim};
-use crate::{Meshes, environment, is_indoor, scenery, systems};
+use crate::components::{
+    BUBBLE_SECS, CharacterLook, ChatBubble, DisplayName, LocalPlayer, WalkAnim,
+};
+use crate::{FONT, Meshes, environment, hud, is_indoor, scenery, systems};
 
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 720;
@@ -97,6 +99,32 @@ const SHOTS: [Shot; 7] = [
     },
 ];
 
+/// 이름표에 쓸 이름 (PEOPLE 순서)
+const NAMES: [&str; 14] = [
+    "민트",
+    "하늘",
+    "도토리",
+    "콩떡",
+    "바람",
+    "새벽",
+    "구름",
+    "소나무",
+    "라임",
+    "모카",
+    "별빛",
+    "나비",
+    "보리",
+    "솔",
+];
+
+/// 말풍선: (PEOPLE 번호, 말)
+const SAYINGS: [(usize, &str); 4] = [
+    (0, "안녕하세요! 오늘 날씨 좋네요"),
+    (1, "출근하는 길이에요~"),
+    (11, "회의 10분 뒤에 시작해요"),
+    (12, "자료 공유 드릴게요"),
+];
+
 /// 장면 속 인물: (구역, x, z, 바라보는 방향, 생김새 번호, 걷는 중인지)
 const PEOPLE: [(ZoneId, f32, f32, f32, u8, bool); 14] = [
     (OUTDOOR, 0.0, 0.0, 0.2, 0, false),
@@ -119,6 +147,7 @@ const PEOPLE: [(ZoneId, f32, f32, f32, u8, bool); 14] = [
 pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir)?;
     let mut renderer = Renderer::headless(WIDTH, HEIGHT)?;
+    renderer.set_font(FONT)?;
     let meshes = Meshes::upload(&mut renderer);
     let map = WorldMap::shared();
 
@@ -127,8 +156,9 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     world.insert_resource(terrive_shared::new_world_clock());
     scenery::spawn(&mut world, &map, &meshes);
 
+    let mut people = Vec::new();
     for (i, &(zone, x, z, yaw, look, walking)) in PEOPLE.iter().enumerate() {
-        world.spawn_with((
+        let e = world.spawn_with((
             Transform::at(Vec3::new(x, 0.0, z)).with_yaw(yaw),
             Motion {
                 on_ground: true,
@@ -140,10 +170,23 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             },
             CharacterLook::from_index(look),
             InZone(zone),
+            DisplayName(NAMES[i].into()),
         ));
+        people.push(e);
+    }
+    world.insert(people[0], LocalPlayer);
+    for (i, text) in SAYINGS {
+        world.insert(
+            people[i],
+            ChatBubble {
+                text: text.into(),
+                remaining: BUBBLE_SECS,
+            },
+        );
     }
 
     let mut draws: Vec<Draw> = Vec::new();
+    let mut overlay = Overlay::default();
     for shot in &SHOTS {
         systems::collect_draws(&world, shot.zone, &mut draws);
         let mut clock = WorldClock::new(shot.hour, 0.0);
@@ -159,10 +202,25 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         } else {
             environment::lighting(&clock)
         };
+        let status = hud::Status {
+            place: map.zone(shot.zone).map_or("", |z| z.name),
+            day: 0,
+            hour: shot.hour,
+            network: "온라인 14명 · 핑 32ms",
+        };
+        hud::build(
+            &world,
+            shot.zone,
+            (WIDTH as f32, HEIGHT as f32),
+            &status,
+            "WASD 이동 · Enter 채팅 · F 상호작용",
+            &mut overlay,
+        );
         let scene = Scene {
             camera: camera.camera(),
             lighting,
             draws: &draws,
+            overlay: &overlay,
         };
         let image = renderer.capture(&scene)?;
         let path = dir.join(format!("{}.png", shot.name));

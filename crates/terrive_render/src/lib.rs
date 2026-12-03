@@ -3,6 +3,7 @@
 
 mod mesh;
 pub mod png;
+mod text;
 
 use std::error::Error;
 
@@ -55,6 +56,75 @@ pub struct Scene<'a> {
     pub camera: Camera,
     pub lighting: Lighting,
     pub draws: &'a [Draw],
+    /// 3D 위에 겹쳐 그리는 2D (글자, 사각형)
+    pub overlay: &'a Overlay,
+}
+
+/// RGBA (선형, 0~1)
+pub type Rgba = [f32; 4];
+
+/// 화면 위에 그리는 것들. 좌표는 화면 왼쪽 위가 (0, 0)인 픽셀.
+#[derive(Debug, Clone, Default)]
+pub struct Overlay {
+    pub panels: Vec<Panel>,
+    pub texts: Vec<Text>,
+}
+
+impl Overlay {
+    pub fn clear(&mut self) {
+        self.panels.clear();
+        self.texts.clear();
+    }
+}
+
+/// 단색 사각형
+#[derive(Debug, Clone, Copy)]
+pub struct Panel {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub color: Rgba,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Anchor {
+    /// 화면의 한 점 (px)
+    Screen { x: f32, y: f32 },
+    /// 3D 위치를 화면에 투영한 점에서 위로 `lift` px
+    World { position: Vec3, lift: f32 },
+}
+
+#[derive(Debug, Clone)]
+pub struct Text {
+    pub text: String,
+    pub anchor: Anchor,
+    /// 글자 크기 (px)
+    pub size: f32,
+    pub color: Rgba,
+    /// 글자 테두리 색 (밝은 배경에서도 잘 보이게)
+    pub outline: Option<Rgba>,
+    /// 글 상자 배경 (말풍선 등)
+    pub background: Option<Rgba>,
+    /// 글 상자에서 기준점이 놓이는 비율: (0,0) 왼쪽 위, (0.5,1) 아래 가운데
+    pub pivot: (f32, f32),
+    /// 이 폭(px)을 넘으면 줄을 바꾼다
+    pub max_width: Option<f32>,
+}
+
+impl Text {
+    pub fn new(text: impl Into<String>, anchor: Anchor, size: f32, color: Rgba) -> Self {
+        Self {
+            text: text.into(),
+            anchor,
+            size,
+            color,
+            outline: None,
+            background: None,
+            pivot: (0.0, 0.0),
+            max_width: None,
+        }
+    }
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -120,7 +190,22 @@ pub struct Renderer {
     instances: wgpu::Buffer,
     instance_capacity: usize,
     meshes: Vec<GpuMesh>,
+    ui: UiResources,
+    glyphs: Option<text::GlyphCache>,
 }
+
+struct UiResources {
+    pipeline: wgpu::RenderPipeline,
+    bind: wgpu::BindGroup,
+    screen: wgpu::Buffer,
+    atlas: wgpu::Texture,
+    vertices: wgpu::Buffer,
+    vertex_capacity: usize,
+    vertex_count: u32,
+}
+
+/// 2D 정점: 위치(px) 2 + uv 2 + 색 4
+const UI_FLOATS: usize = 8;
 
 impl Renderer {
     pub fn new<W>(target: W, width: u32, height: u32) -> Result<Self>
@@ -325,6 +410,7 @@ impl Renderer {
             wgpu::CompareFunction::Less,
         );
 
+        let ui = create_ui(&device, format, sample_count);
         let instance_capacity = 1024;
         let instances = create_instance_buffer(&device, instance_capacity);
         let (depth_view, msaa_view) = create_targets(&device, format, width, height, sample_count);
@@ -347,7 +433,15 @@ impl Renderer {
             instances,
             instance_capacity,
             meshes: Vec::new(),
+            ui,
+            glyphs: None,
         })
+    }
+
+    /// 글자에 쓸 글꼴 (TTF/OTF). 설정하기 전에는 글자가 그려지지 않는다.
+    pub fn set_font(&mut self, data: &'static [u8]) -> Result<()> {
+        self.glyphs = Some(text::GlyphCache::new(data)?);
+        Ok(())
     }
 
     pub fn upload_mesh(&mut self, data: &MeshData) -> MeshId {
@@ -393,6 +487,11 @@ impl Renderer {
             create_targets(&self.device, self.format, width, height, self.sample_count);
         self.depth_view = depth;
         self.msaa_view = msaa;
+    }
+
+    /// 그리는 화면 크기 (px)
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
     }
 
     pub fn aspect(&self) -> f32 {
@@ -493,6 +592,7 @@ impl Renderer {
     fn encode(&mut self, scene: &Scene, target: &wgpu::Texture) -> wgpu::CommandEncoder {
         self.write_globals(scene);
         self.write_instances(scene.draws);
+        self.write_overlay(scene);
 
         let frame_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let (color_view, resolve) = match &self.msaa_view {
@@ -548,16 +648,132 @@ impl Renderer {
                 pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..m.index_count, 0, i as u32..i as u32 + 1);
             }
+
+            if self.ui.vertex_count > 0 {
+                pass.set_pipeline(&self.ui.pipeline);
+                pass.set_bind_group(0, &self.ui.bind, &[]);
+                pass.set_vertex_buffer(0, self.ui.vertices.slice(..));
+                pass.draw(0..self.ui.vertex_count, 0..1);
+            }
         }
         encoder
+    }
+
+    fn view_proj(&self, cam: &Camera) -> Mat4 {
+        let view = Mat4::look_at_rh(cam.position, cam.target, Vec3::Y);
+        let proj = Mat4::perspective_rh(cam.fov_y, self.aspect(), NEAR, FAR);
+        proj * view
+    }
+
+    /// 2D 겹쳐 그리기: 정점을 만들고, 새로 생긴 글자가 있으면 아틀라스를 올린다
+    fn write_overlay(&mut self, scene: &Scene) {
+        let (w, h) = (self.width as f32, self.height as f32);
+        let view_proj = self.view_proj(&scene.camera);
+        let mut v: Vec<f32> = Vec::new();
+        for p in &scene.overlay.panels {
+            push_quad(&mut v, p.x, p.y, p.width, p.height, None, p.color);
+        }
+        if let Some(cache) = &mut self.glyphs {
+            for t in &scene.overlay.texts {
+                let (ax, ay) = match t.anchor {
+                    Anchor::Screen { x, y } => (x, y),
+                    Anchor::World { position, lift } => {
+                        let Some((x, y)) = project(&view_proj, position, w, h) else {
+                            continue;
+                        };
+                        (x, y - lift)
+                    }
+                };
+                let lay = text::layout(cache, &t.text, t.size, t.max_width);
+                let pad = if t.background.is_some() {
+                    t.size * 0.4
+                } else {
+                    0.0
+                };
+                let (bw, bh) = (lay.width + pad * 2.0, lay.height + pad * 2.0);
+                let left = (ax - t.pivot.0 * bw).round();
+                let top = (ay - t.pivot.1 * bh).round();
+                if left > w || top > h || left + bw < 0.0 || top + bh < 0.0 {
+                    continue;
+                }
+                if let Some(bg) = t.background {
+                    push_quad(&mut v, left, top, bw, bh, None, bg);
+                }
+                let (ox, oy) = (left + pad, top + pad);
+                let glyphs = |dx: f32, dy: f32, color: Rgba, v: &mut Vec<f32>| {
+                    for g in &lay.glyphs {
+                        if g.glyph.width <= 0.0 {
+                            continue;
+                        }
+                        push_quad(
+                            v,
+                            ox + g.x + dx,
+                            oy + g.y + dy,
+                            g.glyph.width * g.scale,
+                            g.glyph.height * g.scale,
+                            Some(g.glyph.uv),
+                            color,
+                        );
+                    }
+                };
+                if let Some(oc) = t.outline {
+                    let d = (t.size / 14.0).max(1.0);
+                    for (dx, dy) in [
+                        (-d, 0.0),
+                        (d, 0.0),
+                        (0.0, -d),
+                        (0.0, d),
+                        (-d, -d),
+                        (d, -d),
+                        (-d, d),
+                        (d, d),
+                    ] {
+                        glyphs(dx, dy, oc, &mut v);
+                    }
+                }
+                glyphs(0.0, 0.0, t.color, &mut v);
+            }
+            if cache.dirty {
+                cache.dirty = false;
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.ui.atlas,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &cache.pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(text::ATLAS_SIZE),
+                        rows_per_image: Some(text::ATLAS_SIZE),
+                    },
+                    wgpu::Extent3d {
+                        width: text::ATLAS_SIZE,
+                        height: text::ATLAS_SIZE,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+
+        self.queue
+            .write_buffer(&self.ui.screen, 0, f32_bytes(&[w, h, 0.0, 0.0]));
+        let count = v.len() / UI_FLOATS;
+        if count > self.ui.vertex_capacity {
+            self.ui.vertex_capacity = count.next_power_of_two();
+            self.ui.vertices = create_ui_vertex_buffer(&self.device, self.ui.vertex_capacity);
+        }
+        if !v.is_empty() {
+            self.queue.write_buffer(&self.ui.vertices, 0, f32_bytes(&v));
+        }
+        self.ui.vertex_count = count as u32;
     }
 
     fn write_globals(&self, scene: &Scene) {
         let cam = &scene.camera;
         let l = &scene.lighting;
-        let view = Mat4::look_at_rh(cam.position, cam.target, Vec3::Y);
-        let proj = Mat4::perspective_rh(cam.fov_y, self.aspect(), NEAR, FAR);
-        let view_proj = proj * view;
+        let view_proj = self.view_proj(cam);
         let inv = view_proj.inverse().unwrap_or(Mat4::IDENTITY);
         let sun = l.sun_dir.normalize();
         let rgb = |c: Rgb| [c[0], c[1], c[2], 1.0];
@@ -597,6 +813,182 @@ impl Renderer {
             self.queue
                 .write_buffer(&self.instances, 0, f32_bytes(&data));
         }
+    }
+}
+
+/// 3D 위치 → 화면 px. 카메라 뒤면 None.
+fn project(view_proj: &Mat4, p: Vec3, w: f32, h: f32) -> Option<(f32, f32)> {
+    let c = &view_proj.cols;
+    let x = c[0][0] * p.x + c[1][0] * p.y + c[2][0] * p.z + c[3][0];
+    let y = c[0][1] * p.x + c[1][1] * p.y + c[2][1] * p.z + c[3][1];
+    let cw = c[0][3] * p.x + c[1][3] * p.y + c[2][3] * p.z + c[3][3];
+    if cw <= NEAR {
+        return None;
+    }
+    Some(((x / cw * 0.5 + 0.5) * w, (1.0 - (y / cw * 0.5 + 0.5)) * h))
+}
+
+/// 사각형 하나 = 삼각형 둘. uv가 없으면 단색.
+fn push_quad(v: &mut Vec<f32>, x: f32, y: f32, w: f32, h: f32, uv: Option<[f32; 4]>, c: Rgba) {
+    let [u0, v0, u1, v1] = uv.unwrap_or([-1.0, -1.0, -1.0, -1.0]);
+    let corners = [
+        (x, y, u0, v0),
+        (x + w, y, u1, v0),
+        (x, y + h, u0, v1),
+        (x + w, y, u1, v0),
+        (x + w, y + h, u1, v1),
+        (x, y + h, u0, v1),
+    ];
+    for (px, py, u, vv) in corners {
+        v.extend_from_slice(&[px, py, u, vv, c[0], c[1], c[2], c[3]]);
+    }
+}
+
+fn create_ui_vertex_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ui vertices"),
+        size: (capacity.max(6) * UI_FLOATS * 4) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_ui(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u32) -> UiResources {
+    let screen = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ui screen"),
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let atlas = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("glyph atlas"),
+        size: wgpu::Extent3d {
+            width: text::ATLAS_SIZE,
+            height: text::ATLAS_SIZE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("glyph sampler"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("ui"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ui"),
+        layout: &layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: screen.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&atlas_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+        ],
+    });
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("ui"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("ui.wgsl").into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("ui"),
+        bind_group_layouts: &[&layout],
+        push_constant_ranges: &[],
+    });
+    const ATTRS: [wgpu::VertexAttribute; 3] =
+        wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("ui"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_ui"),
+            compilation_options: Default::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: (UI_FLOATS * 4) as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &ATTRS,
+            }],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        // 3D 패스 안에서 그리므로 깊이 형식은 맞추되, 깊이 검사·기록은 하지 않는다
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::Always,
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_ui"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview: None,
+        cache: None,
+    });
+    UiResources {
+        pipeline,
+        bind,
+        screen,
+        atlas,
+        vertices: create_ui_vertex_buffer(device, 1024),
+        vertex_capacity: 1024,
+        vertex_count: 0,
     }
 }
 

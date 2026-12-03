@@ -35,6 +35,59 @@ impl MeshData {
         self.push_tri(a, c, d);
     }
 
+    /// 이미 만들어진 삼각형 목록으로 만든다 (모델 파일에서 읽은 것).
+    /// 법선이 없으면 면 법선으로 각지게 만든다.
+    pub fn from_triangles(
+        positions: Vec<Vec3>,
+        normals: Option<Vec<Vec3>>,
+        indices: Vec<u32>,
+    ) -> Result<MeshData, String> {
+        if !indices.len().is_multiple_of(3) {
+            return Err("삼각형 수가 맞지 않음".into());
+        }
+        if indices.iter().any(|&i| i as usize >= positions.len()) {
+            return Err("정점 번호가 범위를 벗어남".into());
+        }
+        match normals {
+            Some(normals) if normals.len() == positions.len() => Ok(MeshData {
+                positions,
+                normals,
+                indices,
+            }),
+            Some(_) => Err("법선 수가 정점 수와 다름".into()),
+            None => {
+                // 면마다 정점을 따로 두어 각진 명암
+                let mut m = MeshData::default();
+                for t in indices.chunks(3) {
+                    let [a, b, c] = [0, 1, 2].map(|i| positions[t[i] as usize]);
+                    let n = (b - a).cross(c - a).normalize();
+                    let (i, j, k) = (
+                        m.push_vertex(a, n),
+                        m.push_vertex(b, n),
+                        m.push_vertex(c, n),
+                    );
+                    m.push_tri(i, j, k);
+                }
+                Ok(m)
+            }
+        }
+    }
+
+    pub fn vertex_count(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// 모든 정점을 감싸는 상자 (최소, 최대)
+    pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
+        let first = *self.positions.first()?;
+        Some(self.positions.iter().fold((first, first), |(lo, hi), p| {
+            (
+                Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z)),
+                Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z)),
+            )
+        }))
+    }
+
     /// XZ 평면, 중심 원점, 위(+Y)를 향함.
     pub fn plane(size: f32, divisions: u32) -> MeshData {
         let mut m = MeshData::default();

@@ -10,6 +10,7 @@ mod hud;
 mod identity;
 mod input;
 mod local;
+mod models;
 mod net;
 mod play;
 mod race;
@@ -426,6 +427,8 @@ impl App for Client {
         }
         let meshes = Meshes::upload(&mut renderer);
         self.world.insert_resource(meshes);
+        let models = models::Models::upload(&mut renderer);
+        self.world.insert_resource(models);
         let map = self.world.resource::<SharedMap>().clone();
         scenery::spawn(&mut self.world, &map, &meshes);
         self.spawn_local_player();

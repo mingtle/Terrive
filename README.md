@@ -65,6 +65,19 @@ cargo run -p terrive_server -- --db postgres://terrive:비밀번호@localhost/te
 - 입력은 최근 8틱 분을 겹쳐 보내서 패킷이 몇 개 사라져도 서버가 빠짐없이 받는다.
 - 다른 플레이어: 약 0.1초 과거 시점을 앞뒤 스냅샷 사이로 보간해서 그린다.
 
+## 3D 모델 (Blender)
+
+소품·건물·캐릭터 모델은 우리가 직접 만든 오리지널 에셋이다. Blender를 파이썬 스크립트로 조종해 만들고
+glTF 바이너리(`.glb`)로 내보낸다. Blender는 만드는 도구일 뿐 게임에 들어가지 않는다.
+
+```
+blender --background --factory-startup --python tools/blender/props.py -- assets/models
+```
+
+- 단위는 미터, 원점은 바닥 가운데. 재질은 기본 색만 쓰고 명암·외곽선은 툰 셰이더가 입힌다.
+- 물체 이름에 `light`가 들어가면 밤에 불이 켜지고, `window`는 밤에 일부 창만 켜지며, `noline`은 외곽선을 그리지 않는다.
+- 모델 파일이 깨져 있으면 기본 도형으로 그린다.
+
 ## 통신 암호화
 
 - 모든 패킷은 암호화되고 인증된다 (`terrive_net::secure`). 암호화하지 않은 패킷은 서버가 무시한다.

@@ -462,8 +462,13 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
         Transform::default(),
         vec![part(meshes.plane, Vec3::ZERO, Vec3::ONE, GRASS, false)],
     );
+    let lamp = world
+        .try_resource::<crate::models::Models>()
+        .map(|m| m.street_lamp.clone())
+        .filter(|parts| !parts.is_empty())
+        .unwrap_or_else(|| street_lamp_parts(meshes));
     for p in terrive_shared::map::STREET_LAMPS {
-        spawn_model(world, OUTDOOR, Transform::at(p), street_lamp_parts(meshes));
+        spawn_model(world, OUTDOOR, Transform::at(p), lamp.clone());
     }
     for (i, r) in map.roads.iter().enumerate() {
         // 겹치는 길이 깜빡이지 않도록 높이를 조금씩 다르게

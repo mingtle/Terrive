@@ -10,3 +10,4 @@ raw-window-handle.workspace = true
 pollster.workspace = true
 terrive_math.workspace = true
 ab_glyph.workspace = true
+gltf.workspace = true

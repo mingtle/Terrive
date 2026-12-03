@@ -56,7 +56,7 @@ const SAMPLE_DECOR: [(u16, f32, f32, f32); 8] = [
     (items::CHAIR, 1.25, 1.0, -PI / 2.0),
 ];
 
-const SHOTS: [Shot; 16] = [
+const SHOTS: [Shot; 17] = [
     Shot {
         name: "1_morning_town",
         zone: OUTDOOR,
@@ -208,6 +208,16 @@ const SHOTS: [Shot; 16] = [
         weather: None,
     },
     Shot {
+        name: "17_street_lamp",
+        zone: OUTDOOR,
+        hour: 19.2,
+        focus: (-3.6, -14.0),
+        yaw: 0.9,
+        pitch: 0.12,
+        distance: 6.5,
+        weather: None,
+    },
+    Shot {
         name: "16_race",
         zone: OUTDOOR,
         hour: 16.0,
@@ -307,6 +317,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut world = World::new();
     world.insert_resource(meshes);
+    world.insert_resource(crate::models::Models::upload(&mut renderer));
     let mut ball = crate::play::BallView::default();
     ball.score = (2, 1);
     world.insert_resource(ball);

@@ -2,6 +2,7 @@
 //! 창 쪽은 표준 인터페이스(raw-window-handle)만 요구하므로 특정 창 라이브러리에 묶이지 않는다.
 
 mod mesh;
+pub mod model;
 pub mod png;
 mod text;
 
@@ -12,6 +13,7 @@ use terrive_math::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 pub use mesh::MeshData;
+pub use model::{ModelPart, load_glb};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 

@@ -66,12 +66,17 @@ fn apply_fog(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     // 공기원근: 멀수록 하늘빛에 묻힌다 (가까운 곳은 또렷하게)
     let dist = distance(world, g.camera_pos.xyz);
     let d = max(dist - 25.0, 0.0) * g.params.x * 1.15;
-    let f = 1.0 - exp(-d * d);
+    // 높은 곳(먼 산 꼭대기)은 공기가 옅어 덜 흐리다: 산이 푸른 실루엣으로 남는다
+    let thin = mix(0.6, 1.0, exp(-max(world.y, 0.0) / 45.0));
+    let f = (1.0 - exp(-d * d)) * thin;
     // 해 쪽을 볼 때는 안개가 햇빛을 받아 따뜻하게 빛난다
     let dir = normalize(world - g.camera_pos.xyz);
     let toward = pow(max(dot(dir, normalize(g.sun_dir.xyz)), 0.0), 6.0) * g.sun_dir.w;
     let haze = mix(g.sky_horizon.rgb, g.sun_color.rgb * 1.2, toward * 0.6);
-    return mix(c, haze, clamp(f, 0.0, 1.0));
+    // 멀수록 푸른빛 (공기원근)
+    let blue = mix(g.sky_horizon.rgb, g.sky_top.rgb, 0.35);
+    let far = smoothstep(150.0, 600.0, dist);
+    return mix(c, mix(haze, blue, far * (1.0 - toward)), clamp(f, 0.0, 1.0));
 }
 
 // sin을 쓰지 않는 해시 (GPU에서 큰 값의 sin은 정밀도가 떨어져 무늬가 네모나게 깨진다)

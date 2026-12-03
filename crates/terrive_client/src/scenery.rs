@@ -478,6 +478,25 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
                 .material(terrive_render::Material::Grass),
         ],
     );
+    // 마을 밖 언덕과 먼 산, 언덕 위 숲
+    spawn_model(
+        world,
+        OUTDOOR,
+        Transform::default(),
+        vec![
+            part(
+                meshes.terrain,
+                Vec3::ZERO,
+                Vec3::ONE,
+                crate::terrain::HILL_COLOR,
+                false,
+            )
+            .material(terrive_render::Material::Grass),
+        ],
+    );
+    for (at, parts) in crate::terrain::forest(meshes) {
+        spawn_model(world, OUTDOOR, Transform::at(at), parts);
+    }
     let models = world.try_resource::<Models>();
     let lamp = models
         .and_then(|m| m.street_lamp.parts())

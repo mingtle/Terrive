@@ -20,6 +20,7 @@ mod scenery;
 mod screenshot;
 mod skeleton;
 mod systems;
+mod terrain;
 mod textures;
 mod weather;
 
@@ -57,6 +58,8 @@ pub struct Meshes {
     pub cone: MeshId,
     /// 네모뿔 (지붕)
     pub pyramid: MeshId,
+    /// 마을 밖 언덕과 먼 산 (월드 좌표)
+    pub terrain: MeshId,
 }
 
 impl Meshes {
@@ -68,6 +71,7 @@ impl Meshes {
             sphere: renderer.upload_mesh(&MeshData::sphere(20, 14)),
             cone: renderer.upload_mesh(&MeshData::cone(10)),
             pyramid: renderer.upload_mesh(&MeshData::cone(4)),
+            terrain: renderer.upload_mesh(&terrain::mesh()),
         }
     }
 }

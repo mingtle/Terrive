@@ -508,8 +508,98 @@ def seed_stall():
     return stall("seed_stall.glb", ((0.45, 0.75, 0.35), (1.0, 0.97, 0.85)), seed_goods)
 
 
+# ---------------------------------------------------------------- 캐릭터
+# 부위마다 따로 만들어 뼈(bone)에 붙인다. 물체 이름은 "뼈__설명".
+# 뼈 관절 위치는 게임 코드(crates/terrive_client/src/skeleton.rs)의 PIVOTS와 같아야 한다.
+# 색을 게임이 정하는 부위: tint_skin(피부), tint_outfit(옷), tint_pants(바지), tint_hat(모자)
+
+def capsule(name, x, top, bottom, z, radius, mat, verts=14):
+    """세로 캡슐 (위 끝 top, 아래 끝 bottom)"""
+    gcyl(name, x, bottom, z, radius, top - bottom, mat, verts=verts)
+    for y in (top, bottom):
+        gball(name, (x, y, z), radius, mat, segments=verts, rings=8)
+
+
+def dome(name, center, radius, height_scale, mat, segments=24, rings=12):
+    """반구 (아래가 막힌 둥근 지붕): 모자"""
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=segments, v_segments=rings, radius=radius)
+    bmesh.ops.bisect_plane(bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:],
+                           plane_co=(0, 0, 0), plane_no=(0, 0, 1), clear_inner=True)
+    edges = [e for e in bm.edges if e.is_boundary]
+    bmesh.ops.holes_fill(bm, edges=edges, sides=0)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+    obj.location = g(*center)
+    obj.scale = (1, 1, height_scale)
+    return finish(obj, mat, smooth_angle=60)
+
+
+def character():
+    """사람 캐릭터 (2.5등신): 큰 둥근 머리, 비니 모자, 짧은 팔다리"""
+    clear()
+    m = mats(tint_skin=(1.0, 0.84, 0.70), tint_outfit=(0.95, 0.42, 0.32),
+             tint_pants=(0.30, 0.35, 0.55), tint_hat=(0.25, 0.45, 0.95),
+             eye=(0.07, 0.05, 0.09), shine=(1.0, 1.0, 1.0), cheek=(1.0, 0.55, 0.55),
+             mouth=(0.45, 0.15, 0.18), hair=(0.30, 0.20, 0.14), shoe=(0.36, 0.24, 0.20),
+             sock=(0.97, 0.96, 0.92), button=(1.0, 0.95, 0.80), pom=(1.0, 1.0, 1.0))
+    # 엉덩이: 바지
+    gbox("hips__pants_tint_pants", (0, 0.5, 0), (0.42, 0.2, 0.32), m["tint_pants"],
+         bevel=0.08, segments=3)
+    # 가슴: 둥근 몸통과 단추
+    gball("chest__body_tint_outfit", (0, 0.77, 0), 1.0, m["tint_outfit"],
+          scale=(0.26, 0.24, 0.2), segments=20, rings=12)
+    for y in (0.83, 0.71):
+        gball("chest__button", (0, y, 0.195), 0.022, m["button"], segments=8, rings=6)
+    # 머리: 얼굴, 귀, 눈(반짝이), 볼, 입, 앞머리, 비니
+    gball("head__face_tint_skin", (0, 1.4, 0), 0.42, m["tint_skin"], segments=28, rings=18)
+    for x in (-0.41, 0.41):
+        gball("head__ear_tint_skin", (x, 1.38, -0.02), 0.075, m["tint_skin"],
+              scale=(0.7, 1, 1), segments=10, rings=8)
+    for x in (-0.15, 0.15):
+        gball("head__eye_noline", (x, 1.41, 0.385), 0.06, m["eye"], scale=(0.85, 1.35, 0.5),
+              segments=12, rings=8)
+        gball("head__shine_noline", (x + 0.02, 1.45, 0.41), 0.018, m["shine"],
+              segments=8, rings=6)
+        gball("head__cheek_noline", (x * 1.75, 1.3, 0.34), 0.06, m["cheek"],
+              scale=(1.1, 0.6, 0.4), segments=10, rings=6)
+        bx = box("head__brow_noline", (0.08, 0.012, 0.02), g(x, 1.53, 0.385))
+        bx.rotation_euler = (math.radians(-12), 0, math.radians(8 if x > 0 else -8))
+        finish(bx, m["eye"])
+    gball("head__mouth_noline", (0, 1.285, 0.405), 0.03, m["mouth"], scale=(1.3, 0.55, 0.4),
+          segments=10, rings=6)
+    for x, y, r in ((-0.2, 1.62, 0.12), (-0.05, 1.64, 0.13), (0.1, 1.635, 0.12), (0.24, 1.6, 0.1)):
+        gball("head__hair", (x, y, 0.27), r, m["hair"], scale=(1, 0.8, 0.8), segments=12, rings=8)
+    dome("head__beanie_tint_hat", (0, 1.58, -0.02), 0.455, 0.82, m["tint_hat"])
+    bpy.ops.mesh.primitive_torus_add(major_radius=0.44, minor_radius=0.065, major_segments=28,
+                                     minor_segments=10, location=g(0, 1.59, -0.02))
+    brim = bpy.context.active_object
+    brim.name = "head__brim_tint_hat"
+    finish(brim, m["tint_hat"], smooth_angle=80)
+    gball("head__pompom", (0, 1.99, -0.04), 0.09, m["pom"], segments=12, rings=8)
+    # 팔: 소매(옷), 팔뚝과 손(피부). 관절에서 아래로 늘어뜨린 자세가 기본.
+    for side, name in ((1, "l"), (-1, "r")):
+        x = 0.27 * side
+        capsule(f"arm_{name}__sleeve_tint_outfit", x, 0.95, 0.8, 0, 0.078, m["tint_outfit"])
+        capsule(f"forearm_{name}__arm_tint_skin", x + 0.02 * side, 0.76, 0.64, 0, 0.06,
+                m["tint_skin"])
+        gball(f"forearm_{name}__hand_tint_skin", (x + 0.025 * side, 0.58, 0.01), 0.082,
+              m["tint_skin"], segments=12, rings=8)
+        # 다리: 허벅지(바지), 정강이(양말), 신발
+        lx = 0.12 * side
+        capsule(f"thigh_{name}__leg_tint_pants", lx, 0.45, 0.3, 0, 0.088, m["tint_pants"])
+        capsule(f"shin_{name}__sock", lx, 0.25, 0.11, 0, 0.07, m["sock"])
+        gbox(f"shin_{name}__shoe", (lx, 0.05, 0.04), (0.16, 0.1, 0.26), m["shoe"], bevel=0.045,
+             segments=3)
+    return "character.glb"
+
+
 MODELS = (street_lamp, desk, chair, meeting_table, counter, sofa, table, rug, lamp, bookshelf,
-          bed, plant, fish_stall, seed_stall)
+          bed, plant, fish_stall, seed_stall, character)
 
 
 def main():

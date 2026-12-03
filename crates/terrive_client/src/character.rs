@@ -1,5 +1,7 @@
-//! 2등신 캐릭터 조립: 몸통, 머리, 모자, 눈, 팔, 다리, 발밑 그림자.
-//! 자세(Pose)에 따라 손 흔들기, 박수, 춤, 앉기, 낚시를 그린다.
+//! 사람 캐릭터 그리기.
+//!
+//! Blender 캐릭터 모델이 있으면 뼈대(skeleton.rs)의 모션으로 부위를 움직여 그린다.
+//! 모델이 없으면 기본 도형으로 조립한 2등신 캐릭터를 그린다.
 
 use terrive_math::{Mat4, Vec3};
 use terrive_render::{Draw, Rgb};
@@ -8,6 +10,8 @@ use terrive_shared::map::SEAT_HEIGHT;
 
 use crate::Meshes;
 use crate::components::{CharacterLook, WalkAnim};
+use crate::models::{CharacterRig, Tint};
+use crate::skeleton::{self, Blend, Bone, Drive};
 
 const EYE: Rgb = [0.08, 0.06, 0.10];
 const ROD: Rgb = [0.55, 0.36, 0.20];
@@ -29,7 +33,145 @@ pub struct Stance {
     pub bite: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
+    t: &Transform,
+    look: &CharacterLook,
+    anim: &WalkAnim,
+    motion: &Motion,
+    stance: Stance,
+    meshes: &Meshes,
+    rig: Option<&CharacterRig>,
+    out: &mut Vec<Draw>,
+) {
+    match rig {
+        Some(rig) => draw_rigged(t, look, anim, motion, stance, meshes, rig, out),
+        None => draw_primitive(t, look, anim, motion, stance, meshes, out),
+    }
+}
+
+/// 바지 색: 옷 색을 어둡게, 남색 쪽으로
+fn pants_color(outfit: Rgb) -> Rgb {
+    let navy = [0.20, 0.23, 0.38];
+    [0, 1, 2].map(|i| outfit[i] * 0.35 + navy[i] * 0.65)
+}
+
+/// 손이 있는 곳 (모델 좌표, 기본 자세): props.py의 손 위치
+const HAND_L: Vec3 = Vec3::new(0.295, 0.58, 0.01);
+const HAND_R: Vec3 = Vec3::new(-0.295, 0.58, 0.01);
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rigged(
+    t: &Transform,
+    look: &CharacterLook,
+    anim: &WalkAnim,
+    motion: &Motion,
+    stance: Stance,
+    meshes: &Meshes,
+    rig: &CharacterRig,
+    out: &mut Vec<Draw>,
+) {
+    let blend = anim
+        .blend
+        .unwrap_or_else(|| Blend::settled(stance.pose, motion.ground_speed, motion.on_ground));
+    let body = skeleton::animate(&Drive {
+        blend,
+        phase: anim.phase,
+        time: anim.clock,
+        vertical: motion.vertical_speed,
+    });
+    let base = Mat4::from_translation(t.position) * Mat4::from_rotation_y(t.yaw);
+    let bones = body.part_matrices(base);
+    let pants = pants_color(look.outfit);
+    for (bone, part, tint) in &rig.parts {
+        let color = match tint {
+            Some(Tint::Skin) => look.skin,
+            Some(Tint::Outfit) | Some(Tint::Any) => look.outfit,
+            Some(Tint::Pants) => pants,
+            Some(Tint::Hat) => look.hat,
+            None => part.color,
+        };
+        out.push(Draw {
+            mesh: part.mesh,
+            transform: bones[bone.index()] * part.local,
+            color,
+            outline: part.outline,
+            glow: 0.0,
+            surface: part.surface,
+        });
+    }
+
+    // 낚싯대: 두 손 사이에서 앞으로 비스듬히
+    if blend.fish > 0.5 {
+        let local = body.part_matrices(Mat4::IDENTITY);
+        let grip = (local[Bone::ForearmL.index()].transform_point(HAND_L)
+            + local[Bone::ForearmR.index()].transform_point(HAND_R))
+            * 0.5;
+        fishing_rod(t, base, grip, anim.clock, stance.bite, meshes, out);
+    }
+}
+
+/// 낚싯대와 줄, 찌. `grip`은 손 위치 (캐릭터 좌표).
+fn fishing_rod(
+    t: &Transform,
+    base: Mat4,
+    grip: Vec3,
+    time: f32,
+    bite: bool,
+    meshes: &Meshes,
+    out: &mut Vec<Draw>,
+) {
+    let mut add = |mesh, transform, color, outline| {
+        out.push(Draw {
+            mesh,
+            transform,
+            color,
+            outline,
+            glow: 0.0,
+            surface: terrive_render::Surface::Solid,
+        })
+    };
+    let dir = Vec3::new(0.0, ROD_ANGLE.sin(), ROD_ANGLE.cos());
+    let rod = base
+        * Mat4::from_translation(grip)
+        * Mat4::from_rotation_x(-ROD_ANGLE)
+        * Mat4::from_trs(
+            Vec3::new(0.0, 0.0, ROD_LENGTH / 2.0),
+            0.0,
+            Vec3::new(0.05, 0.05, ROD_LENGTH),
+        );
+    add(meshes.cube, rod, ROD, true);
+    let tip = grip + dir * ROD_LENGTH;
+    // 찌: 평소엔 살랑, 물면 쏙 들어갔다 나온다
+    let float = if bite {
+        -0.12 + (time * 18.0).sin() * 0.06
+    } else {
+        (time * 2.0).sin() * 0.03
+    };
+    let water = -t.position.y + 0.04;
+    let bobber = Vec3::new(0.0, water + float, tip.z + 0.4);
+    let mid = (tip + bobber) * 0.5;
+    let span = tip - bobber;
+    let len = span.length();
+    let tilt = (span.z / len).asin();
+    add(
+        meshes.cube,
+        base * Mat4::from_translation(mid)
+            * Mat4::from_rotation_x(tilt)
+            * Mat4::from_scale(Vec3::new(0.012, len, 0.012)),
+        LINE,
+        false,
+    );
+    add(
+        meshes.sphere,
+        base * Mat4::from_trs(bobber, 0.0, Vec3::splat(0.16)),
+        BOBBER,
+        true,
+    );
+}
+
+/// 기본 도형 캐릭터 (모델 파일을 못 읽었을 때)
+fn draw_primitive(
     t: &Transform,
     look: &CharacterLook,
     anim: &WalkAnim,
@@ -154,48 +296,6 @@ pub fn draw(
         add(meshes.sphere, hand, look.skin, true);
     }
 
-    if pose == Pose::Fish {
-        // 두 손 앞에서 낚싯대를 비스듬히 들고, 끝에서 줄이 물 위 찌까지 내려온다
-        let grip = Vec3::new(0.0, 0.62 + bob, 0.42);
-        let dir = Vec3::new(0.0, ROD_ANGLE.sin(), ROD_ANGLE.cos());
-        let rod = base
-            * Mat4::from_translation(grip)
-            * Mat4::from_rotation_x(-ROD_ANGLE)
-            * Mat4::from_trs(
-                Vec3::new(0.0, 0.0, ROD_LENGTH / 2.0),
-                0.0,
-                Vec3::new(0.05, 0.05, ROD_LENGTH),
-            );
-        add(meshes.cube, rod, ROD, true);
-        let tip = grip + dir * ROD_LENGTH;
-        // 찌: 평소엔 살랑, 물면 쏙 들어갔다 나온다
-        let float = if bite {
-            -0.12 + (time * 18.0).sin() * 0.06
-        } else {
-            (time * 2.0).sin() * 0.03
-        };
-        let water = -t.position.y + 0.04;
-        let bobber = Vec3::new(0.0, water + float, tip.z + 0.4);
-        let mid = (tip + bobber) * 0.5;
-        let span = tip - bobber;
-        let len = span.length();
-        let tilt = (span.z / len).asin();
-        add(
-            meshes.cube,
-            base * Mat4::from_translation(mid)
-                * Mat4::from_rotation_x(tilt)
-                * Mat4::from_scale(Vec3::new(0.012, len, 0.012)),
-            LINE,
-            false,
-        );
-        add(
-            meshes.sphere,
-            local(bobber, Vec3::splat(0.16)),
-            BOBBER,
-            true,
-        );
-    }
-
     add(
         meshes.sphere,
         local(Vec3::new(0.0, 1.45 + bob, back), Vec3::splat(0.95)),
@@ -220,6 +320,17 @@ pub fn draw(
             ),
             EYE,
             false,
+        );
+    }
+    if pose == Pose::Fish {
+        fishing_rod(
+            t,
+            base,
+            Vec3::new(0.0, 0.62 + bob, 0.42),
+            time,
+            bite,
+            meshes,
+            out,
         );
     }
 }

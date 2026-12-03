@@ -17,6 +17,7 @@ mod play;
 mod race;
 mod scenery;
 mod screenshot;
+mod skeleton;
 mod systems;
 mod weather;
 

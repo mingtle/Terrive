@@ -50,8 +50,11 @@ fn apply_fog(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     return mix(c, g.sky_horizon.rgb, clamp(f, 0.0, 1.0));
 }
 
+// sin을 쓰지 않는 해시 (GPU에서 큰 값의 sin은 정밀도가 떨어져 무늬가 네모나게 깨진다)
 fn hash2(p: vec2<f32>) -> f32 {
-    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.547);
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
 }
 
 fn noise2(p: vec2<f32>) -> f32 {

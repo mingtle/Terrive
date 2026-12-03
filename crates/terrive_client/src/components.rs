@@ -110,6 +110,8 @@ pub struct WalkAnim {
     pub phase: f32,
     /// 계속 흐르는 시간 (감정 표현 애니메이션용)
     pub clock: f32,
+    /// 동작별 비중 (처음 그릴 때 정해진다)
+    pub blend: Option<crate::skeleton::Blend>,
 }
 
 /// 이 클라이언트의 키보드·마우스로 조종되는 엔티티

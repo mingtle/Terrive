@@ -369,6 +369,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             WalkAnim {
                 phase: if walking { 1.1 + i as f32 } else { 0.0 },
                 clock: 0.4 + i as f32 * 0.37,
+                blend: None,
             },
             CharacterLook::from_index(look),
             InZone(zone),
@@ -582,5 +583,102 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         image.save_png(&path)?;
         println!("[screenshot] {} (그리기 {}개)", path.display(), draws.len());
     }
+    motion_sheet(dir, &mut renderer, &world)?;
+    Ok(())
+}
+
+/// 모션 표: 동작마다 캐릭터를 한 줄로 세워 앞에서 찍는다 (애니메이션 확인용)
+fn motion_sheet(
+    dir: &Path,
+    renderer: &mut Renderer,
+    source: &World,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let meshes = *source.resource::<Meshes>();
+    let mut world = World::new();
+    world.insert_resource(meshes);
+    world.insert_resource(source.resource::<crate::models::Models>().clone());
+    world.spawn_with((
+        Transform::default(),
+        crate::components::Model {
+            parts: vec![crate::components::Part {
+                mesh: meshes.plane,
+                local: terrive_math::Mat4::IDENTITY,
+                color: [0.42, 0.70, 0.30],
+                outline: false,
+                night: crate::components::NightLight::None,
+                surface: terrive_render::Surface::Solid,
+            }],
+        },
+        InZone(OUTDOOR),
+    ));
+    // (이름, 자세, 속력, 걸음, 땅 위, 위아래 속력, 시각)
+    let rows: [(&str, Pose, f32, f32, bool, f32, f32); 10] = [
+        ("서기", Pose::Stand, 0.0, 0.0, true, 0.0, 0.3),
+        ("걷기", Pose::Stand, 5.0, 0.6, true, 0.0, 0.3),
+        ("걷기", Pose::Stand, 5.0, 2.2, true, 0.0, 0.3),
+        ("뛰기", Pose::Stand, 9.0, 1.2, true, 0.0, 0.3),
+        ("점프", Pose::Stand, 0.0, 0.0, false, 5.0, 0.3),
+        ("손 흔들기", Pose::Wave, 0.0, 0.0, true, 0.0, 0.2),
+        ("박수", Pose::Clap, 0.0, 0.0, true, 0.0, 0.35),
+        ("춤", Pose::Dance, 0.0, 0.0, true, 0.0, 0.4),
+        ("앉기", Pose::Sit, 0.0, 0.0, true, 0.0, 0.3),
+        ("낚시", Pose::Fish, 0.0, 0.0, true, 0.0, 0.3),
+    ];
+    let mut overlay = Overlay::default();
+    let spacing = 1.25;
+    let half = (rows.len() as f32 - 1.0) * spacing / 2.0;
+    for (i, (name, pose, speed, phase, ground, vertical, time)) in rows.into_iter().enumerate() {
+        let x = i as f32 * spacing - half;
+        let y = if ground { 0.0 } else { 0.5 };
+        world.spawn_with((
+            Transform::at(Vec3::new(x, y, 0.0)).with_yaw(0.75),
+            Motion {
+                on_ground: ground,
+                ground_speed: speed,
+                vertical_speed: vertical,
+                ..Default::default()
+            },
+            WalkAnim {
+                phase,
+                clock: time,
+                blend: None,
+            },
+            CharacterLook::from_index(i as u8),
+            InZone(OUTDOOR),
+            pose,
+        ));
+        let mut label = terrive_render::Text::new(
+            name,
+            terrive_render::Anchor::World {
+                position: Vec3::new(x, 2.3, 0.0),
+                lift: 0.0,
+            },
+            18.0,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        label.pivot = (0.5, 1.0);
+        label.outline = Some([0.1, 0.1, 0.15, 1.0]);
+        overlay.texts.push(label);
+    }
+    let mut draws = Vec::new();
+    systems::collect_draws(&world, OUTDOOR, 0.0, &mut draws);
+    let mut camera = OrbitCamera::new();
+    camera.yaw = 0.0;
+    camera.pitch = 0.12;
+    camera.distance = 10.5;
+    camera.follow(Vec3::new(0.0, 0.2, 0.0), 100.0);
+    let mut clock = WorldClock::new(14.0, 0.0);
+    clock.set(0, 14.0 * 3600.0);
+    let scene = Scene {
+        camera: camera.camera(),
+        time: 12.0,
+        lighting: environment::lighting(&clock),
+        draws: &draws,
+        overlay: &overlay,
+    };
+    let image = renderer.capture(&scene)?;
+    let path = dir.join("20_motions.png");
+    image.save_png(&path)?;
+    println!("[screenshot] {}", path.display());
     Ok(())
 }

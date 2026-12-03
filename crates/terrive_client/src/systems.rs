@@ -57,13 +57,27 @@ fn axis(input: &Input, positive: &[Key], negative: &[Key]) -> f32 {
 
 /// 걸음 속도에 맞춰 다리·몸 흔들림 진행
 pub fn walk_animation(world: &mut World, dt: f32) {
-    for (_, anim, motion) in world.query2_mut::<WalkAnim, Motion>() {
+    let poses: Vec<(terrive_core::ecs::Entity, Pose)> = world
+        .query::<WalkAnim>()
+        .map(|(e, _)| (e, world.get::<Pose>(e).copied().unwrap_or_default()))
+        .collect();
+    for (e, pose) in poses {
+        let Some(motion) = world.get::<Motion>(e).copied() else {
+            continue;
+        };
+        let Some(anim) = world.get_mut::<WalkAnim>(e) else {
+            continue;
+        };
         anim.clock = (anim.clock + dt) % 1000.0;
         if motion.ground_speed > 0.01 {
-            anim.phase += dt * motion.ground_speed * 2.2;
-        } else {
-            anim.phase = 0.0;
+            // 걸음은 걸은 거리에 맞춰 (발이 미끄러지지 않게)
+            anim.phase =
+                (anim.phase + dt * motion.ground_speed * 2.2) % (std::f32::consts::TAU * 64.0);
         }
+        let blend = anim.blend.get_or_insert_with(|| {
+            crate::skeleton::Blend::settled(pose, motion.ground_speed, motion.on_ground)
+        });
+        blend.step(pose, motion.ground_speed, motion.on_ground, dt);
     }
 }
 
@@ -158,6 +172,9 @@ pub fn collect_draws(world: &World, zone: ZoneId, night: f32, out: &mut Vec<Draw
         let pose = world.get::<Pose>(e).copied().unwrap_or_default();
         let bite = world.has::<crate::components::FishBite>(e);
         let stance = character::Stance { pose, bite };
-        character::draw(t, look, &anim, &motion, stance, meshes, out);
+        let rig = world
+            .try_resource::<crate::models::Models>()
+            .and_then(|m| m.character.as_ref());
+        character::draw(t, look, &anim, &motion, stance, meshes, rig, out);
     }
 }

@@ -12,10 +12,12 @@ use terrive_render::{MeshData, Renderer, Rgb, Surface, load_glb};
 use terrive_shared::map::FurnitureKind;
 
 use crate::components::{NightLight, Part};
+use crate::skeleton::Bone;
 
 const STREET_LAMP: &[u8] = include_bytes!("../../../assets/models/street_lamp.glb");
 const FISH_STALL: &[u8] = include_bytes!("../../../assets/models/fish_stall.glb");
 const SEED_STALL: &[u8] = include_bytes!("../../../assets/models/seed_stall.glb");
+const CHARACTER: &[u8] = include_bytes!("../../../assets/models/character.glb");
 
 /// 가구 모델: 종류, 파일, 만든 크기 (가로, 세로). props.py와 같은 크기여야 한다.
 const FURNITURE: [(FurnitureKind, &str, &[u8], f32, f32); 11] = [
@@ -121,9 +123,27 @@ impl Asset {
     }
 }
 
+/// 사람마다 다르게 칠하는 부위
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tint {
+    /// 게임이 정하는 색 하나 (의자 천 등)
+    Any,
+    Skin,
+    Outfit,
+    Pants,
+    Hat,
+}
+
+/// 뼈대가 있는 캐릭터 모델: 부위마다 붙은 뼈와 칠하는 방식
+#[derive(Debug, Clone, Default)]
+pub struct CharacterRig {
+    pub parts: Vec<(Bone, Part, Option<Tint>)>,
+}
+
 /// 불러온 모델들
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Models {
+    pub character: Option<CharacterRig>,
     pub street_lamp: Asset,
     pub fish_stall: Asset,
     pub seed_stall: Asset,
@@ -133,6 +153,7 @@ pub struct Models {
 impl Models {
     pub fn upload(renderer: &mut Renderer) -> Self {
         Self {
+            character: rig(renderer, "character", CHARACTER),
             street_lamp: asset(renderer, "street_lamp", STREET_LAMP),
             fish_stall: asset(renderer, "fish_stall", FISH_STALL),
             seed_stall: asset(renderer, "seed_stall", SEED_STALL),
@@ -170,8 +191,10 @@ struct Look {
     color: Rgb,
     outline: bool,
     night: NightLight,
-    tint: bool,
+    tint: Option<Tint>,
     surface: Surface,
+    /// 캐릭터 부위가 붙은 뼈
+    bone: Option<Bone>,
 }
 
 fn look_of(name: &str, color: Rgb) -> Look {
@@ -185,7 +208,20 @@ fn look_of(name: &str, color: Rgb) -> Look {
         } else {
             NightLight::None
         },
-        tint: name.contains("tint"),
+        tint: if name.contains("tint_skin") {
+            Some(Tint::Skin)
+        } else if name.contains("tint_outfit") {
+            Some(Tint::Outfit)
+        } else if name.contains("tint_pants") {
+            Some(Tint::Pants)
+        } else if name.contains("tint_hat") {
+            Some(Tint::Hat)
+        } else if name.contains("tint") {
+            Some(Tint::Any)
+        } else {
+            None
+        },
+        bone: Bone::from_name(name),
         surface: if name.contains("leaves") || name.contains("sway") {
             Surface::Foliage
         } else if name.contains("awning") || name.contains("scallop") || name.contains("cloth") {
@@ -215,12 +251,42 @@ fn merge(parts: Vec<terrive_render::ModelPart>) -> Vec<(Look, MeshData)> {
     groups
 }
 
+/// 캐릭터 모델: 뼈 이름이 붙은 부위만 쓴다
+fn rig(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Option<CharacterRig> {
+    let model = match load_glb(bytes) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("[models] {label} 모델을 읽지 못함 (기본 도형으로 그림): {e}");
+            return None;
+        }
+    };
+    let mut rig = CharacterRig::default();
+    for (look, mesh) in merge(model) {
+        let Some(bone) = look.bone else {
+            continue;
+        };
+        rig.parts.push((
+            bone,
+            Part {
+                mesh: renderer.upload_mesh(&mesh),
+                local: Mat4::IDENTITY,
+                color: look.color,
+                outline: look.outline,
+                night: look.night,
+                surface: look.surface,
+            },
+            look.tint,
+        ));
+    }
+    (!rig.parts.is_empty()).then_some(rig)
+}
+
 fn asset(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Asset {
     match load_glb(bytes) {
         Ok(model) => {
             let mut asset = Asset::default();
             for (look, mesh) in merge(model) {
-                if look.tint {
+                if look.tint.is_some() {
                     asset.tint.push(asset.parts.len());
                 }
                 asset.parts.push(Part {
@@ -253,6 +319,7 @@ mod tests {
             ("fish_stall", FISH_STALL),
             ("seed_stall", SEED_STALL),
         ];
+        // 캐릭터는 뼈마다 따로 묶이므로 재질 수 제한 검사 대신 뼈 검사를 한다
         all.extend(FURNITURE.iter().map(|&(_, l, b, _, _)| (l, b)));
         for (label, bytes) in all {
             let parts = load_glb(bytes).unwrap_or_else(|e| panic!("{label}: {e}"));
@@ -272,10 +339,30 @@ mod tests {
     #[test]
     fn naming_rules() {
         let chair = merge(load_glb(FURNITURE[1].2).unwrap());
-        assert!(chair.iter().any(|(l, _)| l.tint));
+        assert!(chair.iter().any(|(l, _)| l.tint == Some(Tint::Any)));
         let lamp = merge(load_glb(FURNITURE[7].2).unwrap());
         assert!(lamp.iter().any(|(l, _)| l.night == NightLight::Lamp));
         let rug = merge(load_glb(FURNITURE[6].2).unwrap());
         assert!(rug.iter().all(|(l, _)| !l.outline));
+    }
+
+    /// 캐릭터 부위는 모두 뼈에 붙어 있고, 뼈 11개가 다 쓰이며, 피부·옷·바지·모자를 칠할 수 있다
+    #[test]
+    fn character_parts_are_on_bones() {
+        let parts = load_glb(CHARACTER).unwrap();
+        for p in &parts {
+            assert!(
+                Bone::from_name(&p.name).is_some(),
+                "뼈 없는 부위: {}",
+                p.name
+            );
+        }
+        let groups = merge(parts);
+        for bone in crate::skeleton::BONES {
+            assert!(groups.iter().any(|(l, _)| l.bone == Some(bone)), "{bone:?}");
+        }
+        for tint in [Tint::Skin, Tint::Outfit, Tint::Pants, Tint::Hat] {
+            assert!(groups.iter().any(|(l, _)| l.tint == Some(tint)), "{tint:?}");
+        }
     }
 }

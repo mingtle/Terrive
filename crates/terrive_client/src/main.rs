@@ -30,7 +30,7 @@ use net::{NetClient, NetState};
 
 /// T를 누르고 있으면 시간이 이만큼 빨리 흐른다 (오프라인일 때만)
 const FAST_TIME: f64 = 40.0;
-const CONTROLS: &str = "WASD 이동 · Shift 달리기 · Space 점프 · 우클릭 드래그 시점 · Enter 채팅 · 1 손 흔들기 · 2 박수 · 3 춤 · F 앉기";
+const CONTROLS: &str = "WASD 이동 · Shift 달리기 · Space 점프 · 우클릭 드래그 시점 · Enter 채팅 · 1 손 흔들기 · 2 박수 · 3 춤 · F 앉기/가게 · I 가방";
 
 /// 한글 글꼴 (Noto Sans KR, SIL OFL 1.1 — assets/fonts/OFL.txt)
 pub const FONT: &[u8] = include_bytes!("../../../assets/fonts/NotoSansKR-VF.ttf");
@@ -125,6 +125,7 @@ impl Client {
         world.insert_resource(Input::default());
         world.insert_resource(chat::ChatState::default());
         world.insert_resource(actions::ActionState::default());
+        world.insert_resource(net::WalletView::default());
         world.insert_resource(OrbitCamera::new());
 
         if options.offline {
@@ -224,6 +225,7 @@ impl Client {
             CONTROLS,
             self.world.resource::<chat::ChatState>(),
             self.world.resource::<actions::ActionState>(),
+            self.world.resource::<net::WalletView>(),
             &mut self.overlay,
         );
         let scene = Scene {
@@ -383,7 +385,16 @@ impl App for Client {
             Event::Key {
                 key: Key::Escape,
                 pressed: true,
-            } => self.exit = true,
+            } => {
+                // 열린 창이 있으면 닫고, 없으면 끝낸다
+                let actions = self.world.resource_mut::<actions::ActionState>();
+                if actions.window != actions::Window::None {
+                    actions.window = actions::Window::None;
+                } else {
+                    self.exit = true;
+                }
+                return;
+            }
             Event::Key {
                 key: Key::Enter,
                 pressed: true,

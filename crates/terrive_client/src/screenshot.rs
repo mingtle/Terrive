@@ -14,12 +14,13 @@ use terrive_render::{Draw, Overlay, Renderer, Scene};
 use terrive_shared::components::{InZone, Motion, Pose, Transform};
 use terrive_shared::map::{OFFICE, OUTDOOR, WorldMap, ZoneId};
 
-use crate::actions::ActionState;
+use crate::actions::{ActionState, Window};
 use crate::camera::OrbitCamera;
 use crate::chat::ChatState;
 use crate::components::{
     BUBBLE_SECS, CharacterLook, ChatBubble, DisplayName, LocalPlayer, WalkAnim,
 };
+use crate::net::WalletView;
 use crate::{FONT, Meshes, environment, hud, is_indoor, scenery, systems};
 
 const WIDTH: u32 = 1280;
@@ -183,6 +184,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut world = World::new();
     world.insert_resource(meshes);
     world.insert_resource(terrive_shared::new_world_clock());
+    world.insert_resource::<terrive_shared::map::SharedMap>(map.clone());
     scenery::spawn(&mut world, &map, &meshes);
 
     let mut people = Vec::new();
@@ -217,6 +219,19 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let actions = ActionState {
         prompt: Some("F 앉기"),
         ..Default::default()
+    };
+    // 사무실 장면에서는 카페 창이 열린 모습
+    let cafe = map.shops.iter().position(|s| s.zone == OFFICE).unwrap_or(0) as u16;
+    let shop_open = ActionState {
+        prompt: Some("1~3 사기 · F 닫기"),
+        window: Window::Shop(cafe),
+        notice: Some(("커피를 샀어요 (-150코인)".into(), 2.0)),
+        ..Default::default()
+    };
+    let wallet = WalletView {
+        coins: 850,
+        items: vec![(terrive_shared::items::COFFEE, 2)],
+        known: true,
     };
     world.insert(people[0], LocalPlayer);
     for (i, text) in SAYINGS {
@@ -259,7 +274,12 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             &status,
             crate::CONTROLS,
             &chat,
-            &actions,
+            if shot.name == "6_office" {
+                &shop_open
+            } else {
+                &actions
+            },
+            &wallet,
             &mut overlay,
         );
         let scene = Scene {

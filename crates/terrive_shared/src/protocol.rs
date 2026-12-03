@@ -14,11 +14,14 @@
 //!   Chat: 클라이언트가 같은 말을 순번과 함께 몇 번 겹쳐 보내고, 서버는 순번으로 중복을 거른 뒤
 //!         같은 구역 가까운 사람들에게 두 번 전한다 (받는 쪽은 말 번호로 중복을 거른다).
 //!   WhoIs → Names: 처음 보는 사람의 이름을 물어본다. 답이 없으면 잠시 뒤 다시 묻는다.
+//!   Buy / UseItem: 요청 번호와 함께 몇 번 겹쳐 보내고 서버가 번호로 중복을 거른다.
+//!         결과는 Notice(알림)와 Wallet(지갑 전체)으로 온다. Wallet은 바뀔 때와 몇 초마다 다시 온다.
 
 use terrive_math::Vec3;
 use terrive_net::{MAX_PACKET, Reader, Writer};
 
 use crate::components::{Action, MoveInput, Pose};
+use crate::items::{ItemId, MAX_SLOTS};
 
 pub const MAGIC: u32 = 0x5452_5631; // "TRV1"
 pub const DEFAULT_PORT: u16 = 7777;
@@ -64,6 +67,17 @@ pub enum ClientMsg {
     /// 이 엔티티들의 이름을 알려 달라
     WhoIs {
         ids: Vec<u64>,
+    },
+    /// 가게에서 물건 하나 사기. request는 이 접속에서 늘어나는 요청 번호.
+    Buy {
+        request: u32,
+        shop: u16,
+        item: ItemId,
+    },
+    /// 가방의 물건 하나 쓰기
+    UseItem {
+        request: u32,
+        item: ItemId,
     },
 }
 
@@ -142,6 +156,15 @@ pub enum ServerMsg {
     /// WhoIs에 대한 답: (엔티티, 이름)
     Names {
         entries: Vec<(u64, String)>,
+    },
+    /// 내 지갑과 가방 전체
+    Wallet {
+        coins: i64,
+        items: Vec<(ItemId, u32)>,
+    },
+    /// 화면에 잠깐 보여 줄 알림 (산 물건, 돈이 모자람 등)
+    Notice {
+        text: String,
     },
 }
 
@@ -238,6 +261,20 @@ impl ClientMsg {
                 w.u32(*seq).text(text);
                 w
             }
+            ClientMsg::Buy {
+                request,
+                shop,
+                item,
+            } => {
+                let mut w = header(6);
+                w.u32(*request).u16(*shop).u16(*item);
+                w
+            }
+            ClientMsg::UseItem { request, item } => {
+                let mut w = header(7);
+                w.u32(*request).u16(*item);
+                w
+            }
             ClientMsg::WhoIs { ids } => {
                 debug_assert!(ids.len() <= MAX_WHOIS);
                 let mut w = header(5);
@@ -301,6 +338,15 @@ impl ClientMsg {
                 }
                 ClientMsg::WhoIs { ids }
             }
+            6 => ClientMsg::Buy {
+                request: r.u32()?,
+                shop: r.u16()?,
+                item: r.u16()?,
+            },
+            7 => ClientMsg::UseItem {
+                request: r.u32()?,
+                item: r.u16()?,
+            },
             _ => return None,
         };
         r.is_empty().then_some(msg)
@@ -360,6 +406,20 @@ impl ServerMsg {
                 for (id, name) in entries {
                     w.u64(*id).string(name);
                 }
+                w
+            }
+            ServerMsg::Wallet { coins, items } => {
+                debug_assert!(items.len() <= MAX_SLOTS);
+                let mut w = header(6);
+                w.u64(*coins as u64).u8(items.len() as u8);
+                for (item, n) in items {
+                    w.u16(*item).u32(*n);
+                }
+                w
+            }
+            ServerMsg::Notice { text } => {
+                let mut w = header(7);
+                w.text(text);
                 w
             }
         };
@@ -425,6 +485,19 @@ impl ServerMsg {
                 }
                 ServerMsg::Names { entries }
             }
+            6 => {
+                let coins = r.u64()? as i64;
+                let count = r.u8()? as usize;
+                if count > MAX_SLOTS {
+                    return None;
+                }
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    items.push((r.u16()?, r.u32()?));
+                }
+                ServerMsg::Wallet { coins, items }
+            }
+            7 => ServerMsg::Notice { text: r.text()? },
             _ => return None,
         };
         r.is_empty().then_some(msg)
@@ -513,6 +586,15 @@ mod tests {
             ClientMsg::WhoIs {
                 ids: vec![1, 2, 99],
             },
+            ClientMsg::Buy {
+                request: 9,
+                shop: 1,
+                item: 4,
+            },
+            ClientMsg::UseItem {
+                request: 10,
+                item: 1,
+            },
         ] {
             assert_eq!(ClientMsg::decode(&m.encode()), Some(m));
         }
@@ -544,6 +626,13 @@ mod tests {
             },
             ServerMsg::Names {
                 entries: vec![(5, "민트".into()), (6, "하늘".into())],
+            },
+            ServerMsg::Wallet {
+                coins: 1850,
+                items: vec![(1, 2), (4, 99)],
+            },
+            ServerMsg::Notice {
+                text: "커피를 샀어요".into(),
             },
         ] {
             assert_eq!(ServerMsg::decode(&m.encode()), Some(m));

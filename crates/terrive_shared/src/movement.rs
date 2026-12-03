@@ -204,6 +204,7 @@ mod tests {
                 position: Vec3::new(3.0, 0.0, 0.0),
                 yaw: 1.5,
             }],
+            shops: Vec::new(),
         })
     }
 

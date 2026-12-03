@@ -4,11 +4,13 @@ use terrive_core::ecs::World;
 use terrive_math::Vec3;
 use terrive_render::{Anchor, Overlay, Panel, Rgba, Text};
 use terrive_shared::components::{InZone, Transform};
-use terrive_shared::map::ZoneId;
+use terrive_shared::items::{self, format_coins};
+use terrive_shared::map::{SharedMap, ZoneId};
 
-use crate::actions::ActionState;
+use crate::actions::{ActionState, Window};
 use crate::chat::{ChatState, LINE_FADE_SECS};
 use crate::components::{ChatBubble, DisplayName, LocalPlayer};
+use crate::net::WalletView;
 
 /// 이름표 높이 (캐릭터 발 기준, m)
 const HEAD_TOP: f32 = 2.25;
@@ -37,6 +39,7 @@ pub fn build(
     hint: &str,
     chat: &ChatState,
     actions: &ActionState,
+    wallet: &WalletView,
     out: &mut Overlay,
 ) {
     out.clear();
@@ -111,8 +114,107 @@ pub fn build(
         WHITE,
     ));
 
-    // 왼쪽 아래: 대화 기록과 입력창
     let (w, h) = screen;
+
+    // 오른쪽 위: 코인
+    out.panels.push(Panel {
+        x: w - 172.0,
+        y: 12.0,
+        width: 160.0,
+        height: 34.0,
+        color: PANEL,
+    });
+    let coins = if wallet.known {
+        format!("코인 {}", format_coins(wallet.coins))
+    } else {
+        "코인 -".to_string()
+    };
+    let mut coin_text = Text::new(
+        coins,
+        Anchor::Screen {
+            x: w - 24.0,
+            y: 18.0,
+        },
+        17.0,
+        ME,
+    );
+    coin_text.pivot = (1.0, 0.0);
+    out.texts.push(coin_text);
+
+    // 오른쪽: 가게·가방 창
+    let lines: Option<(String, Vec<String>)> = match actions.window {
+        Window::None => None,
+        Window::Shop(i) => world.resource::<SharedMap>().shop(i).map(|shop| {
+            let rows = shop
+                .stock
+                .iter()
+                .enumerate()
+                .map(|(n, (item, price))| {
+                    let name = items::item(*item).map_or("?", |d| d.name);
+                    let have = wallet
+                        .items
+                        .iter()
+                        .find(|(i, _)| i == item)
+                        .map_or(0, |(_, c)| *c);
+                    format!(
+                        "{}. {name}  {}코인  (가진 것 {have})",
+                        n + 1,
+                        format_coins(*price)
+                    )
+                })
+                .collect();
+            (shop.name.to_string(), rows)
+        }),
+        Window::Bag => {
+            let rows: Vec<String> = if wallet.items.is_empty() {
+                vec!["비어 있어요".into()]
+            } else {
+                wallet
+                    .items
+                    .iter()
+                    .take(9)
+                    .enumerate()
+                    .map(|(n, (item, count))| {
+                        let name = items::item(*item).map_or("?", |d| d.name);
+                        format!("{}. {name} × {count}", n + 1)
+                    })
+                    .collect()
+            };
+            Some(("가방".to_string(), rows))
+        }
+    };
+    if let Some((title, rows)) = lines {
+        let (x, y) = (w - 352.0, 60.0);
+        out.panels.push(Panel {
+            x,
+            y,
+            width: 340.0,
+            height: 50.0 + rows.len() as f32 * 28.0,
+            color: [0.03, 0.04, 0.08, 0.72],
+        });
+        out.texts.push(Text::new(
+            title,
+            Anchor::Screen {
+                x: x + 14.0,
+                y: y + 10.0,
+            },
+            19.0,
+            ME,
+        ));
+        for (n, row) in rows.into_iter().enumerate() {
+            out.texts.push(Text::new(
+                row,
+                Anchor::Screen {
+                    x: x + 14.0,
+                    y: y + 44.0 + n as f32 * 28.0,
+                },
+                17.0,
+                WHITE,
+            ));
+        }
+    }
+
+    // 왼쪽 아래: 대화 기록과 입력창
     let box_width = (w * 0.45).max(320.0);
     let mut y = h - 44.0;
     if chat.typing {

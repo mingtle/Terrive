@@ -10,14 +10,17 @@ use terrive_core::sha256::sha256;
 use terrive_math::Vec3;
 use terrive_net::Endpoint;
 use terrive_shared::components::{Action, InZone, Motion, MoveInput, Mover, Transform};
-use terrive_shared::map::{OUTDOOR, SharedMap, WorldMap, ZoneKind};
+use terrive_shared::items::{self, Inventory, ItemId, format_coins, object_particle};
+use terrive_shared::map::{
+    OUTDOOR, SHOP_REACH, SharedMap, WorldMap, ZoneKind, horizontal_distance,
+};
 use terrive_shared::movement::movement_system;
 use terrive_shared::protocol::{
     self, ClientMsg, EntityState, InputFrame, MAX_CHAT_CHARS, MAX_NAME_CHARS, MAX_PLAYERS,
     MAX_WHOIS, ServerMsg, TIMEOUT_SECS, clean_text,
 };
 use terrive_shared::{PROTOCOL_VERSION, SNAPSHOT_EVERY, TICK_RATE, worldgen};
-use terrive_store::{Account, CharacterRecord, Job, Store, StoreWorker, WorldRecord};
+use terrive_store::{Account, CharacterRecord, Job, Store, StoreWorker, WalletRecord, WorldRecord};
 
 /// 클라이언트별로 쌓아 두는 입력 최대 수 (0.5초). 넘치면 오래된 것부터 버린다.
 const MAX_QUEUED_INPUTS: usize = 30;
@@ -34,6 +37,8 @@ pub const CHAT_RADIUS: f32 = 30.0;
 const CHAT_COOLDOWN_TICKS: u32 = TICK_RATE / 3;
 /// 말을 처음 보낸 뒤 이만큼 지나서 한 번 더 보낸다 (패킷 손실 대비)
 const CHAT_ECHO_TICKS: u32 = 3;
+/// 지갑 내용을 이 틱마다 다시 보낸다 (바뀔 때 보낸 패킷이 사라졌을 때 대비)
+const WALLET_RESEND_TICKS: u32 = TICK_RATE * 2;
 
 /// 서버 쪽 플레이어 정보
 #[derive(Debug, Clone, Copy)]
@@ -58,6 +63,10 @@ struct Client {
     /// 받은 채팅 중 가장 최근 순번 (중복 제거용)
     last_chat_seq: u32,
     last_chat_tick: Option<u32>,
+    /// 지갑과 가방 (바뀔 때마다 바로 저장한다)
+    wallet: Inventory,
+    /// 처리한 사기·쓰기 요청 중 가장 최근 번호 (중복 제거용)
+    last_request: u32,
 }
 
 /// 한 번 더 보낼 말
@@ -180,7 +189,127 @@ impl Server {
             ClientMsg::Bye => self.disconnect(from, "종료"),
             ClientMsg::Chat { seq, text } => self.on_chat(from, seq, &text),
             ClientMsg::WhoIs { ids } => self.on_whois(from, &ids),
+            ClientMsg::Buy {
+                request,
+                shop,
+                item,
+            } => self.on_buy(from, request, shop, item),
+            ClientMsg::UseItem { request, item } => self.on_use(from, request, item),
         }
+    }
+
+    /// 새 요청이면 true (겹쳐 보낸 같은 요청은 한 번만 처리)
+    fn fresh_request(&mut self, from: SocketAddr, request: u32) -> bool {
+        match self.clients.get_mut(&from) {
+            Some(c) if request > c.last_request => {
+                c.last_request = request;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn on_buy(&mut self, from: SocketAddr, request: u32, shop_index: u16, item: ItemId) {
+        if !self.fresh_request(from, request) {
+            return;
+        }
+        let map = self.world.resource::<SharedMap>().clone();
+        let Some(c) = self.clients.get(&from) else {
+            return;
+        };
+        let entity = c.entity;
+        let notice = |text: String| ServerMsg::Notice { text };
+        let Some(shop) = map.shop(shop_index) else {
+            return;
+        };
+        let near =
+            self.world.get::<Transform>(entity).is_some_and(|t| {
+                horizontal_distance(t.position, shop.position) <= SHOP_REACH + 0.5
+            }) && self
+                .world
+                .get::<InZone>(entity)
+                .copied()
+                .unwrap_or_default()
+                .0
+                == shop.zone;
+        if !near {
+            self.send(from, &notice(format!("{}에서 너무 멀어요", shop.name)));
+            return;
+        }
+        let Some(&(_, price)) = shop.stock.iter().find(|(i, _)| *i == item) else {
+            return;
+        };
+        let Some(def) = items::item(item) else {
+            return;
+        };
+        let c = self.clients.get_mut(&from).expect("위에서 확인함");
+        let result = if !c.wallet.can_add(item, 1) {
+            Err("가방이 가득 찼어요".to_string())
+        } else if !c.wallet.pay(price) {
+            Err(format!(
+                "코인이 모자라요 ({}코인 필요)",
+                format_coins(price)
+            ))
+        } else {
+            c.wallet.add(item, 1);
+            Ok(format!(
+                "{}{} 샀어요 (-{}코인)",
+                def.name,
+                object_particle(def.name),
+                format_coins(price)
+            ))
+        };
+        match result {
+            Ok(text) => {
+                println!("[shop] {} → {} ({}코인)", c.name, def.name, price);
+                self.wallet_changed(from);
+                self.send(from, &notice(text));
+            }
+            Err(text) => self.send(from, &notice(text)),
+        }
+    }
+
+    fn on_use(&mut self, from: SocketAddr, request: u32, item: ItemId) {
+        if !self.fresh_request(from, request) {
+            return;
+        }
+        let Some(def) = items::item(item) else {
+            return;
+        };
+        let Some(c) = self.clients.get_mut(&from) else {
+            return;
+        };
+        if c.wallet.remove(item, 1) {
+            self.wallet_changed(from);
+            self.send(
+                from,
+                &ServerMsg::Notice {
+                    text: def.use_text.into(),
+                },
+            );
+        } else {
+            self.send(
+                from,
+                &ServerMsg::Notice {
+                    text: format!("{}{} 갖고 있지 않아요", def.name, object_particle(def.name)),
+                },
+            );
+        }
+    }
+
+    /// 지갑이 바뀌었다: 바로 저장하고 알려준다
+    fn wallet_changed(&self, addr: SocketAddr) {
+        let Some(c) = self.clients.get(&addr) else {
+            return;
+        };
+        self.store.submit(Job::SaveWallet {
+            account: c.id,
+            wallet: WalletRecord {
+                coins: c.wallet.coins,
+                items: c.wallet.items.clone(),
+            },
+        });
+        self.send(addr, &wallet_msg(c));
     }
 
     fn on_chat(&mut self, from: SocketAddr, seq: u32, text: &str) {
@@ -404,6 +533,18 @@ impl Server {
             PlayerLook(record.look),
             InZone(record.zone),
         ));
+        // 지갑: 처음이면 시작 돈과 선물, 아니면 저장된 것을 정리해서
+        let (wallet, new_wallet) = match &account.wallet {
+            Some(w) => (
+                Inventory {
+                    coins: w.coins,
+                    items: w.items.clone(),
+                }
+                .sanitized(),
+                false,
+            ),
+            None => (Inventory::starting(), true),
+        };
         let name = clean_text(&account.name, MAX_NAME_CHARS);
         let name = if name.is_empty() {
             format!("손님{id}")
@@ -426,10 +567,17 @@ impl Server {
             last_action: Action::None,
             last_chat_seq: 0,
             last_chat_tick: None,
+            wallet,
+            last_request: 0,
         };
         let welcome = welcome(&client);
         self.clients.insert(addr, client);
         self.send(addr, &welcome);
+        if new_wallet {
+            self.wallet_changed(addr);
+        } else if let Some(c) = self.clients.get(&addr) {
+            self.send(addr, &wallet_msg(c));
+        }
     }
 
     fn character_record(&self, c: &Client) -> Option<CharacterRecord> {
@@ -494,6 +642,12 @@ impl Server {
             .collect();
         for addr in timed_out {
             self.disconnect(addr, "응답 없음");
+        }
+
+        if self.tick.is_multiple_of(WALLET_RESEND_TICKS) {
+            for (addr, c) in &self.clients {
+                self.send(*addr, &wallet_msg(c));
+            }
         }
 
         // 말 한 번 더 보내기
@@ -618,6 +772,13 @@ impl Server {
     }
 }
 
+fn wallet_msg(c: &Client) -> ServerMsg {
+    ServerMsg::Wallet {
+        coins: c.wallet.coins,
+        items: c.wallet.items.clone(),
+    }
+}
+
 fn welcome(c: &Client) -> ServerMsg {
     ServerMsg::Welcome {
         client_id: c.id,
@@ -662,6 +823,7 @@ mod tests {
         client: &mut Endpoint,
         token: u8,
     ) -> (Entity, u64) {
+        drain(client); // 이전 접속에서 남은 패킷
         client.send(server_addr, &hello(token));
         let msgs = pump(server, client);
         let Some(ServerMsg::Welcome {
@@ -670,6 +832,8 @@ mod tests {
         else {
             panic!("Welcome을 못 받음: {msgs:?}");
         };
+        // 뒤따라 오는 지갑 등은 비워 둔다 (각 시험이 새로 받는 것만 보도록)
+        drain(client);
         (Entity::from_bits(entity), client_id)
     }
 
@@ -1100,6 +1264,101 @@ mod tests {
         server.tick(TICK_DT);
         assert_eq!(action(&server, sitter), Action::None);
         assert_eq!(action(&server, stander), Action::Sit(0));
+    }
+
+    fn wallet_of(msgs: &[ServerMsg]) -> Option<(i64, Vec<(ItemId, u32)>)> {
+        msgs.iter().rev().find_map(|m| match m {
+            ServerMsg::Wallet { coins, items } => Some((*coins, items.clone())),
+            _ => None,
+        })
+    }
+
+    fn notice_of(msgs: &[ServerMsg]) -> Option<String> {
+        msgs.iter().find_map(|m| match m {
+            ServerMsg::Notice { text } => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn new_players_get_starting_money_and_it_is_saved() {
+        let store = MemoryStore::new();
+        let (mut server, server_addr) = new_server(&store);
+        let mut client = Endpoint::bind("127.0.0.1:0").unwrap();
+        client.send(server_addr, &hello(3));
+        let mut msgs = pump(&mut server, &mut client);
+        msgs.extend(drain(&mut client));
+        assert_eq!(
+            wallet_of(&msgs),
+            Some((items::START_COINS, vec![(items::COFFEE, 1)]))
+        );
+        drop(server); // 저장 작업을 마무리
+        let saved = store.clone().login(&sha256(&[3; TOKEN_LEN]), "").unwrap();
+        assert_eq!(saved.wallet.unwrap().coins, items::START_COINS);
+    }
+
+    #[test]
+    fn buying_and_using_items() {
+        let store = MemoryStore::new();
+        let (mut server, server_addr) = new_server(&store);
+        let mut client = Endpoint::bind("127.0.0.1:0").unwrap();
+        let (me, _) = join(&mut server, server_addr, &mut client, 4);
+        let map = server.world.resource::<SharedMap>().clone();
+        let cafe_index = map
+            .shops
+            .iter()
+            .position(|s| s.name == "사무실 카페")
+            .unwrap();
+        let cafe = &map.shops[cafe_index];
+        let (_, price) = cafe.stock[0];
+        let item = cafe.stock[0].0;
+
+        // 멀리서는 못 산다
+        let buy = |request| {
+            ClientMsg::Buy {
+                request,
+                shop: cafe_index as u16,
+                item,
+            }
+            .encode()
+        };
+        client.send(server_addr, &buy(1));
+        let msgs = pump(&mut server, &mut client);
+        assert!(notice_of(&msgs).unwrap().contains("멀어요"));
+
+        // 계산대 앞으로 가서 산다. 같은 요청을 겹쳐 보내도 한 번만 산다.
+        server.world.insert(me, InZone(cafe.zone));
+        server.world.insert(me, Transform::at(cafe.position));
+        client.send(server_addr, &buy(2));
+        client.send(server_addr, &buy(2));
+        deliver(&mut server);
+        let msgs = drain(&mut client);
+        let (coins, bag) = wallet_of(&msgs).expect("지갑이 와야 함");
+        assert_eq!(coins, items::START_COINS - price);
+        assert!(bag.contains(&(item, 2)), "시작 선물 1 + 산 것 1: {bag:?}");
+        assert!(notice_of(&msgs).unwrap().contains("샀어요"));
+
+        // 쓰면 하나 줄어든다
+        client.send(
+            server_addr,
+            &ClientMsg::UseItem { request: 3, item }.encode(),
+        );
+        deliver(&mut server);
+        let msgs = drain(&mut client);
+        assert!(wallet_of(&msgs).unwrap().1.contains(&(item, 1)));
+
+        // 돈이 모자라면 못 산다
+        server.clients.values_mut().next().unwrap().wallet.coins = price - 1;
+        client.send(server_addr, &buy(4));
+        let msgs = pump(&mut server, &mut client);
+        assert!(notice_of(&msgs).unwrap().contains("모자라요"));
+
+        // 다시 접속해도 지갑이 그대로
+        drop(server);
+        let saved = store.clone().login(&sha256(&[4; TOKEN_LEN]), "").unwrap();
+        let wallet = saved.wallet.unwrap();
+        assert_eq!(wallet.coins, items::START_COINS - price);
+        assert!(wallet.items.contains(&(item, 1)));
     }
 
     #[test]

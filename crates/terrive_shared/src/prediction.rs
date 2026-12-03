@@ -128,6 +128,7 @@ mod tests {
             roads: Vec::new(),
             furniture: Vec::new(),
             seats: Vec::new(),
+            shops: Vec::new(),
         }
     }
 

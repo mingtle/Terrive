@@ -1,13 +1,40 @@
-//! 내 캐릭터의 동작: 감정 표현(1 손 흔들기, 2 박수, 3 춤)과 상호작용(F 앉기/일어서기).
-//! 동작은 입력(MoveInput)에 실려 예측·서버 판정을 거친다. 움직이거나 뛰면 끝난다.
+//! 내 캐릭터의 동작과 상호작용.
+//! - 감정 표현(1 손 흔들기, 2 박수, 3 춤), 앉기(F): 입력(MoveInput)에 실려 예측·서버 판정을 거친다.
+//! - 가게(F로 열기)와 가방(I): 창이 열려 있으면 숫자 키로 사거나 쓴다. 서버에 요청으로 보낸다.
+//!
+//! 움직이거나 뛰면 동작이 끝나고 창이 닫힌다.
 
 use terrive_core::ecs::World;
 use terrive_platform::Key;
-use terrive_shared::components::{Action, InZone, Pose, Transform};
+use terrive_shared::components::{Action, InZone, MoveInput, Pose, Transform};
 use terrive_shared::map::{SEAT_REACH, SharedMap, horizontal_distance};
+use terrive_shared::protocol::ClientMsg;
 
 use crate::components::{LocalPlayer, Remote};
 use crate::input::Input;
+use crate::net::{NetClient, WalletView};
+
+const DIGITS: [Key; 9] = [
+    Key::Digit1,
+    Key::Digit2,
+    Key::Digit3,
+    Key::Digit4,
+    Key::Digit5,
+    Key::Digit6,
+    Key::Digit7,
+    Key::Digit8,
+    Key::Digit9,
+];
+
+/// 열려 있는 창
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Window {
+    #[default]
+    None,
+    /// 지도의 가게 번호
+    Shop(u16),
+    Bag,
+}
 
 /// 손 흔들기·박수는 이 시간 뒤에 저절로 끝난다
 const SHORT_EMOTE_SECS: f32 = 3.0;
@@ -25,6 +52,7 @@ pub struct ActionState {
     pub prompt: Option<&'static str>,
     /// 잠깐 보여 줄 알림과 남은 시간
     pub notice: Option<(String, f32)>,
+    pub window: Window,
 }
 
 impl ActionState {
@@ -80,14 +108,20 @@ pub fn player_actions(world: &mut World, dt: f32) {
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(i, _)| i);
 
-    let (moving, keys) = {
+    let shop_here = map.nearest_shop(zone, position);
+    let (moving, digit, keys) = {
         let input = world.resource::<Input>();
         let moving = [Key::W, Key::A, Key::S, Key::D, Key::Space]
             .iter()
             .any(|k| input.held(*k));
-        let keys = [Key::Digit1, Key::Digit2, Key::Digit3, Key::F].map(|k| input.pressed(k));
-        (moving, keys)
+        let digit = DIGITS.iter().position(|k| input.pressed(*k));
+        let keys = [Key::F, Key::I].map(|k| input.pressed(k));
+        (moving, digit, keys)
     };
+    let [interact, bag] = keys;
+
+    // 창에서 고른 것 → 서버 요청
+    let mut request: Option<Box<dyn FnOnce(u32) -> ClientMsg>> = None;
 
     let state = world.resource_mut::<ActionState>();
     state.elapsed += dt;
@@ -99,41 +133,91 @@ pub fn player_actions(world: &mut World, dt: f32) {
     }
     if moving {
         state.set(Action::None);
+        state.window = Window::None;
     }
-    let [wave, clap, dance, interact] = keys;
-    let toggle = |state: &mut ActionState, a: Action| {
-        let next = if state.current == a { Action::None } else { a };
-        state.set(next);
-    };
-    if wave {
-        toggle(state, Action::Wave);
+    if bag {
+        state.window = if state.window == Window::Bag {
+            Window::None
+        } else {
+            Window::Bag
+        };
     }
-    if clap {
-        toggle(state, Action::Clap);
-    }
-    if dance {
-        toggle(state, Action::Dance);
-    }
-    let sitting = matches!(state.current, Action::Sit(_));
     if interact {
-        if sitting {
+        if let Window::Shop(_) = state.window {
+            state.window = Window::None;
+        } else if let Some(shop) = shop_here {
+            state.window = Window::Shop(shop);
+        } else if matches!(state.current, Action::Sit(_)) {
             state.set(Action::None);
         } else if let Some(seat) = free_seat {
             state.set(Action::Sit(seat));
         } else {
-            state.notify("가까이에 빈 자리가 없어요");
+            state.notify("가까이에 쓸 수 있는 것이 없어요");
         }
     }
+    // 가게에서 멀어지면 닫는다
+    if let Window::Shop(i) = state.window
+        && shop_here != Some(i)
+    {
+        state.window = Window::None;
+    }
+
+    match (state.window, digit) {
+        (Window::Shop(shop), Some(n)) => {
+            if let Some(&(item, _)) = map.shop(shop).and_then(|s| s.stock.get(n)) {
+                request = Some(Box::new(move |request| ClientMsg::Buy {
+                    request,
+                    shop,
+                    item,
+                }));
+            }
+        }
+        (Window::Bag, Some(n)) => {
+            let item = world.resource::<WalletView>().items.get(n).map(|(i, _)| *i);
+            if let Some(item) = item {
+                request = Some(Box::new(move |request| ClientMsg::UseItem {
+                    request,
+                    item,
+                }));
+            }
+        }
+        (Window::None, Some(n)) => {
+            let emote = [Action::Wave, Action::Clap, Action::Dance].get(n).copied();
+            if let Some(a) = emote {
+                let state = world.resource_mut::<ActionState>();
+                let next = if state.current == a { Action::None } else { a };
+                state.set(next);
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(make) = request {
+        match world
+            .try_resource_mut::<NetClient>()
+            .filter(|n| n.connected())
+        {
+            Some(net) => net.request(make),
+            None => world
+                .resource_mut::<ActionState>()
+                .notify("서버에 접속해 있을 때만 사고팔 수 있어요"),
+        }
+    }
+
+    let state = world.resource_mut::<ActionState>();
     if matches!(state.current, Action::Wave | Action::Clap) && state.elapsed > SHORT_EMOTE_SECS {
         state.set(Action::None);
     }
-    state.prompt = match (matches!(state.current, Action::Sit(_)), free_seat) {
-        (true, _) => Some("F 일어서기"),
-        (false, Some(_)) => Some("F 앉기"),
+    state.prompt = match (state.window, shop_here, state.current, free_seat) {
+        (Window::Shop(_), ..) => Some("1~3 사기 · F 닫기"),
+        (Window::Bag, ..) => Some("숫자 키로 쓰기 · I 닫기"),
+        (_, Some(_), ..) => Some("F 가게"),
+        (_, _, Action::Sit(_), _) => Some("F 일어서기"),
+        (_, _, _, Some(_)) => Some("F 앉기"),
         _ => None,
     };
     let action = state.current;
-    if let Some(input) = world.get_mut::<terrive_shared::components::MoveInput>(player) {
+    if let Some(input) = world.get_mut::<MoveInput>(player) {
         input.action = action;
     }
 }

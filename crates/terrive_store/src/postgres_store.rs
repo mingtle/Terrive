@@ -6,7 +6,7 @@
 use postgres::{Client, NoTls};
 use terrive_math::Vec3;
 
-use crate::{Account, CharacterRecord, Result, Store, TokenHash, WorldRecord};
+use crate::{Account, CharacterRecord, Result, Store, TokenHash, WalletRecord, WorldRecord};
 
 /// 순서대로 한 번씩 적용되는 스키마 변경. 이미 배포된 항목은 고치지 말고 뒤에 추가한다.
 const MIGRATIONS: &[&str] = &[
@@ -34,6 +34,18 @@ const MIGRATIONS: &[&str] = &[
     );",
     // 2: 캐릭터가 있던 구역 (건물 실내 등)
     "ALTER TABLE characters ADD COLUMN zone INT NOT NULL DEFAULT 0;",
+    // 3: 지갑과 가방
+    "CREATE TABLE wallets (
+        account_id  BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        coins       BIGINT NOT NULL CHECK (coins >= 0),
+        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE TABLE inventory_items (
+        account_id  BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        item        INT NOT NULL,
+        count       INT NOT NULL CHECK (count > 0),
+        PRIMARY KEY (account_id, item)
+    );",
 ];
 
 pub struct PostgresStore {
@@ -132,10 +144,38 @@ impl Store for PostgresStore {
                 look: r.get::<_, i16>(4).clamp(0, 255) as u8,
                 zone: r.get::<_, i32>(5).clamp(0, u16::MAX as i32) as u16,
             });
+        let wallet = match self
+            .client
+            .query_opt("SELECT coins FROM wallets WHERE account_id = $1", &[&id])?
+        {
+            None => None,
+            Some(row) => {
+                let items = self
+                    .client
+                    .query(
+                        "SELECT item, count FROM inventory_items
+                         WHERE account_id = $1 ORDER BY item",
+                        &[&id],
+                    )?
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.get::<_, i32>(0).clamp(0, u16::MAX as i32) as u16,
+                            r.get::<_, i32>(1).max(0) as u32,
+                        )
+                    })
+                    .collect();
+                Some(WalletRecord {
+                    coins: row.get(0),
+                    items,
+                })
+            }
+        };
         Ok(Account {
             id: id as u64,
             name,
             character,
+            wallet,
         })
     }
 
@@ -155,6 +195,29 @@ impl Store for PostgresStore {
                 &(c.zone as i32),
             ],
         )?;
+        Ok(())
+    }
+
+    fn save_wallet(&mut self, account: u64, w: &WalletRecord) -> Result<()> {
+        let id = account as i64;
+        let mut tx = self.client.transaction()?;
+        tx.execute(
+            "INSERT INTO wallets (account_id, coins) VALUES ($1, $2)
+             ON CONFLICT (account_id) DO UPDATE SET coins = $2, updated_at = now()",
+            &[&id, &w.coins.max(0)],
+        )?;
+        tx.execute("DELETE FROM inventory_items WHERE account_id = $1", &[&id])?;
+        for (item, count) in w.items.iter().filter(|(_, n)| *n > 0) {
+            tx.execute(
+                "INSERT INTO inventory_items (account_id, item, count) VALUES ($1, $2, $3)",
+                &[
+                    &id,
+                    &(*item as i32),
+                    &(*count).min(i32::MAX as u32).cast_signed(),
+                ],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

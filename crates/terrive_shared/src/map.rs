@@ -192,6 +192,20 @@ pub struct Seat {
     pub yaw: f32,
 }
 
+/// 가게: 이 위치 근처에서 물건을 산다
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shop {
+    pub zone: ZoneId,
+    pub name: &'static str,
+    /// 손님이 서는 곳 (계산대 앞)
+    pub position: Vec3,
+    /// (물건, 값)
+    pub stock: &'static [(crate::items::ItemId, i64)],
+}
+
+/// 이 거리(m) 안에서만 가게를 쓸 수 있다
+pub const SHOP_REACH: f32 = 2.5;
+
 /// 이 거리(m) 안에 있는 자리에만 앉을 수 있다
 pub const SEAT_REACH: f32 = 2.0;
 /// 앉는 면 높이 (m)
@@ -205,6 +219,7 @@ pub struct WorldMap {
     pub roads: Vec<Rect>,
     pub furniture: Vec<Furniture>,
     pub seats: Vec<Seat>,
+    pub shops: Vec<Shop>,
 }
 
 pub fn horizontal_distance(a: Vec3, b: Vec3) -> f32 {
@@ -216,6 +231,33 @@ pub fn horizontal_distance(a: Vec3, b: Vec3) -> f32 {
 fn rotate_local(origin: Vec3, yaw: f32, x: f32, z: f32) -> Vec3 {
     let (s, c) = yaw.sin_cos();
     Vec3::new(origin.x + x * c + z * s, origin.y, origin.z - x * s + z * c)
+}
+
+fn shops_of(buildings: &[Building], furniture: &[Furniture]) -> Vec<Shop> {
+    use crate::items::{COFFEE, COOKIE, FLOWERS, POTTED_PLANT, SANDWICH};
+    let mut shops = Vec::new();
+    // 사무실 계산대: 카페 (계산대 앞 남쪽에 선다)
+    for f in furniture
+        .iter()
+        .filter(|f| f.kind == FurnitureKind::Counter)
+    {
+        shops.push(Shop {
+            zone: f.zone,
+            name: "사무실 카페",
+            position: Vec3::new(f.position.x, 0.0, f.position.z - f.depth / 2.0 - 0.6),
+            stock: &[(COFFEE, 150), (SANDWICH, 300), (COOKIE, 80)],
+        });
+    }
+    // 마을 가게 건물: 문 앞에서 파는 꽃집
+    for b in buildings.iter().filter(|b| b.kind == BuildingKind::Shop) {
+        shops.push(Shop {
+            zone: OUTDOOR,
+            name: "꽃집",
+            position: Vec3::new(b.door_x, 0.0, b.door_z() + b.door_side * 1.2),
+            stock: &[(FLOWERS, 200), (POTTED_PLANT, 500)],
+        });
+    }
+    shops
 }
 
 fn seats_of(furniture: &[Furniture]) -> Vec<Seat> {
@@ -252,6 +294,22 @@ impl WorldMap {
 
     pub fn seat(&self, index: u16) -> Option<&Seat> {
         self.seats.get(index as usize)
+    }
+
+    pub fn shop(&self, index: u16) -> Option<&Shop> {
+        self.shops.get(index as usize)
+    }
+
+    /// 이 위치에서 쓸 수 있는 가장 가까운 가게
+    pub fn nearest_shop(&self, zone: ZoneId, position: Vec3) -> Option<u16> {
+        self.shops
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.zone == zone)
+            .map(|(i, s)| (i, horizontal_distance(s.position, position)))
+            .filter(|(_, d)| *d <= SHOP_REACH)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i as u16)
     }
 
     /// 이 위치에서 앉을 수 있는 가장 가까운 자리
@@ -384,6 +442,7 @@ impl WorldMap {
         }
 
         let seats = seats_of(&furniture);
+        let shops = shops_of(&buildings, &furniture);
         Self {
             zones: vec![outdoor, office],
             props,
@@ -391,6 +450,7 @@ impl WorldMap {
             roads,
             furniture,
             seats,
+            shops,
         }
     }
 
@@ -473,6 +533,30 @@ mod tests {
             None,
             "가운데 통로에서는 의자가 멀다"
         );
+    }
+
+    #[test]
+    fn shops_are_reachable_and_sell_known_items() {
+        let map = WorldMap::build();
+        assert_eq!(map.shops.len(), 2);
+        for (i, shop) in map.shops.iter().enumerate() {
+            assert_eq!(map.nearest_shop(shop.zone, shop.position), Some(i as u16));
+            assert!(
+                shop.stock
+                    .iter()
+                    .all(|(item, price)| crate::items::item(*item).is_some() && *price > 0)
+            );
+            // 손님이 서는 곳은 걸어갈 수 있는 곳이어야 한다
+            let zone = map.zone(shop.zone).unwrap();
+            assert!(
+                !zone
+                    .boxes
+                    .iter()
+                    .any(|b| b.grow(0.3).contains(shop.position.x, shop.position.z)),
+                "{} 앞이 막혀 있음",
+                shop.name
+            );
+        }
     }
 
     #[test]

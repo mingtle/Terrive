@@ -4,7 +4,7 @@
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
-use crate::{Account, CharacterRecord, Store, TokenHash, WorldRecord};
+use crate::{Account, CharacterRecord, Store, TokenHash, WalletRecord, WorldRecord};
 
 pub enum Job {
     Login {
@@ -16,6 +16,10 @@ pub enum Job {
     SaveCharacter {
         account: u64,
         character: CharacterRecord,
+    },
+    SaveWallet {
+        account: u64,
+        wallet: WalletRecord,
     },
     SaveWorld(WorldRecord),
 }
@@ -54,6 +58,11 @@ impl StoreWorker {
                         Job::SaveCharacter { account, character } => {
                             if let Err(e) = store.save_character(account, &character) {
                                 eprintln!("[store] 캐릭터 저장 실패 (계정 {account}): {e}");
+                            }
+                        }
+                        Job::SaveWallet { account, wallet } => {
+                            if let Err(e) = store.save_wallet(account, &wallet) {
+                                eprintln!("[store] 지갑 저장 실패 (계정 {account}): {e}");
                             }
                         }
                         Job::SaveWorld(w) => {

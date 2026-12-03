@@ -1,4 +1,4 @@
-//! 영구 저장소: 계정, 캐릭터, 월드 상태.
+//! 영구 저장소: 계정, 캐릭터, 지갑·가방, 월드 상태.
 //!
 //! 게임 서버는 `Store` 트레이트만 알고, 실제 저장 방식(메모리, PostgreSQL)은 바꿔 끼울 수 있다.
 //! 데이터베이스는 느릴 수 있으므로 `StoreWorker`가 별도 스레드에서 처리하고,
@@ -28,6 +28,16 @@ pub struct Account {
     pub name: String,
     /// 저장된 캐릭터. 새 계정이면 None.
     pub character: Option<CharacterRecord>,
+    /// 저장된 지갑과 가방. 새 계정이면 None.
+    pub wallet: Option<WalletRecord>,
+}
+
+/// 돈과 물건. 물건 번호의 뜻은 게임(terrive_shared::items)이 정한다.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WalletRecord {
+    pub coins: i64,
+    /// (물건 번호, 개수)
+    pub items: Vec<(u16, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -50,6 +60,8 @@ pub trait Store: Send {
     /// `name`이 비어 있지 않으면 표시 이름을 바꾼다.
     fn login(&mut self, token: &TokenHash, name: &str) -> Result<Account>;
     fn save_character(&mut self, account: u64, character: &CharacterRecord) -> Result<()>;
+    /// 지갑과 가방 전체를 한 번에 (원자적으로) 바꾼다
+    fn save_wallet(&mut self, account: u64, wallet: &WalletRecord) -> Result<()>;
     fn load_world(&mut self) -> Result<Option<WorldRecord>>;
     fn save_world(&mut self, world: &WorldRecord) -> Result<()>;
     /// 로그에 보여줄 이름
@@ -99,6 +111,35 @@ pub(crate) fn check_store_contract(store: &mut dyn Store) {
     };
     store.save_character(a.id, &moved).unwrap();
     assert_eq!(store.login(&token, "").unwrap().character, Some(moved));
+
+    assert_eq!(
+        store.login(&token, "").unwrap().wallet,
+        None,
+        "새 계정은 지갑이 없다"
+    );
+    let wallet = WalletRecord {
+        coins: 1234,
+        items: vec![(1, 3), (4, 1)],
+    };
+    store.save_wallet(a.id, &wallet).unwrap();
+    let mut loaded = store.login(&token, "").unwrap().wallet.unwrap();
+    loaded.items.sort();
+    assert_eq!(loaded, wallet);
+    let spent = WalletRecord {
+        coins: 0,
+        items: vec![(4, 2)],
+    };
+    store.save_wallet(a.id, &spent).unwrap();
+    assert_eq!(
+        store.login(&token, "").unwrap().wallet,
+        Some(spent),
+        "없어진 물건은 지워진다"
+    );
+    assert_eq!(
+        store.login(&other, "").unwrap().wallet,
+        None,
+        "다른 계정과 섞이지 않는다"
+    );
 
     let w = WorldRecord {
         day: 3,

@@ -34,6 +34,17 @@ const REMOTE_STALE_SECS: f32 = 1.0;
 const SENT_HISTORY: usize = 240;
 /// 이름을 모르는 사람이 있으면 이 간격으로 물어본다
 const WHOIS_INTERVAL: f32 = 1.0;
+/// 요청(사기·쓰기)을 겹쳐 보내는 횟수
+const REQUEST_COPIES: u8 = 3;
+
+/// 서버가 알려 준 내 지갑과 가방
+#[derive(Default)]
+pub struct WalletView {
+    pub coins: i64,
+    pub items: Vec<(terrive_shared::items::ItemId, u32)>,
+    /// 서버에서 한 번이라도 받았는지
+    pub known: bool,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum NetState {
@@ -60,6 +71,10 @@ pub struct NetClient {
     ping_ms: Option<f32>,
     bye_sent: bool,
     whois_timer: f32,
+    /// 요청 번호 (이 접속에서 늘어난다)
+    last_request: u32,
+    /// 겹쳐 보낼 요청과 남은 횟수
+    requests: Vec<(ClientMsg, u8)>,
 }
 
 impl NetClient {
@@ -95,6 +110,8 @@ impl NetClient {
             ping_ms: None,
             bye_sent: false,
             whois_timer: 0.0,
+            last_request: 0,
+            requests: Vec::new(),
         })
     }
 
@@ -117,6 +134,17 @@ impl NetClient {
 
     pub fn send(&self, msg: &ClientMsg) {
         self.endpoint.send(self.server, &msg.encode());
+    }
+
+    pub fn connected(&self) -> bool {
+        matches!(self.state, NetState::Connected { .. })
+    }
+
+    /// 사기·쓰기 같은 요청: 새 번호를 붙여 몇 프레임에 걸쳐 겹쳐 보낸다 (서버가 번호로 중복을 거른다)
+    pub fn request(&mut self, make: impl FnOnce(u32) -> ClientMsg) {
+        self.last_request += 1;
+        self.requests
+            .push((make(self.last_request), REQUEST_COPIES));
     }
 
     pub fn note_input_sent(&mut self, seq: u32) {
@@ -210,6 +238,17 @@ pub fn net_receive(world: &mut World, dt: f32) {
                 }
                 ServerMsg::Snapshot(s) => apply_snapshot(world, net, &s),
                 ServerMsg::Chat { id, entity, text } => on_chat(world, net, id, entity, &text),
+                ServerMsg::Wallet { coins, items } => {
+                    let view = world.resource_mut::<WalletView>();
+                    view.coins = coins;
+                    view.items = items;
+                    view.known = true;
+                }
+                ServerMsg::Notice { text } => {
+                    if let Some(actions) = world.try_resource_mut::<ActionState>() {
+                        actions.notify(text);
+                    }
+                }
                 ServerMsg::Names { entries } => {
                     for (id, name) in entries {
                         if let Some(&e) = net.remotes.get(&id)
@@ -220,6 +259,17 @@ pub fn net_receive(world: &mut World, dt: f32) {
                     }
                 }
             }
+        }
+
+        // 겹쳐 보내는 요청
+        if net.connected() {
+            for (msg, left) in &mut net.requests {
+                net.endpoint.send(net.server, &msg.encode());
+                *left -= 1;
+            }
+            net.requests.retain(|(_, left)| *left > 0);
+        } else {
+            net.requests.clear();
         }
 
         // 이름을 모르는 사람이 보이면 물어본다

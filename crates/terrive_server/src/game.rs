@@ -1032,19 +1032,37 @@ mod tests {
 
     /// 서버가 처리할 시간을 주며 클라이언트 쪽 패킷을 기다린다
     fn pump(server: &mut Server, client: &mut Endpoint) -> Vec<ServerMsg> {
+        pump_for(server, client, |_| true)
+    }
+
+    /// `wanted`에 맞는 메시지가 올 때까지 (최대 1초) 받는다.
+    /// 주기적으로 다시 보내는 지갑·근무 같은 패킷이 먼저 와도 기다린 것을 놓치지 않는다.
+    fn pump_for(
+        server: &mut Server,
+        client: &mut Endpoint,
+        wanted: impl Fn(&ServerMsg) -> bool,
+    ) -> Vec<ServerMsg> {
         let mut out = Vec::new();
         let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(300) {
+        while start.elapsed() < Duration::from_millis(1000) {
             server.receive();
             while let Some((_, bytes)) = client.receive() {
                 out.extend(ServerMsg::decode(&bytes));
             }
-            if !out.is_empty() {
+            if out.iter().any(&wanted) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
         out
+    }
+
+    fn is_snapshot(m: &ServerMsg) -> bool {
+        matches!(m, ServerMsg::Snapshot(_))
+    }
+
+    fn is_notice(m: &ServerMsg) -> bool {
+        matches!(m, ServerMsg::Notice { .. })
     }
 
     fn snapshot(msgs: &[ServerMsg]) -> Option<&Snapshot> {
@@ -1105,7 +1123,7 @@ mod tests {
             server.tick(TICK_DT);
         }
         server.broadcast();
-        let msgs = pump(&mut server, &mut client);
+        let msgs = pump_for(&mut server, &mut client, is_snapshot);
         let snap = snapshot(&msgs).expect("스냅샷을 못 받음");
         assert_eq!(snap.ack_input, 30);
         let mine = snap
@@ -1247,7 +1265,7 @@ mod tests {
     /// 스냅샷에 담긴 다른 존재들 (내 캐릭터 제외)
     fn others_seen(server: &mut Server, client: &mut Endpoint, me: Entity) -> Vec<EntityState> {
         server.broadcast();
-        let msgs = pump(server, client);
+        let msgs = pump_for(server, client, is_snapshot);
         snapshot(&msgs)
             .expect("스냅샷을 못 받음")
             .entities
@@ -1378,9 +1396,11 @@ mod tests {
             }
             .encode(),
         );
-        let msgs = pump(&mut server, &mut a);
+        let msgs = pump_for(&mut server, &mut a, |m| {
+            matches!(m, ServerMsg::Names { .. })
+        });
         assert_eq!(
-            msgs.first(),
+            msgs.iter().find(|m| matches!(m, ServerMsg::Names { .. })),
             Some(&ServerMsg::Names {
                 entries: vec![(other.to_bits(), "테스터".into())]
             }),
@@ -1438,7 +1458,7 @@ mod tests {
 
         // 스냅샷으로 앉은 자세가 전해진다
         server.broadcast();
-        let msgs = pump(&mut server, stander_ep);
+        let msgs = pump_for(&mut server, stander_ep, is_snapshot);
         let seen = snapshot(&msgs).unwrap();
         let s = seen
             .entities
@@ -1516,7 +1536,7 @@ mod tests {
             .encode()
         };
         client.send(server_addr, &buy(1));
-        let msgs = pump(&mut server, &mut client);
+        let msgs = pump_for(&mut server, &mut client, is_notice);
         assert!(notice_of(&msgs).unwrap().contains("멀어요"));
 
         // 계산대 앞으로 가서 산다. 같은 요청을 겹쳐 보내도 한 번만 산다.
@@ -1543,7 +1563,7 @@ mod tests {
         // 돈이 모자라면 못 산다
         server.clients.values_mut().next().unwrap().wallet.coins = price - 1;
         client.send(server_addr, &buy(4));
-        let msgs = pump(&mut server, &mut client);
+        let msgs = pump_for(&mut server, &mut client, is_notice);
         assert!(notice_of(&msgs).unwrap().contains("모자라요"));
 
         // 다시 접속해도 지갑이 그대로
@@ -1732,10 +1752,12 @@ mod tests {
         // 이웃 목록에 내가 보이고, 이웃이 놀러 온다
         server.world.insert(pb, Transform::at(entrance));
         send(&mut b, ClientMsg::ListHomes);
-        let msgs = pump(&mut server, &mut b);
-        assert!(
-            matches!(&msgs[0], ServerMsg::Homes { entries } if entries == &vec![(pa.to_bits(), "테스터".to_string())])
-        );
+        let msgs = pump_for(&mut server, &mut b, |m| {
+            matches!(m, ServerMsg::Homes { .. })
+        });
+        assert!(msgs.iter().any(
+            |m| matches!(m, ServerMsg::Homes { entries } if entries == &vec![(pa.to_bits(), "테스터".to_string())])
+        ));
         send(
             &mut b,
             ClientMsg::EnterHome {

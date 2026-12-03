@@ -9,6 +9,32 @@ pub struct Model {
     pub parts: Vec<Part>,
 }
 
+/// 이 거리(m, 수평) 밖에서는 그리지 않는다 (도시가 넓어 먼 작은 것은 건너뛴다)
+#[derive(Debug, Clone, Copy)]
+pub struct ViewRange(pub f32);
+
+/// 멀리서는 간단한 모양으로 (집: 벽과 지붕만)
+#[derive(Debug, Clone, Default)]
+pub struct Lod {
+    pub far: Vec<Part>,
+    pub distance: f32,
+}
+
+/// 부품 크기로 정하는 그리는 거리: 큰 것일수록 멀리서도 보인다
+pub fn view_range(parts: &[Part]) -> f32 {
+    let r = parts
+        .iter()
+        .map(|p| {
+            let c = &p.local.cols;
+            let axis =
+                |i: usize| (c[i][0] * c[i][0] + c[i][1] * c[i][1] + c[i][2] * c[i][2]).sqrt();
+            let at = (c[3][0] * c[3][0] + c[3][1] * c[3][1] + c[3][2] * c[3][2]).sqrt();
+            at + axis(0).max(axis(1)).max(axis(2)) * 0.7
+        })
+        .fold(0.0f32, f32::max);
+    (r * 32.0).clamp(75.0, 3000.0)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Part {
     pub mesh: MeshId,

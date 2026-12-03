@@ -182,7 +182,7 @@ const SHADOW_SIZE: u32 = 2048;
 const INSTANCE_FLOATS: usize = 16 + 4 + 4;
 const OUTLINE_WIDTH: f32 = 0.0022;
 const NEAR: f32 = 0.1;
-const FAR: f32 = 800.0;
+const FAR: f32 = 2600.0;
 
 const MESH_ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
     0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 9 => Float32x3

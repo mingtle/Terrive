@@ -76,7 +76,7 @@ fn apply_fog(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     let haze = mix(g.sky_horizon.rgb, g.sun_color.rgb * 1.2, toward * 0.6);
     // 멀수록 푸른빛 (공기원근)
     let blue = mix(g.sky_horizon.rgb, g.sky_top.rgb, 0.35);
-    let far = smoothstep(150.0, 600.0, dist);
+    let far = smoothstep(250.0, 1200.0, dist);
     return mix(c, mix(haze, blue, far * (1.0 - toward)), clamp(f, 0.0, 1.0));
 }
 
@@ -392,7 +392,31 @@ fn fs_main(i: VOut) -> FOut {
         s.albedo = mix(s.albedo, s.albedo * vec3<f32>(1.1, 1.04, 0.78), smoothstep(0.55, 0.75, big) * 0.45);
     }
     let blades = i.material > BLADES - 0.5 && i.material < BLADES + 0.5;
-    let skin = i.material > 50.0 && !blades;
+    let facade = i.material > 103.5 && i.material < 104.5;
+    let skin = i.material > 50.0 && !blades && !facade;
+    // 빌딩 유리창: 벽면에 층·칸 격자. glass: 유리인 정도, lit: 밤에 켜진 창
+    var glass = 0.0;
+    var lit = 0.0;
+    if (facade && abs(n.y) < 0.5) {
+        let tw = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), n));
+        let u = dot(i.world, tw) / 3.0;
+        let v = i.world.y / 3.6;
+        let cu = fract(u);
+        let cv = fract(v);
+        // 창틀은 화면에서 너무 가늘어지지 않게 멀리서 흐리게
+        let aa = clamp(length(gr.wx) * 0.6, 0.002, 0.08);
+        let wu = smoothstep(0.08 - aa, 0.08 + aa, cu) * (1.0 - smoothstep(0.92 - aa, 0.92 + aa, cu));
+        let wv = smoothstep(0.22 - aa, 0.22 + aa, cv) * (1.0 - smoothstep(0.94 - aa, 0.94 + aa, cv));
+        glass = wu * wv * step(0.8, i.world.y);
+        let cell = vec2<f32>(floor(u), floor(v));
+        let h = hash2(cell + floor(i.world.xz * 0.02) * 7.0);
+        lit = glass * step(h, 0.45);
+        // 유리 안쪽: 창마다 살짝 다른 짙은 푸른 회색 (블라인드 높이도 다르다)
+        let inner = vec3<f32>(0.10, 0.13, 0.17) * (0.7 + 0.6 * hash2(cell * 1.7 + 3.1));
+        let blind = step(cv, 0.22 + 0.72 * (1.0 - hash2(cell + 9.0) * 0.5));
+        s.albedo = mix(s.albedo, mix(inner * 1.6, inner, blind), glass);
+        s.rough = mix(s.rough, 0.04, glass);
+    }
     let foliage = i.sway > 0.5;
     if (skin) {
         s.rough = 0.5;
@@ -491,6 +515,13 @@ fn fs_main(i: VOut) -> FOut {
     let r = reflect(-view, n);
     let fr = fresnel(ndv, f0) * (1.0 - s.rough) * (1.0 - s.rough);
     c += sky_light(r) * fr * ao * 0.9;
+    // 유리: 하늘과 해가 비친다 (금속처럼 반사가 세다), 밤에는 켜진 창이 따뜻하게 빛난다
+    if (glass > 0.0) {
+        let gf = mix(0.12, 1.0, pow(1.0 - ndv, 4.0));
+        c = mix(c, sky_light(r) * 0.9 + g.sun_color.rgb * ggx(ndh, 0.08) * 0.02 * ndl * shadow * g.sun_dir.w, gf * glass * 0.8);
+        let night = 1.0 - smoothstep(0.05, 0.45, g.sun_dir.w);
+        c += vec3<f32>(1.0, 0.78, 0.45) * lit * night * 1.6;
+    }
     // 옷감: 가장자리가 부드럽게 빛난다
     if (i.material > 10.5 && i.material < 12.5) {
         c += s.albedo * sky_light(n) * pow(1.0 - ndv, 3.0) * 0.5;

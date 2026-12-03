@@ -56,7 +56,7 @@ pub fn generate(seed: u64) -> Vec<Prop> {
     let yaw = |rng: &mut Rng| rng.range(0.0, std::f32::consts::TAU);
     let index = |rng: &mut Rng, n: u64| (rng.next_u64() % n) as u8;
 
-    for _ in 0..110 {
+    for _ in 0..1300 {
         let position = spot(&mut rng);
         let size = rng.range(0.8, 1.4);
         let yaw = yaw(&mut rng);
@@ -69,7 +69,7 @@ pub fn generate(seed: u64) -> Vec<Prop> {
             size,
         });
     }
-    for _ in 0..60 {
+    for _ in 0..500 {
         let position = spot(&mut rng);
         let size = rng.range(0.9, 1.6);
         let yaw = yaw(&mut rng);
@@ -81,7 +81,7 @@ pub fn generate(seed: u64) -> Vec<Prop> {
             size,
         });
     }
-    for _ in 0..45 {
+    for _ in 0..220 {
         let position = spot(&mut rng);
         let size = rng.range(0.6, 1.8);
         let yaw = yaw(&mut rng);
@@ -92,7 +92,7 @@ pub fn generate(seed: u64) -> Vec<Prop> {
             size,
         });
     }
-    for _ in 0..70 {
+    for _ in 0..600 {
         let position = spot(&mut rng);
         let color = index(&mut rng, 4);
         let offsets = (0..6)
@@ -103,6 +103,36 @@ pub fn generate(seed: u64) -> Vec<Prop> {
             position,
             yaw: 0.0,
             size: 1.0,
+        });
+    }
+    props
+}
+
+/// 공원 숲: `area` 안에 나무를 촘촘히 (호수 `lake`(중심, 반지름) 둘레는 비운다)
+pub fn park(seed: u64, area: crate::map::Rect, lake: (Vec3, f32), count: usize) -> Vec<Prop> {
+    let mut rng = Rng::new(seed);
+    let mut props = Vec::new();
+    while props.len() < count {
+        let x = rng.range(area.min_x, area.max_x);
+        let z = rng.range(area.min_z, area.max_z);
+        let (dx, dz) = (x - lake.0.x, z - lake.0.z);
+        let size = rng.range(0.9, 1.6);
+        let yaw = rng.range(0.0, std::f32::consts::TAU);
+        let leaf = (rng.next_u64() % 4) as u8;
+        let pine = rng.next_f32() < 0.35;
+        let blossom = rng.next_f32() < 0.1;
+        if (dx * dx + dz * dz).sqrt() < lake.1 + 9.0 {
+            continue;
+        }
+        props.push(Prop {
+            kind: if pine {
+                PropKind::Pine { leaf }
+            } else {
+                PropKind::RoundTree { leaf, blossom }
+            },
+            position: Vec3::new(x, 0.0, z),
+            yaw,
+            size,
         });
     }
     props

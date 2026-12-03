@@ -45,6 +45,9 @@ pub enum Material {
     Leaves,
     /// 머리카락: 결을 따라 가는 줄무늬와 띠 모양 윤기
     Hair,
+    /// 빌딩 벽: 층마다 유리창이 줄지어 있고 (하늘이 비친다), 밤에는 군데군데 불이 켜진다.
+    /// 색은 창틀·벽 색. 층 높이 3.6m, 창 너비 3m.
+    Facade,
 }
 
 /// 풀잎을 그리는 거리 (m). 그 밖은 잔디 텍스처만.
@@ -74,6 +77,7 @@ impl Material {
             Material::Blades => 101.0,
             Material::Leaves => 102.0,
             Material::Hair => 103.0,
+            Material::Facade => 104.0,
             m => (Self::TEXTURED.iter().position(|t| *t == m).unwrap() + 1) as f32,
         }
     }
@@ -98,6 +102,7 @@ impl Material {
             Material::Blades => "blades",
             Material::Leaves => "leaves",
             Material::Hair => "hair",
+            Material::Facade => "facade",
         }
     }
 }

@@ -230,6 +230,8 @@ mod tests {
             fences: Vec::new(),
             buildings: Vec::new(),
             roads: Vec::new(),
+            streets: Vec::new(),
+            lamps: Vec::new(),
             furniture: Vec::new(),
             seats: vec![crate::map::Seat {
                 zone: OUTDOOR,

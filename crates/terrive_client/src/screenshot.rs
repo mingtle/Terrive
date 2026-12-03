@@ -56,7 +56,7 @@ const SAMPLE_DECOR: [(u16, f32, f32, f32); 8] = [
     (items::CHAIR, 1.25, 1.0, -PI / 2.0),
 ];
 
-const SHOTS: [Shot; 23] = [
+const SHOTS: [Shot; 29] = [
     Shot {
         name: "1_morning_town",
         zone: OUTDOOR,
@@ -285,6 +285,66 @@ const SHOTS: [Shot; 23] = [
         yaw: -0.6,
         pitch: 0.35,
         distance: 12.0,
+        weather: None,
+    },
+    Shot {
+        name: "25_downtown",
+        zone: OUTDOOR,
+        hour: 14.0,
+        focus: (4.0, -80.0),
+        yaw: 0.25,
+        pitch: 0.12,
+        distance: 14.0,
+        weather: None,
+    },
+    Shot {
+        name: "26_city_aerial",
+        zone: OUTDOOR,
+        hour: 15.5,
+        focus: (0.0, -40.0),
+        yaw: 0.5,
+        pitch: 0.55,
+        distance: 420.0,
+        weather: None,
+    },
+    Shot {
+        name: "27_residential",
+        zone: OUTDOOR,
+        hour: 10.0,
+        focus: (170.0, 80.0),
+        yaw: -0.5,
+        pitch: 0.22,
+        distance: 22.0,
+        weather: None,
+    },
+    Shot {
+        name: "28_lake_park",
+        zone: OUTDOOR,
+        hour: 16.0,
+        focus: (-290.0, 10.0),
+        yaw: 1.57,
+        pitch: 0.2,
+        distance: 30.0,
+        weather: None,
+    },
+    Shot {
+        name: "29_beach",
+        zone: OUTDOOR,
+        hour: 17.0,
+        focus: (0.0, 398.0),
+        yaw: PI,
+        pitch: 0.18,
+        distance: 22.0,
+        weather: None,
+    },
+    Shot {
+        name: "30_downtown_night",
+        zone: OUTDOOR,
+        hour: 21.0,
+        focus: (4.0, -80.0),
+        yaw: 0.25,
+        pitch: 0.18,
+        distance: 18.0,
         weather: None,
     },
 ];
@@ -553,7 +613,18 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let night = environment::night_factor(shot.hour);
-        systems::collect_draws(&world, shot.zone, night, &mut draws);
+        let mut camera = OrbitCamera::new();
+        camera.yaw = shot.yaw;
+        camera.pitch = shot.pitch;
+        camera.distance = shot.distance;
+        camera.follow(Vec3::new(shot.focus.0, 0.0, shot.focus.1), 100.0);
+        systems::collect_draws(
+            &world,
+            shot.zone,
+            night,
+            camera.camera().position,
+            &mut draws,
+        );
         if festival {
             scenery::festival_draws(&meshes, 1.3, &mut draws);
         }
@@ -561,11 +632,6 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         world.insert(me, saved.1);
         let mut clock = WorldClock::new(shot.hour, 0.0);
         clock.set(0, shot.hour * 3600.0);
-        let mut camera = OrbitCamera::new();
-        camera.yaw = shot.yaw;
-        camera.pitch = shot.pitch;
-        camera.distance = shot.distance;
-        camera.follow(Vec3::new(shot.focus.0, 0.0, shot.focus.1), 100.0);
 
         let kind = shot.weather.unwrap_or(Weather::Clear);
         let now = WeatherNow {
@@ -588,7 +654,11 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             place: if is_home(shot.zone) {
                 "민트님의 집"
             } else {
-                map.zone(shot.zone).map_or("", |z| z.name)
+                if shot.zone == OUTDOOR {
+                    terrive_shared::city::district_at(shot.focus.0, shot.focus.1).name()
+                } else {
+                    map.zone(shot.zone).map_or("", |z| z.name)
+                }
             },
             weather: kind.name(),
             play: crate::play::status_lines(&world, shot.zone, shot.hour),
@@ -713,12 +783,12 @@ fn motion_sheet(
         overlay.texts.push(label);
     }
     let mut draws = Vec::new();
-    systems::collect_draws(&world, OUTDOOR, 0.0, &mut draws);
     let mut camera = OrbitCamera::new();
     camera.yaw = 0.0;
     camera.pitch = 0.12;
     camera.distance = 10.5;
     camera.follow(Vec3::new(0.0, 0.2, 0.0), 100.0);
+    systems::collect_draws(&world, OUTDOOR, 0.0, camera.camera().position, &mut draws);
     let mut clock = WorldClock::new(14.0, 0.0);
     clock.set(0, 14.0 * 3600.0);
     let scene = Scene {

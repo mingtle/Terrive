@@ -11,8 +11,8 @@ use crate::Meshes;
 use crate::components::Part;
 
 /// 지형 격자의 반지름(m)과 칸 크기
-const EXTENT: f32 = 780.0;
-const CELL: f32 = 10.0;
+const EXTENT: f32 = 1500.0;
+const CELL: f32 = 15.0;
 /// 마을 땅 가장자리부터 언덕이 오르기 시작하는 곳
 const FLAT: f32 = WORLD_HALF + 3.0;
 
@@ -63,8 +63,10 @@ pub fn height(x: f32, z: f32) -> f32 {
     let hills = smoothstep(FLAT, FLAT + 70.0, edge) * (2.0 + fbm(x * 0.012, z * 0.012, 4) * 18.0);
     // 산: 능선이 날카로운 노이즈 (1 - |n|)
     let ridge = 1.0 - (fbm(x * 0.004 + 3.0, z * 0.004 + 7.0, 5) * 2.0 - 1.0).abs();
-    let mountains = smoothstep(330.0, 620.0, r) * (40.0 + ridge * ridge * 190.0);
-    let h = hills + mountains;
+    let mountains = smoothstep(620.0, 1150.0, r) * (60.0 + ridge * ridge * 280.0);
+    // 남쪽은 바다: 해변 너머로 땅이 물 밑으로 가라앉는다
+    let sea = smoothstep(0.42, 0.62, z / r.max(1.0)) * smoothstep(FLAT - 80.0, FLAT, z);
+    let h = (hills + mountains) * (1.0 - sea) - 6.0 * sea;
     if edge < FLAT { -0.05 } else { h }
 }
 
@@ -115,12 +117,15 @@ pub fn forest(meshes: &Meshes) -> Vec<(Vec3, Vec<Part>)> {
     const GREENS: [Rgb; 3] = [[0.10, 0.24, 0.09], [0.14, 0.30, 0.10], [0.08, 0.20, 0.11]];
     let mut rng = Rng::new(0x666f_7265_7374);
     let mut out = Vec::new();
-    while out.len() < 2600 {
-        let x = rng.range(-420.0, 420.0);
-        let z = rng.range(-420.0, 420.0);
+    while out.len() < 3600 {
+        let x = rng.range(-1100.0, 1100.0);
+        let z = rng.range(-1100.0, 1100.0);
         let edge = x.abs().max(z.abs());
-        // 마을 가장자리 바로 밖은 비워 두고, 숲은 무리 지어 난다
-        if edge < FLAT + 14.0 || fbm(x * 0.012 + 40.0, z * 0.012, 3) < 0.5 {
+        // 도시 가장자리 바로 밖은 비워 두고, 숲은 무리 지어 난다 (바다와 높은 산꼭대기는 빼고)
+        if edge < FLAT + 14.0
+            || fbm(x * 0.012 + 40.0, z * 0.012, 3) < 0.5
+            || !(1.0..140.0).contains(&height(x, z))
+        {
             continue;
         }
         let at = Vec3::new(x, height(x, z) - 0.3, z);
@@ -163,9 +168,11 @@ mod tests {
         let far = (0..16)
             .map(|k| {
                 let a = k as f32 / 16.0 * std::f32::consts::TAU;
-                height(a.cos() * 650.0, a.sin() * 650.0)
+                height(a.cos() * 1300.0, a.sin() * 1300.0)
             })
             .fold(0.0f32, f32::max);
         assert!(far > 80.0, "먼 산 높이 {far}");
+        // 남쪽 먼바다는 물 밑
+        assert!(height(0.0, 900.0) < -1.0);
     }
 }

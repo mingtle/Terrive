@@ -270,11 +270,11 @@ impl Client {
         let started = std::time::Instant::now();
         let zone = systems::current_zone(&self.world);
         let night = environment::night_factor(self.world.resource::<WorldClock>().hour());
-        systems::collect_draws(&self.world, zone, night, &mut self.draws);
+        let camera = self.world.resource::<OrbitCamera>().camera();
+        systems::collect_draws(&self.world, zone, night, camera.position, &mut self.draws);
         let clock = self.world.resource::<WorldClock>();
         let now = terrive_shared::weather::weather_at(clock.day(), clock.hour());
         let indoor = is_indoor(self.world.resource::<SharedMap>(), zone);
-        let camera = self.world.resource::<OrbitCamera>().camera();
         let lighting = if indoor {
             garden::draws(
                 self.world.resource::<garden::GardenView>(),
@@ -312,13 +312,7 @@ impl Client {
             l
         };
         let network = self.network_status();
-        let place = home::place_name(&self.world, zone).unwrap_or_else(|| {
-            self.world
-                .resource::<SharedMap>()
-                .zone(zone)
-                .map_or("", |z| z.name)
-                .to_string()
-        });
+        let place = systems::place_name(&self.world, zone);
         let status = hud::Status {
             place: &place,
             weather: now.kind.name(),
@@ -384,13 +378,7 @@ impl Client {
 
     fn update_title(&mut self) {
         let zone = systems::current_zone(&self.world);
-        let place = home::place_name(&self.world, zone).unwrap_or_else(|| {
-            self.world
-                .resource::<SharedMap>()
-                .zone(zone)
-                .map_or("", |z| z.name)
-                .to_string()
-        });
+        let place = systems::place_name(&self.world, zone);
         let title = format!("Terrive — {place}");
         if title != self.title {
             if let Some(win) = &self.window {

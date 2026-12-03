@@ -98,6 +98,25 @@ pub fn camera_follow(world: &mut World, dt: f32) {
     }
 }
 
+/// 지금 있는 곳 이름: 집이면 누구의 집, 바깥이면 동네 이름 (도심, 주택가...), 실내면 구역 이름
+pub fn place_name(world: &World, zone: ZoneId) -> String {
+    if let Some(home) = crate::home::place_name(world, zone) {
+        return home;
+    }
+    if zone == OUTDOOR
+        && let Some((_, t, _)) = world.query2::<Transform, LocalPlayer>().next()
+    {
+        return terrive_shared::city::district_at(t.position.x, t.position.z)
+            .name()
+            .to_string();
+    }
+    world
+        .resource::<terrive_shared::map::SharedMap>()
+        .zone(zone)
+        .map_or("", |z| z.name)
+        .to_string()
+}
+
 /// 내 캐릭터가 있는 구역 (없으면 바깥)
 pub fn current_zone(world: &World) -> ZoneId {
     world
@@ -123,15 +142,33 @@ fn position_hash(x: f32, z: f32, y: f32) -> f32 {
 }
 
 /// `night`: 밤인 정도 (0 낮 ~ 1 밤). 창문과 가로등 불빛에 쓴다.
-pub fn collect_draws(world: &World, zone: ZoneId, night: f32, out: &mut Vec<Draw>) {
+/// `eye`: 카메라 위치 (먼 것은 건너뛰고, 멀리 있는 집은 간단한 모양으로)
+pub fn collect_draws(
+    world: &World,
+    zone: ZoneId,
+    night: f32,
+    eye: terrive_math::Vec3,
+    out: &mut Vec<Draw>,
+) {
     out.clear();
     let here = |e| visible_in(world.get::<InZone>(e).copied().unwrap_or_default().0, zone);
     for (e, t, model) in world.query2::<Transform, Model>() {
         if !here(e) {
             continue;
         }
+        let (dx, dz) = (t.position.x - eye.x, t.position.z - eye.z);
+        let dist = (dx * dx + dz * dz).sqrt();
+        if let Some(range) = world.get::<crate::components::ViewRange>(e)
+            && dist > range.0
+        {
+            continue;
+        }
+        let parts = match world.get::<crate::components::Lod>(e) {
+            Some(lod) if dist > lod.distance => &lod.far,
+            _ => &model.parts,
+        };
         let base = t.matrix();
-        out.extend(model.parts.iter().map(|p| {
+        out.extend(parts.iter().map(|p| {
             let transform = base * p.local;
             let (color, glow) = match p.night {
                 NightLight::None => (p.color, 0.0),
@@ -167,6 +204,11 @@ pub fn collect_draws(world: &World, zone: ZoneId, night: f32, out: &mut Vec<Draw
         }));
     }
     let meshes = world.resource::<Meshes>();
+    if zone == OUTDOOR
+        && let Some(meadow) = world.try_resource::<crate::nature::Meadow>()
+    {
+        meadow.draws(eye, meshes, out);
+    }
     for (e, t, look) in world.query2::<Transform, CharacterLook>() {
         if !here(e) {
             continue;

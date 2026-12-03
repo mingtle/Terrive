@@ -147,6 +147,8 @@ impl ZoneDef {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BuildingKind {
     Office,
+    /// 도시 빌딩 (들어갈 수 없다, 유리 창이 줄지은 벽)
+    Tower,
     House,
     Shop,
 }
@@ -376,7 +378,12 @@ pub struct WorldMap {
     pub fences: Vec<Fence>,
     pub props: Vec<Prop>,
     pub buildings: Vec<Building>,
+    /// 마을 돌길
     pub roads: Vec<Rect>,
+    /// 도시 차도 (양옆에 보도가 `city::SIDEWALK`만큼)
+    pub streets: Vec<Rect>,
+    /// 가로등 (마을 + 도시)
+    pub lamps: Vec<Vec3>,
     pub furniture: Vec<Furniture>,
     pub seats: Vec<Seat>,
     pub shops: Vec<Shop>,
@@ -420,12 +427,11 @@ fn shops_of(buildings: &[Building], furniture: &[Furniture]) -> Vec<Shop> {
         });
     }
     // 마을 가게 건물: 문 앞에서 파는 생활용품점 (꽃, 가구)
+    // 가게 건물: 문 앞에서 판다. 간판에 맞는 물건 (마을 생활용품점은 꽃과 가구)
     for b in buildings.iter().filter(|b| b.kind == BuildingKind::Shop) {
-        shops.push(Shop {
-            zone: OUTDOOR,
-            name: "생활용품점",
-            position: Vec3::new(b.door_x, 0.0, b.door_z() + b.door_side * 1.2),
-            stock: &[
+        let name = b.sign.unwrap_or("생활용품점");
+        let stock: &'static [(crate::items::ItemId, i64)] = match name {
+            "생활용품점" => &[
                 (FLOWERS, 200),
                 (POTTED_PLANT, 500),
                 (CHAIR, 300),
@@ -436,6 +442,19 @@ fn shops_of(buildings: &[Building], furniture: &[Furniture]) -> Vec<Shop> {
                 (SOFA, 1200),
                 (BED, 1500),
             ],
+            "카페" => &[(COFFEE, 150), (COOKIE, 80), (SANDWICH, 300)],
+            "빵집" => &[(SANDWICH, 280), (COOKIE, 70)],
+            "분식집" | "편의점" => &[(SANDWICH, 300), (COFFEE, 160), (COOKIE, 90)],
+            "꽃집" => &[(FLOWERS, 180), (POTTED_PLANT, 480), (SUNFLOWER_SEED, 150)],
+            "과일가게" => &[(STRAWBERRY_SEED, 100), (TOMATO_SEED, 60)],
+            // 서점·옷가게 같은 곳은 아직 구경만
+            _ => continue,
+        };
+        shops.push(Shop {
+            zone: OUTDOOR,
+            name,
+            position: Vec3::new(b.door_x, 0.0, b.door_z() + b.door_side * 1.2),
+            stock,
             buys: &[],
         });
     }
@@ -576,12 +595,19 @@ impl WorldMap {
     /// 실제 게임 지도
     pub fn build() -> Self {
         let roads = vec![
-            // 남북 큰길: 시작 광장에서 회사 정문까지
-            Rect::new(-3.0, -24.0, 3.0, 40.0),
-            // 동서 길
-            Rect::new(-46.0, -2.5, 46.0, 2.5),
+            // 남북 큰길: 회사 정문에서 남쪽 도시 큰길까지
+            Rect::new(-3.0, -24.0, 3.0, 58.0),
+            // 동서 길: 양쪽 도시 큰길까지
+            Rect::new(-58.0, -2.5, 58.0, 2.5),
         ];
-        let buildings = vec![
+        let city = crate::city::build();
+        let streets = city.streets.clone();
+        let lamps: Vec<Vec3> = STREET_LAMPS
+            .iter()
+            .copied()
+            .chain(city.lamps.iter().copied())
+            .collect();
+        let mut buildings = vec![
             Building {
                 kind: BuildingKind::Office,
                 footprint: Rect::new(-11.0, -38.0, 11.0, -24.0),
@@ -633,6 +659,7 @@ impl WorldMap {
                 sign: None,
             },
         ];
+        buildings.extend(city.buildings.iter().copied());
 
         // 나무·바위는 건물·길·연못·운동장·광장을 피해 놓는다
         let pond = crate::play::POND_CENTER;
@@ -640,8 +667,15 @@ impl WorldMap {
         let keep_out: Vec<Rect> = buildings
             .iter()
             .map(|b| b.footprint.grow(3.0))
-            .chain(buildings.iter().filter_map(|b| Some(b.yard()?.grow(1.5))))
+            .chain(buildings.iter().filter_map(|b| Some(b.yard()?.grow(2.6))))
             .chain(roads.iter().map(|r| r.grow(1.5)))
+            .chain(streets.iter().map(|r| r.grow(crate::city::SIDEWALK + 0.8)))
+            .chain([Rect::new(
+                -WORLD_HALF,
+                crate::city::SHORE_ROAD_Z - 8.0,
+                WORLD_HALF,
+                WORLD_HALF,
+            )])
             .chain([
                 Rect::new(
                     pond.x - pond_r - 3.0,
@@ -652,23 +686,39 @@ impl WorldMap {
                 crate::play::FIELD.grow(3.0),
                 Rect::centered(SEED_STALL.x, SEED_STALL.z, 6.0, 6.0),
             ])
-            .chain(
-                STREET_LAMPS
-                    .iter()
-                    .map(|p| Rect::centered(p.x, p.z, 3.0, 3.0)),
-            )
+            .chain(lamps.iter().map(|p| Rect::centered(p.x, p.z, 3.0, 3.0)))
             .collect();
-        let props: Vec<Prop> = worldgen::generate(worldgen::WORLD_SEED)
+        let lake = (crate::city::LAKE_CENTER, crate::city::LAKE_RADIUS);
+        let mut props: Vec<Prop> = worldgen::generate(worldgen::WORLD_SEED)
             .into_iter()
+            .chain(worldgen::park(
+                worldgen::WORLD_SEED + 1,
+                crate::city::PARK.grow(-6.0),
+                lake,
+                650,
+            ))
             .filter(|p| {
-                !keep_out
-                    .iter()
-                    .any(|r| r.contains(p.position.x, p.position.z))
+                let (x, z) = (p.position.x, p.position.z);
+                let in_lake = horizontal_distance(p.position, lake.0) < lake.1 + 6.0;
+                let district = crate::city::district_at(x, z);
+                !in_lake
+                    && district != crate::city::District::Downtown
+                    && !keep_out.iter().any(|r| r.contains(x, z))
             })
             .collect();
+        // 큰길 가로수
+        props.extend(city.street_trees.iter().enumerate().map(|(i, p)| Prop {
+            kind: crate::worldgen::PropKind::RoundTree {
+                leaf: (i % 3) as u8,
+                blossom: i % 11 == 0,
+            },
+            position: *p,
+            yaw: i as f32 * 1.7,
+            size: 1.05 + (i % 4) as f32 * 0.08,
+        }));
 
         let mut outdoor = ZoneDef::empty(OUTDOOR, ZoneKind::Outdoor, WORLD_HALF, WORLD_HALF);
-        outdoor.name = "마을";
+        outdoor.name = "도시";
         outdoor.circles = props
             .iter()
             .filter_map(|p| Some((p.position, p.collider_radius()?)))
@@ -680,7 +730,15 @@ impl WorldMap {
         outdoor.circles.push((pond, crate::play::POND_RADIUS));
         outdoor
             .circles
-            .extend(STREET_LAMPS.iter().map(|p| (*p, STREET_LAMP_RADIUS)));
+            .extend(lamps.iter().map(|p| (*p, STREET_LAMP_RADIUS)));
+        // 호수와 바다에는 들어갈 수 없다
+        outdoor.circles.push(lake);
+        outdoor.boxes.push(Rect::new(
+            -WORLD_HALF,
+            crate::city::SEA_Z,
+            WORLD_HALF,
+            WORLD_HALF,
+        ));
         outdoor
             .boxes
             .push(Rect::centered(FISHING_STALL.x, FISHING_STALL.z, 2.0, 1.2));
@@ -744,6 +802,8 @@ impl WorldMap {
             props,
             buildings,
             roads,
+            streets,
+            lamps,
             furniture,
             seats,
             shops,
@@ -846,7 +906,7 @@ mod tests {
     #[test]
     fn shops_are_reachable_and_sell_known_items() {
         let map = WorldMap::build();
-        assert_eq!(map.shops.len(), 4);
+        assert!(map.shops.len() >= 4);
         for (i, shop) in map.shops.iter().enumerate() {
             assert_eq!(map.nearest_shop(shop.zone, shop.position), Some(i as u16));
             assert!(

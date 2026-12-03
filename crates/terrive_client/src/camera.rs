@@ -60,7 +60,7 @@ impl OrbitCamera {
         let fov_y = lerp(
             0.95,
             0.8,
-            (self.distance - MIN_DIST) / (MAX_DIST - MIN_DIST),
+            ((self.distance - MIN_DIST) / (MAX_DIST - MIN_DIST)).clamp(0.0, 1.0),
         );
         Camera {
             position,

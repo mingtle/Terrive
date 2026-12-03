@@ -432,7 +432,97 @@ fn street_lamp_parts(meshes: &Meshes) -> Vec<Part> {
 }
 
 fn spawn_model(world: &mut World, zone: u16, transform: Transform, parts: Vec<Part>) {
-    world.spawn_with((transform, Model { parts }, InZone(zone)));
+    let range = crate::components::ViewRange(crate::components::view_range(&parts));
+    world.spawn_with((transform, Model { parts }, InZone(zone), range));
+}
+
+fn pond_like_parts(meshes: &Meshes, r: f32) -> Vec<Part> {
+    let mut parts = pond_parts(meshes);
+    // 연못 모양을 반지름 r로 키운다 (갈대는 그대로 크기, 둘레로 옮긴다)
+    let k = r / POND_RADIUS;
+    for p in &mut parts {
+        let c = &p.local.cols;
+        let at = Vec3::new(c[3][0], c[3][1], c[3][2]);
+        if p.surface == Surface::Water {
+            // 큰 호수는 깊어 더 짙다
+            p.color = [p.color[0] * 0.55, p.color[1] * 0.7, p.color[2] * 0.75];
+        }
+        if p.surface == Surface::Foliage {
+            p.local = Mat4::from_translation(
+                Vec3::new(at.x * k, 0.0, at.z * k) - Vec3::new(at.x, 0.0, at.z),
+            ) * p.local;
+        } else {
+            p.local = Mat4::from_scale(Vec3::new(k, 1.0, k)) * p.local;
+        }
+    }
+    parts
+}
+
+/// 도시 길: 보도, 차도, 가운데 선 (교차로 앞에서 끊긴다), 길 끝의 횡단보도
+fn spawn_streets(world: &mut World, map: &WorldMap, meshes: &Meshes) {
+    use terrive_render::Material;
+    use terrive_shared::city::SIDEWALK;
+    for s in &map.streets {
+        let c = s.center();
+        let along_x = s.width() > s.depth();
+        let walk = s.grow(SIDEWALK);
+        let mut parts = vec![
+            part(
+                meshes.quad,
+                Vec3::Y * 0.03,
+                Vec3::new(walk.width(), 1.0, walk.depth()),
+                SIDEWALK_COLOR,
+                false,
+            )
+            .material(Material::Concrete),
+            part(
+                meshes.quad,
+                Vec3::Y * 0.045,
+                Vec3::new(s.width(), 1.0, s.depth()),
+                ASPHALT,
+                false,
+            )
+            .material(Material::Concrete),
+        ];
+        let (len, cross) = if along_x {
+            (s.width(), s.depth())
+        } else {
+            (s.depth(), s.width())
+        };
+        let line = (len - 2.0 * (cross + 6.0)).max(0.0);
+        if line > 1.0 {
+            let size = if along_x {
+                Vec3::new(line, 1.0, 0.18)
+            } else {
+                Vec3::new(0.18, 1.0, line)
+            };
+            parts.push(part(meshes.quad, Vec3::Y * 0.055, size, LANE_LINE, false));
+        }
+        spawn_model(world, OUTDOOR, Transform::at(c), parts);
+        // 횡단보도: 길 양 끝, 교차로 바로 앞
+        for end in [-1.0f32, 1.0] {
+            let mut zebra = Vec::new();
+            let off = end * (len / 2.0 - cross / 2.0 - 4.5);
+            let stripes = (cross / 1.1).floor() as i32;
+            for k in 0..stripes {
+                let t = -cross / 2.0 + 0.55 + k as f32 * 1.1;
+                let (at, size) = if along_x {
+                    (Vec3::new(off, 0.06, t), Vec3::new(3.0, 1.0, 0.55))
+                } else {
+                    (Vec3::new(t, 0.06, off), Vec3::new(0.55, 1.0, 3.0))
+                };
+                zebra.push(part(meshes.quad, at, size, ZEBRA, false));
+            }
+            if !zebra.is_empty() {
+                world.spawn_with((
+                    Transform::at(c),
+                    Model { parts: zebra },
+                    InZone(OUTDOOR),
+                    crate::components::ViewRange(len / 2.0 + 90.0),
+                ));
+            }
+        }
+    }
 }
 
 /// 집에 놓인 가구들을 엔티티로 만든다 (Decor 표시가 붙는다)
@@ -469,15 +559,50 @@ pub fn spawn_decor(
 
 pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
     // 바깥: 잔디, 길, 나무, 건물
-    spawn_model(
-        world,
-        OUTDOOR,
-        Transform::default(),
+    spawn_model(world, OUTDOOR, Transform::default(), {
+        // 땅: 해변 모래밭 앞까지
+        let south = terrive_shared::city::BEACH_Z;
+        let half = terrive_shared::WORLD_HALF;
         vec![
-            part(meshes.plane, Vec3::ZERO, Vec3::ONE, GRASS, false)
-                .material(terrive_render::Material::Grass),
-        ],
-    );
+            part(
+                meshes.plane,
+                Vec3::new(0.0, 0.0, (south - half) / 2.0),
+                Vec3::new(1.0, 1.0, (south + half) / (2.0 * half)),
+                GRASS,
+                false,
+            )
+            .material(terrive_render::Material::Grass),
+        ]
+    });
+    // 해변 모래밭과 바다 (수평선까지)
+    {
+        use terrive_shared::city::{BEACH_Z, SEA_Z};
+        let half = terrive_shared::WORLD_HALF;
+        let sand_d = SEA_Z - BEACH_Z + 1.0;
+        spawn_model(
+            world,
+            OUTDOOR,
+            Transform::default(),
+            vec![
+                part(
+                    meshes.quad,
+                    Vec3::new(0.0, 0.01, BEACH_Z - 1.0 + sand_d / 2.0),
+                    Vec3::new(half * 2.0 + 6.0, 1.0, sand_d),
+                    BEACH_SAND,
+                    false,
+                )
+                .material(terrive_render::Material::Sand),
+                part(
+                    meshes.quad,
+                    Vec3::new(0.0, 0.03, SEA_Z + 1500.0),
+                    Vec3::new(4000.0, 1.0, 3000.0),
+                    SEA,
+                    false,
+                )
+                .surface(Surface::Water),
+            ],
+        );
+    }
     // 마을 밖 언덕과 먼 산, 언덕 위 숲
     spawn_model(
         world,
@@ -512,9 +637,10 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
         .iter()
         .map(|f| (*f, furniture_parts(f, meshes, models)))
         .collect();
-    for p in terrive_shared::map::STREET_LAMPS {
-        spawn_model(world, OUTDOOR, Transform::at(p), lamp.clone());
+    for p in &map.lamps {
+        spawn_model(world, OUTDOOR, Transform::at(*p), lamp.clone());
     }
+    spawn_streets(world, map, meshes);
     for (i, r) in map.roads.iter().enumerate() {
         // 겹치는 길이 깜빡이지 않도록 높이를 조금씩 다르게
         let y = 0.02 + i as f32 * 0.005;
@@ -547,8 +673,30 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
             Some(kit) => kit_building_parts(b, meshes, kit),
             None => building_parts(b, meshes),
         };
-        spawn_model(world, OUTDOOR, Transform::at(b.footprint.center()), parts);
+        let range = crate::components::ViewRange(crate::components::view_range(&parts));
+        let e = world.spawn_with((
+            Transform::at(b.footprint.center()),
+            Model { parts },
+            InZone(OUTDOOR),
+            range,
+        ));
+        // 집·가게는 멀리서 벽과 지붕만
+        if matches!(b.kind, BuildingKind::House | BuildingKind::Shop) {
+            world.insert(
+                e,
+                crate::components::Lod {
+                    far: far_building_parts(b, meshes, kit.as_ref()),
+                    distance: 110.0,
+                },
+            );
+        }
     }
+    spawn_model(
+        world,
+        OUTDOOR,
+        Transform::at(terrive_shared::city::LAKE_CENTER),
+        pond_like_parts(meshes, terrive_shared::city::LAKE_RADIUS),
+    );
 
     spawn_model(
         world,
@@ -728,7 +876,172 @@ fn wall_material(b: &Building) -> terrive_render::Material {
     }
 }
 
+/// 도시 빌딩 벽·옥상 색
+const TOWER_COLORS: [Rgb; 6] = [
+    [0.82, 0.80, 0.76],
+    [0.62, 0.64, 0.68],
+    [0.40, 0.42, 0.46],
+    [0.56, 0.62, 0.70],
+    [0.92, 0.91, 0.88],
+    [0.68, 0.54, 0.44],
+];
+const ASPHALT: Rgb = [0.17, 0.18, 0.19];
+const SIDEWALK_COLOR: Rgb = [0.80, 0.79, 0.76];
+const LANE_LINE: Rgb = [0.95, 0.82, 0.35];
+const ZEBRA: Rgb = [0.95, 0.95, 0.93];
+const SEA: Rgb = [0.16, 0.40, 0.58];
+const BEACH_SAND: Rgb = [1.08, 0.98, 0.80];
+
+/// 도시 빌딩: 유리창이 줄지은 벽(셰이더가 층·칸을 그린다), 높으면 위층이 들어간다.
+/// 모서리 기둥, 옥상 테두리와 기계실, 입구 차양.
+fn tower_parts(b: &Building, meshes: &Meshes) -> Vec<Part> {
+    use terrive_render::Material;
+    let (w, d, h) = (b.footprint.width(), b.footprint.depth(), b.height);
+    let color = TOWER_COLORS[b.color as usize % TOWER_COLORS.len()];
+    let trim = [color[0] * 0.8, color[1] * 0.8, color[2] * 0.8];
+    let mut parts = Vec::new();
+    let setback = h > 40.0;
+    let base_h = if setback {
+        (h * 0.62 / 3.6).round() * 3.6
+    } else {
+        h
+    };
+    parts.push(
+        part(
+            meshes.cube,
+            Vec3::Y * (base_h / 2.0),
+            Vec3::new(w, base_h, d),
+            color,
+            false,
+        )
+        .material(Material::Facade),
+    );
+    let (tw, td) = if setback {
+        let (w2, d2) = (w * 0.72, d * 0.72);
+        parts.push(
+            part(
+                meshes.cube,
+                Vec3::Y * (base_h + (h - base_h) / 2.0),
+                Vec3::new(w2, h - base_h, d2),
+                color,
+                false,
+            )
+            .material(Material::Facade),
+        );
+        parts.push(
+            part(
+                meshes.cube,
+                Vec3::Y * (base_h + 0.2),
+                Vec3::new(w + 0.4, 0.4, d + 0.4),
+                trim,
+                false,
+            )
+            .material(Material::Concrete),
+        );
+        (w2, d2)
+    } else {
+        (w, d)
+    };
+    // 모서리 기둥 (아래 몸통)
+    for (sx, sz) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        parts.push(
+            part(
+                meshes.cube,
+                Vec3::new(sx * w / 2.0, base_h / 2.0, sz * d / 2.0),
+                Vec3::new(0.7, base_h, 0.7),
+                trim,
+                false,
+            )
+            .material(Material::Concrete),
+        );
+    }
+    // 옥상 테두리와 기계실
+    parts.push(
+        part(
+            meshes.cube,
+            Vec3::Y * (h + 0.3),
+            Vec3::new(tw + 0.3, 0.6, td + 0.3),
+            trim,
+            false,
+        )
+        .material(Material::Concrete),
+    );
+    parts.push(
+        part(
+            meshes.cube,
+            Vec3::new(tw * 0.1, h + 1.6, -td * 0.1),
+            Vec3::new(tw * 0.4, 2.6, td * 0.35),
+            [0.62, 0.63, 0.65],
+            false,
+        )
+        .material(Material::Concrete),
+    );
+    // 입구 차양과 문 앞 받침
+    let s = b.door_side;
+    let door_x = b.door_x - b.footprint.center().x;
+    parts.push(
+        part(
+            meshes.cube,
+            Vec3::new(door_x, 3.3, s * (d / 2.0 + 1.3)),
+            Vec3::new(6.5, 0.3, 2.6),
+            trim,
+            false,
+        )
+        .material(Material::Concrete),
+    );
+    parts.push(
+        part(
+            meshes.cube,
+            Vec3::new(door_x, 1.25, s * (d / 2.0 + 0.05)),
+            Vec3::new(3.2, 2.5, 0.12),
+            [0.10, 0.12, 0.15],
+            false,
+        )
+        .lit_at_night(NightLight::Window),
+    );
+    parts
+}
+
+/// 멀리서 보는 집·가게: 벽 상자와 지붕만
+fn far_building_parts(
+    b: &Building,
+    meshes: &Meshes,
+    kit: Option<&crate::models::Kit>,
+) -> Vec<Part> {
+    let (w, d, h) = (b.footprint.width(), b.footprint.depth(), b.height);
+    let wall = WALLS[b.color as usize % WALLS.len()];
+    let roof = ROOFS[b.color as usize % ROOFS.len()];
+    let mut parts = vec![
+        part(
+            meshes.cube,
+            Vec3::Y * (h / 2.0),
+            Vec3::new(w, h, d),
+            wall,
+            false,
+        )
+        .material(wall_material(b)),
+    ];
+    let rise = (d * 0.36).clamp(2.0, 3.0);
+    if let Some(kit) = kit {
+        let colors = crate::models::KitColors {
+            wall,
+            roof,
+            accent: roof,
+        };
+        kit.place(
+            "gable_roof",
+            Mat4::from_translation(Vec3::Y * h) * Mat4::from_scale(Vec3::new(w, rise, d)),
+            colors,
+            &mut parts,
+        );
+    }
+    parts
+}
+
 fn kit_building_parts(b: &Building, meshes: &Meshes, kit: &crate::models::Kit) -> Vec<Part> {
+    if b.kind == BuildingKind::Tower {
+        return tower_parts(b, meshes);
+    }
     let (w, d, h) = (b.footprint.width(), b.footprint.depth(), b.height);
     let wall = WALLS[b.color as usize % WALLS.len()];
     let roof = ROOFS[b.color as usize % ROOFS.len()];
@@ -764,7 +1077,7 @@ fn kit_building_parts(b: &Building, meshes: &Meshes, kit: &crate::models::Kit) -
     };
 
     match b.kind {
-        BuildingKind::Office => {
+        BuildingKind::Office | BuildingKind::Tower => {
             // 옥상: 난간 띠와 실외기
             parts.push(part(
                 meshes.cube,
@@ -912,6 +1225,9 @@ fn kit_building_parts(b: &Building, meshes: &Meshes, kit: &crate::models::Kit) -
 }
 
 fn building_parts(b: &Building, meshes: &Meshes) -> Vec<Part> {
+    if b.kind == BuildingKind::Tower {
+        return tower_parts(b, meshes);
+    }
     let (w, d, h) = (b.footprint.width(), b.footprint.depth(), b.height);
     let wall = WALLS[b.color as usize % WALLS.len()];
     let roof = ROOFS[b.color as usize % ROOFS.len()];
@@ -929,7 +1245,7 @@ fn building_parts(b: &Building, meshes: &Meshes) -> Vec<Part> {
 
     // 지붕: 회사는 평평한 옥상, 집과 가게는 네모뿔 지붕
     match b.kind {
-        BuildingKind::Office => {
+        BuildingKind::Office | BuildingKind::Tower => {
             parts.push(part(
                 meshes.cube,
                 Vec3::Y * (h + 0.25),

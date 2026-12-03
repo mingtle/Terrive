@@ -12,7 +12,10 @@ use terrive_core::ecs::World;
 use terrive_math::Vec3;
 use terrive_render::{Draw, Overlay, Renderer, Scene};
 use terrive_shared::components::{InZone, Motion, Pose, Transform};
-use terrive_shared::map::{OFFICE, OUTDOOR, WorldMap, ZoneId};
+use terrive_shared::home::DecorPiece;
+use terrive_shared::items;
+use terrive_shared::map::{OFFICE, OUTDOOR, WorldMap, ZoneId, is_home};
+use terrive_shared::weather::{Weather, WeatherNow};
 
 use crate::actions::{ActionState, Window};
 use crate::camera::OrbitCamera;
@@ -21,7 +24,7 @@ use crate::components::{
     BUBBLE_SECS, CharacterLook, ChatBubble, DisplayName, LocalPlayer, WalkAnim,
 };
 use crate::net::WalletView;
-use crate::{FONT, Meshes, environment, hud, is_indoor, scenery, systems};
+use crate::{FONT, Meshes, environment, hud, is_indoor, scenery, systems, weather};
 
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 720;
@@ -34,9 +37,26 @@ struct Shot {
     yaw: f32,
     pitch: f32,
     distance: f32,
+    /// 날씨를 정해서 찍는다 (None이면 맑음)
+    weather: Option<Weather>,
 }
 
-const SHOTS: [Shot; 9] = [
+/// 집 장면에 쓰는 집 구역
+const SAMPLE_HOME: ZoneId = terrive_shared::map::HOME_BASE + 1;
+
+/// 집 장면에 놓을 가구: (물건, x, z, 방향)
+const SAMPLE_DECOR: [(u16, f32, f32, f32); 8] = [
+    (items::RUG, 0.0, 0.5, 0.0),
+    (items::SOFA, 0.0, -1.5, 0.0),
+    (items::TABLE, 0.0, 1.0, 0.0),
+    (items::BED, -4.5, -3.25, 0.0),
+    (items::BOOKSHELF, 3.0, -4.75, 0.0),
+    (items::LAMP, 2.0, -2.25, 0.0),
+    (items::POTTED_PLANT, 5.25, -4.25, 0.0),
+    (items::CHAIR, 1.25, 1.0, -PI / 2.0),
+];
+
+const SHOTS: [Shot; 12] = [
     Shot {
         name: "1_morning_town",
         zone: OUTDOOR,
@@ -45,6 +65,7 @@ const SHOTS: [Shot; 9] = [
         yaw: 0.35,
         pitch: 0.28,
         distance: 24.0,
+        weather: None,
     },
     Shot {
         name: "2_noon_plaza",
@@ -54,6 +75,7 @@ const SHOTS: [Shot; 9] = [
         yaw: -0.6,
         pitch: 0.42,
         distance: 13.0,
+        weather: None,
     },
     Shot {
         name: "3_sunset_street",
@@ -63,6 +85,7 @@ const SHOTS: [Shot; 9] = [
         yaw: -1.9,
         pitch: 0.22,
         distance: 16.0,
+        weather: None,
     },
     Shot {
         name: "4_night_town",
@@ -72,6 +95,7 @@ const SHOTS: [Shot; 9] = [
         yaw: 0.6,
         pitch: 0.4,
         distance: 26.0,
+        weather: None,
     },
     Shot {
         name: "5_town_overview",
@@ -81,6 +105,7 @@ const SHOTS: [Shot; 9] = [
         yaw: 0.3,
         pitch: 1.05,
         distance: 62.0,
+        weather: None,
     },
     Shot {
         name: "6_office",
@@ -90,6 +115,7 @@ const SHOTS: [Shot; 9] = [
         yaw: 0.0,
         pitch: 0.9,
         distance: 21.0,
+        weather: None,
     },
     Shot {
         name: "7_office_desks",
@@ -99,6 +125,7 @@ const SHOTS: [Shot; 9] = [
         yaw: 0.55,
         pitch: 0.48,
         distance: 9.0,
+        weather: None,
     },
     Shot {
         name: "9_meeting",
@@ -108,6 +135,7 @@ const SHOTS: [Shot; 9] = [
         yaw: 2.6,
         pitch: 0.55,
         distance: 7.0,
+        weather: None,
     },
     Shot {
         name: "8_emotes",
@@ -117,6 +145,37 @@ const SHOTS: [Shot; 9] = [
         yaw: 0.25,
         pitch: 0.25,
         distance: 7.5,
+        weather: None,
+    },
+    Shot {
+        name: "10_rain",
+        zone: OUTDOOR,
+        hour: 16.0,
+        focus: (0.0, -10.0),
+        yaw: 0.35,
+        pitch: 0.28,
+        distance: 22.0,
+        weather: Some(Weather::Rain),
+    },
+    Shot {
+        name: "11_snow",
+        zone: OUTDOOR,
+        hour: 11.0,
+        focus: (0.0, -4.0),
+        yaw: -0.5,
+        pitch: 0.35,
+        distance: 18.0,
+        weather: Some(Weather::Snow),
+    },
+    Shot {
+        name: "12_home",
+        zone: SAMPLE_HOME,
+        hour: 20.0,
+        focus: (0.0, 0.0),
+        yaw: 0.5,
+        pitch: 0.85,
+        distance: 15.0,
+        weather: None,
     },
 ];
 
@@ -232,7 +291,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // 사무실 장면에서는 카페 창이 열린 모습
     let cafe = map.shops.iter().position(|s| s.zone == OFFICE).unwrap_or(0) as u16;
     let shop_open = ActionState {
-        prompt: Some("1~3 사기 · F 닫기"),
+        prompt: Some("숫자 키로 사기 · F 닫기"),
         window: Window::Shop(cafe),
         notice: Some(("커피를 샀어요 (-150코인)".into(), 2.0)),
         ..Default::default()
@@ -264,11 +323,24 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let decor: Vec<DecorPiece> = SAMPLE_DECOR
+        .iter()
+        .enumerate()
+        .map(|(i, &(item, x, z, yaw))| DecorPiece {
+            id: i as u32 + 1,
+            item,
+            x,
+            z,
+            yaw,
+        })
+        .collect();
+    scenery::spawn_decor(&mut world, SAMPLE_HOME, &decor, &meshes);
+
     let mut draws: Vec<Draw> = Vec::new();
     let mut overlay = Overlay::default();
     for shot in &SHOTS {
         // 화면 정보의 "나": 바깥에서는 민트, 사무실에서는 회의 자리의 보리
-        let me = if shot.zone == OUTDOOR {
+        let me = if shot.zone == OUTDOOR || is_home(shot.zone) {
             people[0]
         } else {
             people[12]
@@ -277,7 +349,18 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             world.remove::<LocalPlayer>(p);
         }
         world.insert(me, LocalPlayer);
+        // 집 장면: 민트가 잠깐 자기 집 탁자 옆에 서 있다
+        let saved = (
+            *world.get::<Transform>(me).expect("인물"),
+            *world.get::<InZone>(me).expect("인물"),
+        );
+        if is_home(shot.zone) {
+            world.insert(me, Transform::at(Vec3::new(1.6, 0.0, 2.4)).with_yaw(-2.4));
+            world.insert(me, InZone(shot.zone));
+        }
         systems::collect_draws(&world, shot.zone, &mut draws);
+        world.insert(me, saved.0);
+        world.insert(me, saved.1);
         let mut clock = WorldClock::new(shot.hour, 0.0);
         clock.set(0, shot.hour * 3600.0);
         let mut camera = OrbitCamera::new();
@@ -286,13 +369,28 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         camera.distance = shot.distance;
         camera.follow(Vec3::new(shot.focus.0, 0.0, shot.focus.1), 100.0);
 
+        let kind = shot.weather.unwrap_or(Weather::Clear);
+        let now = WeatherNow {
+            kind,
+            clouds: if kind == Weather::Clear { 0.0 } else { 1.0 },
+            rain: if kind == Weather::Rain { 1.0 } else { 0.0 },
+            snow: if kind == Weather::Snow { 1.0 } else { 0.0 },
+        };
         let lighting = if is_indoor(&map, shot.zone) {
             environment::indoor_lighting()
         } else {
-            environment::lighting(&clock)
+            let mut l = environment::lighting(&clock);
+            weather::apply(&mut l, &now);
+            weather::particles(&now, camera.camera().target, 3.7, &meshes, &mut draws);
+            l
         };
         let status = hud::Status {
-            place: map.zone(shot.zone).map_or("", |z| z.name),
+            place: if is_home(shot.zone) {
+                "민트님의 집"
+            } else {
+                map.zone(shot.zone).map_or("", |z| z.name)
+            },
+            weather: kind.name(),
             day: 0,
             hour: shot.hour,
             work: hud::work_line(&work, shot.hour),

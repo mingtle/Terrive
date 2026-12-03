@@ -7,7 +7,8 @@ use postgres::{Client, NoTls};
 use terrive_math::Vec3;
 
 use crate::{
-    Account, CharacterRecord, Result, Store, TokenHash, WalletRecord, WorkDayRecord, WorldRecord,
+    Account, CharacterRecord, DecorRecord, Result, Store, TokenHash, WalletRecord, WorkDayRecord,
+    WorldRecord,
 };
 
 /// 순서대로 한 번씩 적용되는 스키마 변경. 이미 배포된 항목은 고치지 말고 뒤에 추가한다.
@@ -57,6 +58,16 @@ const MIGRATIONS: &[&str] = &[
         worked_seconds  INT NOT NULL DEFAULT 0,
         earned          BIGINT NOT NULL DEFAULT 0,
         PRIMARY KEY (account_id, day)
+    );",
+    // 5: 집에 놓인 가구 (집 안 좌표)
+    "CREATE TABLE home_decor (
+        account_id  BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        piece_id    INT NOT NULL,
+        item        INT NOT NULL,
+        x           REAL NOT NULL,
+        z           REAL NOT NULL,
+        yaw         REAL NOT NULL,
+        PRIMARY KEY (account_id, piece_id)
     );",
 ];
 
@@ -198,12 +209,29 @@ impl Store for PostgresStore {
                 worked_seconds: r.get::<_, i32>(3).max(0) as u32,
                 earned: r.get(4),
             });
+        let home = self
+            .client
+            .query(
+                "SELECT piece_id, item, x, z, yaw FROM home_decor
+                 WHERE account_id = $1 ORDER BY piece_id",
+                &[&id],
+            )?
+            .iter()
+            .map(|r| DecorRecord {
+                id: r.get::<_, i32>(0).max(0) as u32,
+                item: r.get::<_, i32>(1).clamp(0, u16::MAX as i32) as u16,
+                x: r.get(2),
+                z: r.get(3),
+                yaw: r.get(4),
+            })
+            .collect();
         Ok(Account {
             id: id as u64,
             name,
             character,
             wallet,
             last_work_day,
+            home,
         })
     }
 
@@ -242,6 +270,28 @@ impl Store for PostgresStore {
                     &id,
                     &(*item as i32),
                     &(*count).min(i32::MAX as u32).cast_signed(),
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn save_home(&mut self, account: u64, pieces: &[DecorRecord]) -> Result<()> {
+        let id = account as i64;
+        let mut tx = self.client.transaction()?;
+        tx.execute("DELETE FROM home_decor WHERE account_id = $1", &[&id])?;
+        for p in pieces {
+            tx.execute(
+                "INSERT INTO home_decor (account_id, piece_id, item, x, z, yaw)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[
+                    &id,
+                    &(p.id.min(i32::MAX as u32) as i32),
+                    &(p.item as i32),
+                    &p.x,
+                    &p.z,
+                    &p.yaw,
                 ],
             )?;
         }

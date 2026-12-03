@@ -21,6 +21,7 @@ use terrive_math::Vec3;
 use terrive_net::{MAX_PACKET, Reader, Writer};
 
 use crate::components::{Action, MoveInput, Pose};
+use crate::home::{DecorPiece, MAX_DECOR};
 use crate::items::{ItemId, MAX_SLOTS};
 use crate::work::WorkDay;
 
@@ -75,10 +76,26 @@ pub enum ClientMsg {
         shop: u16,
         item: ItemId,
     },
-    /// 가방의 물건 하나 쓰기
+    /// 가방의 물건 하나 쓰기 (집에서 가구를 쓰면 놓는다)
     UseItem {
         request: u32,
         item: ItemId,
+    },
+    /// 집 입구에서 집에 들어가기. host가 없으면 내 집, 있으면 그 사람(엔티티)의 집
+    EnterHome {
+        request: u32,
+        host: Option<u64>,
+    },
+    /// 집 출구에서 나가기
+    LeaveHome {
+        request: u32,
+    },
+    /// 지금 집에 있는 이웃 목록을 달라
+    ListHomes,
+    /// 내 집에 놓인 가구를 가방에 집어넣기
+    PickUp {
+        request: u32,
+        piece: u32,
     },
 }
 
@@ -171,6 +188,16 @@ pub enum ServerMsg {
     Work {
         today: WorkDay,
         working: bool,
+    },
+    /// 지금 자기 집에 있는 이웃: (엔티티, 이름)
+    Homes {
+        entries: Vec<(u64, String)>,
+    },
+    /// 이 집 구역에 놓인 가구 전체와 집주인 이름
+    Decor {
+        zone: u16,
+        owner: String,
+        pieces: Vec<DecorPiece>,
     },
 }
 
@@ -284,6 +311,22 @@ impl ClientMsg {
                 w.u32(*request).u16(*item);
                 w
             }
+            ClientMsg::EnterHome { request, host } => {
+                let mut w = header(8);
+                w.u32(*request).bool(host.is_some()).u64(host.unwrap_or(0));
+                w
+            }
+            ClientMsg::LeaveHome { request } => {
+                let mut w = header(9);
+                w.u32(*request);
+                w
+            }
+            ClientMsg::ListHomes => header(10),
+            ClientMsg::PickUp { request, piece } => {
+                let mut w = header(11);
+                w.u32(*request).u32(*piece);
+                w
+            }
             ClientMsg::WhoIs { ids } => {
                 debug_assert!(ids.len() <= MAX_WHOIS);
                 let mut w = header(5);
@@ -355,6 +398,21 @@ impl ClientMsg {
             7 => ClientMsg::UseItem {
                 request: r.u32()?,
                 item: r.u16()?,
+            },
+            8 => {
+                let request = r.u32()?;
+                let has_host = r.bool()?;
+                let host = r.u64()?;
+                ClientMsg::EnterHome {
+                    request,
+                    host: has_host.then_some(host),
+                }
+            }
+            9 => ClientMsg::LeaveHome { request: r.u32()? },
+            10 => ClientMsg::ListHomes,
+            11 => ClientMsg::PickUp {
+                request: r.u32()?,
+                piece: r.u32()?,
             },
             _ => return None,
         };
@@ -439,6 +497,28 @@ impl ServerMsg {
                     .u32(today.worked_seconds)
                     .u64(today.earned as u64)
                     .bool(*working);
+                w
+            }
+            ServerMsg::Homes { entries } => {
+                debug_assert!(entries.len() <= MAX_WHOIS);
+                let mut w = header(9);
+                w.u8(entries.len() as u8);
+                for (id, name) in entries {
+                    w.u64(*id).string(name);
+                }
+                w
+            }
+            ServerMsg::Decor {
+                zone,
+                owner,
+                pieces,
+            } => {
+                debug_assert!(pieces.len() <= MAX_DECOR);
+                let mut w = header(10);
+                w.u16(*zone).string(owner).u8(pieces.len() as u8);
+                for p in pieces {
+                    w.u32(p.id).u16(p.item).f32(p.x).f32(p.z).f32(p.yaw);
+                }
                 w
             }
         };
@@ -528,6 +608,40 @@ impl ServerMsg {
                         earned: r.u64()? as i64,
                     },
                     working: r.bool()?,
+                }
+            }
+            9 => {
+                let count = r.u8()? as usize;
+                if count > MAX_WHOIS {
+                    return None;
+                }
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    entries.push((r.u64()?, r.string()?));
+                }
+                ServerMsg::Homes { entries }
+            }
+            10 => {
+                let zone = r.u16()?;
+                let owner = r.string()?;
+                let count = r.u8()? as usize;
+                if count > MAX_DECOR {
+                    return None;
+                }
+                let mut pieces = Vec::with_capacity(count);
+                for _ in 0..count {
+                    pieces.push(DecorPiece {
+                        id: r.u32()?,
+                        item: r.u16()?,
+                        x: r.f32()?,
+                        z: r.f32()?,
+                        yaw: r.f32()?,
+                    });
+                }
+                ServerMsg::Decor {
+                    zone,
+                    owner,
+                    pieces,
                 }
             }
             _ => return None,
@@ -627,6 +741,20 @@ mod tests {
                 request: 10,
                 item: 1,
             },
+            ClientMsg::EnterHome {
+                request: 11,
+                host: Some(77),
+            },
+            ClientMsg::EnterHome {
+                request: 12,
+                host: None,
+            },
+            ClientMsg::LeaveHome { request: 13 },
+            ClientMsg::ListHomes,
+            ClientMsg::PickUp {
+                request: 14,
+                piece: 3,
+            },
         ] {
             assert_eq!(ClientMsg::decode(&m.encode()), Some(m));
         }
@@ -675,6 +803,20 @@ mod tests {
                     earned: 120,
                 },
                 working: true,
+            },
+            ServerMsg::Homes {
+                entries: vec![(9, "모카".into())],
+            },
+            ServerMsg::Decor {
+                zone: 1042,
+                owner: "민트".into(),
+                pieces: vec![DecorPiece {
+                    id: 1,
+                    item: 11,
+                    x: 1.25,
+                    z: -2.0,
+                    yaw: 1.5,
+                }],
             },
         ] {
             assert_eq!(ServerMsg::decode(&m.encode()), Some(m));
@@ -752,6 +894,26 @@ mod tests {
             .map(|i| (i, "가".repeat(MAX_NAME_CHARS)))
             .collect();
         assert!(ServerMsg::Names { entries }.encode().len() <= MAX_PACKET);
+    }
+
+    #[test]
+    fn full_home_fits() {
+        let pieces = (0..MAX_DECOR as u32)
+            .map(|id| DecorPiece {
+                id,
+                item: 1,
+                x: 0.0,
+                z: 0.0,
+                yaw: 0.0,
+            })
+            .collect();
+        let bytes = ServerMsg::Decor {
+            zone: 1000,
+            owner: "가".repeat(MAX_NAME_CHARS),
+            pieces,
+        }
+        .encode();
+        assert!(bytes.len() <= MAX_PACKET, "{}", bytes.len());
     }
 
     #[test]

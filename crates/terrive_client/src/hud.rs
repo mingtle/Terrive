@@ -27,6 +27,8 @@ const MINE: Rgba = [1.0, 0.92, 0.45, 1.0];
 /// 왼쪽 위 상태 표시에 들어갈 내용
 pub struct Status<'a> {
     pub place: &'a str,
+    /// 날씨 이름 (맑음·흐림·비·눈)
+    pub weather: &'a str,
     pub day: u64,
     pub hour: f64,
     /// 근무 상태 (오프라인이면 None)
@@ -169,11 +171,12 @@ pub fn build(
     // 왼쪽 위: 장소, 시각, 접속 상태
     let minutes = ((status.hour.fract()) * 60.0) as u32;
     let mut line = format!(
-        "{}  ·  {}일차 {:02}:{:02}\n{}",
+        "{}  ·  {}일차 {:02}:{:02}  ·  {}\n{}",
         status.place,
         status.day + 1,
         status.hour as u32,
         minutes,
+        status.weather,
         status.network
     );
     let mut lines = 2.0;
@@ -251,6 +254,21 @@ pub fn build(
                 .collect();
             (shop.name.to_string(), rows)
         }),
+        Window::Homes => {
+            let mut rows = vec!["1. 내 집".to_string()];
+            let neighbors = &world.resource::<crate::home::HomeView>().neighbors;
+            rows.extend(
+                neighbors
+                    .iter()
+                    .take(8)
+                    .enumerate()
+                    .map(|(n, (_, name))| format!("{}. {name}님의 집", n + 2)),
+            );
+            if neighbors.is_empty() {
+                rows.push("(지금 집에 있는 이웃이 없어요)".into());
+            }
+            Some(("집".to_string(), rows))
+        }
         Window::Bag => {
             let rows: Vec<String> = if wallet.items.is_empty() {
                 vec!["비어 있어요".into()]

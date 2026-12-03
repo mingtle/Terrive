@@ -32,6 +32,18 @@ pub struct Account {
     pub wallet: Option<WalletRecord>,
     /// 가장 최근 근무 기록 (없으면 None)
     pub last_work_day: Option<WorkDayRecord>,
+    /// 집에 놓은 가구
+    pub home: Vec<DecorRecord>,
+}
+
+/// 집에 놓인 가구 하나 (집 안 좌표)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecorRecord {
+    pub id: u32,
+    pub item: u16,
+    pub x: f32,
+    pub z: f32,
+    pub yaw: f32,
 }
 
 /// 하루 근무 기록
@@ -76,6 +88,8 @@ pub trait Store: Send {
     fn save_character(&mut self, account: u64, character: &CharacterRecord) -> Result<()>;
     /// 지갑과 가방 전체를 한 번에 (원자적으로) 바꾼다
     fn save_wallet(&mut self, account: u64, wallet: &WalletRecord) -> Result<()>;
+    /// 집에 놓인 가구 전체를 한 번에 (원자적으로) 바꾼다
+    fn save_home(&mut self, account: u64, pieces: &[DecorRecord]) -> Result<()>;
     /// 그날의 근무 기록을 저장한다 (같은 날이면 덮어쓴다)
     fn save_work_day(&mut self, account: u64, work: &WorkDayRecord) -> Result<()>;
     fn load_world(&mut self) -> Result<Option<WorldRecord>>;
@@ -184,6 +198,33 @@ pub(crate) fn check_store_contract(store: &mut dyn Store) {
         Some(tuesday),
         "가장 최근 날"
     );
+
+    assert!(store.login(&token, "").unwrap().home.is_empty());
+    let sofa = DecorRecord {
+        id: 1,
+        item: 11,
+        x: 1.25,
+        z: -2.5,
+        yaw: 1.5,
+    };
+    let lamp = DecorRecord {
+        id: 2,
+        item: 9,
+        x: -3.0,
+        z: 0.5,
+        yaw: 0.0,
+    };
+    store.save_home(a.id, &[sofa, lamp]).unwrap();
+    let mut home = store.login(&token, "").unwrap().home;
+    home.sort_by_key(|d| d.id);
+    assert_eq!(home, vec![sofa, lamp]);
+    store.save_home(a.id, &[lamp]).unwrap();
+    assert_eq!(
+        store.login(&token, "").unwrap().home,
+        vec![lamp],
+        "치운 가구는 지워진다"
+    );
+    assert!(store.login(&other, "").unwrap().home.is_empty());
 
     let w = WorldRecord {
         day: 3,

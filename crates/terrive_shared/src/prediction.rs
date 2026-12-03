@@ -129,6 +129,9 @@ mod tests {
             furniture: Vec::new(),
             seats: Vec::new(),
             shops: Vec::new(),
+            house_entrances: Vec::new(),
+            home_exit: Vec3::ZERO,
+            home_arrival: Vec3::ZERO,
         }
     }
 

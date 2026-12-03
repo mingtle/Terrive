@@ -4,7 +4,7 @@ use terrive_core::ecs::World;
 use terrive_platform::Key;
 use terrive_render::Draw;
 use terrive_shared::components::{InZone, Motion, MoveInput, Pose, Transform};
-use terrive_shared::map::{OUTDOOR, ZoneId};
+use terrive_shared::map::{HOME, OUTDOOR, ZoneId, is_home};
 
 use crate::Meshes;
 use crate::camera::OrbitCamera;
@@ -87,10 +87,15 @@ pub fn current_zone(world: &World) -> ZoneId {
         .unwrap_or(OUTDOOR)
 }
 
+/// `zone`에 있는 사람에게 `entity_zone`의 것이 보이는지. 집 안에서는 공용 방 모양(HOME 틀)도 보인다.
+pub fn visible_in(entity_zone: ZoneId, zone: ZoneId) -> bool {
+    entity_zone == zone || (is_home(zone) && entity_zone == HOME)
+}
+
 /// 월드 → 렌더러에 넘길 그리기 목록. `zone` 구역에 있는 것만 그린다.
 pub fn collect_draws(world: &World, zone: ZoneId, out: &mut Vec<Draw>) {
     out.clear();
-    let here = |e| world.get::<InZone>(e).copied().unwrap_or_default().0 == zone;
+    let here = |e| visible_in(world.get::<InZone>(e).copied().unwrap_or_default().0, zone);
     for (e, t, model) in world.query2::<Transform, Model>() {
         if !here(e) {
             continue;

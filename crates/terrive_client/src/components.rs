@@ -103,3 +103,7 @@ pub struct ChatBubble {
 
 /// 말풍선이 떠 있는 시간
 pub const BUBBLE_SECS: f32 = 6.0;
+
+/// 집에 놓인 가구 (그 집 안에서의 번호)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decor(pub u32);

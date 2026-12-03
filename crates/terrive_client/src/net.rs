@@ -250,6 +250,22 @@ pub fn net_receive(world: &mut World, dt: f32) {
                     view.working = working;
                     view.known = true;
                 }
+                ServerMsg::Homes { entries } => {
+                    world.resource_mut::<crate::home::HomeView>().neighbors = entries
+                        .into_iter()
+                        .map(|(id, name)| (id, clean_text(&name, MAX_NAME_CHARS)))
+                        .collect();
+                }
+                ServerMsg::Decor {
+                    zone,
+                    owner,
+                    pieces,
+                } => crate::home::apply_decor(
+                    world,
+                    zone,
+                    clean_text(&owner, MAX_NAME_CHARS),
+                    pieces,
+                ),
                 ServerMsg::Notice { text } => {
                     if let Some(actions) = world.try_resource_mut::<ActionState>() {
                         actions.notify(text);

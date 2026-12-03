@@ -14,6 +14,28 @@ use crate::worldgen::{self, Prop};
 pub type ZoneId = u16;
 pub const OUTDOOR: ZoneId = 0;
 pub const OFFICE: ZoneId = 1;
+/// 집 실내 틀. 실제 집은 사람마다 따로 있고(HOME_BASE부터), 모두 이 틀을 쓴다.
+pub const HOME: ZoneId = 2;
+/// 사람마다 있는 집 구역 번호의 시작
+pub const HOME_BASE: ZoneId = 1000;
+
+/// 이 구역이 누군가의 집인지
+pub fn is_home(zone: ZoneId) -> bool {
+    zone >= HOME_BASE
+}
+
+/// 계정 번호 → 그 사람 집의 구역 번호
+pub fn home_zone_of(account: u64) -> ZoneId {
+    HOME_BASE + (account % (ZoneId::MAX - HOME_BASE) as u64) as ZoneId
+}
+
+/// 화면·충돌에 쓰는 틀 구역 (집이면 HOME, 아니면 그대로)
+pub fn template_of(zone: ZoneId) -> ZoneId {
+    if is_home(zone) { HOME } else { zone }
+}
+
+/// 집 입구(주택 문 앞)와 집 안 출구에서 이 거리 안이면 드나들 수 있다
+pub const HOME_DOOR_REACH: f32 = 2.5;
 
 /// 서버·클라이언트가 공유하는 지도 (변하지 않으므로 Arc로 나눠 쓴다)
 pub type SharedMap = Arc<WorldMap>;
@@ -165,6 +187,12 @@ pub enum FurnitureKind {
     MeetingTable,
     Counter,
     Sofa,
+    // 집 꾸미기용
+    Table,
+    Rug,
+    Lamp,
+    Bookshelf,
+    Bed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -180,7 +208,7 @@ pub struct Furniture {
 
 impl Furniture {
     fn blocks(&self) -> bool {
-        !matches!(self.kind, FurnitureKind::Chair)
+        !matches!(self.kind, FurnitureKind::Chair | FurnitureKind::Rug)
     }
 }
 
@@ -238,6 +266,12 @@ pub struct WorldMap {
     pub furniture: Vec<Furniture>,
     pub seats: Vec<Seat>,
     pub shops: Vec<Shop>,
+    /// 집 입구: 주택 문 앞 (바깥)
+    pub house_entrances: Vec<Vec3>,
+    /// 집 안에서 나가는 곳 (HOME 틀 좌표)
+    pub home_exit: Vec3,
+    /// 집에 들어오면 서는 곳 (HOME 틀 좌표)
+    pub home_arrival: Vec3,
 }
 
 pub fn horizontal_distance(a: Vec3, b: Vec3) -> f32 {
@@ -252,7 +286,10 @@ fn rotate_local(origin: Vec3, yaw: f32, x: f32, z: f32) -> Vec3 {
 }
 
 fn shops_of(buildings: &[Building], furniture: &[Furniture]) -> Vec<Shop> {
-    use crate::items::{COFFEE, COOKIE, FLOWERS, POTTED_PLANT, SANDWICH};
+    use crate::items::{
+        BED, BOOKSHELF, CHAIR, COFFEE, COOKIE, FLOWERS, LAMP, POTTED_PLANT, RUG, SANDWICH, SOFA,
+        TABLE,
+    };
     let mut shops = Vec::new();
     // 사무실 계산대: 카페 (계산대 앞 남쪽에 선다)
     for f in furniture
@@ -266,13 +303,23 @@ fn shops_of(buildings: &[Building], furniture: &[Furniture]) -> Vec<Shop> {
             stock: &[(COFFEE, 150), (SANDWICH, 300), (COOKIE, 80)],
         });
     }
-    // 마을 가게 건물: 문 앞에서 파는 꽃집
+    // 마을 가게 건물: 문 앞에서 파는 생활용품점 (꽃, 가구)
     for b in buildings.iter().filter(|b| b.kind == BuildingKind::Shop) {
         shops.push(Shop {
             zone: OUTDOOR,
-            name: "꽃집",
+            name: "생활용품점",
             position: Vec3::new(b.door_x, 0.0, b.door_z() + b.door_side * 1.2),
-            stock: &[(FLOWERS, 200), (POTTED_PLANT, 500)],
+            stock: &[
+                (FLOWERS, 200),
+                (POTTED_PLANT, 500),
+                (CHAIR, 300),
+                (TABLE, 600),
+                (RUG, 400),
+                (LAMP, 350),
+                (BOOKSHELF, 800),
+                (SOFA, 1200),
+                (BED, 1500),
+            ],
         });
     }
     shops
@@ -307,6 +354,10 @@ fn seats_of(furniture: &[Furniture]) -> Vec<Seat> {
     seats
 }
 
+/// 집 실내 크기 (원점 기준 ±)
+pub const HOME_HALF_X: f32 = 6.0;
+pub const HOME_HALF_Z: f32 = 5.0;
+
 /// 실내 벽 높이 (위에서 내려다보기 좋게 낮게 자른 벽)
 pub const INTERIOR_WALL_HEIGHT: f32 = 1.1;
 /// 문 트리거의 폭과 깊이
@@ -316,8 +367,29 @@ const DOOR_DEPTH: f32 = 0.8;
 const DOOR_EXIT_DISTANCE: f32 = 2.5;
 
 impl WorldMap {
+    /// 구역 정의. 사람마다 있는 집은 HOME 틀을 돌려준다.
     pub fn zone(&self, id: ZoneId) -> Option<&ZoneDef> {
+        let id = template_of(id);
         self.zones.iter().find(|z| z.id == id)
+    }
+
+    /// 이 위치에서 가장 가까운 집 입구 (바깥, 닿는 거리 안)
+    pub fn nearest_house_entrance(&self, zone: ZoneId, position: Vec3) -> Option<usize> {
+        if zone != OUTDOOR {
+            return None;
+        }
+        self.house_entrances
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, horizontal_distance(*p, position)))
+            .filter(|(_, d)| *d <= HOME_DOOR_REACH)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
+    /// 집 안 출구 가까이인지
+    pub fn near_home_exit(&self, zone: ZoneId, position: Vec3) -> bool {
+        is_home(zone) && horizontal_distance(self.home_exit, position) <= HOME_DOOR_REACH
     }
 
     pub fn seat(&self, index: u16) -> Option<&Seat> {
@@ -399,7 +471,7 @@ impl WorldMap {
                 door_x: -19.0,
                 color: 3,
                 interior: None,
-                sign: Some("꽃집"),
+                sign: Some("생활용품점"),
             },
             Building {
                 kind: BuildingKind::House,
@@ -476,14 +548,24 @@ impl WorldMap {
 
         let seats = seats_of(&furniture);
         let shops = shops_of(&buildings, &furniture);
+        let house_entrances = buildings
+            .iter()
+            .filter(|b| b.kind == BuildingKind::House)
+            .map(|b| Vec3::new(b.door_x, 0.0, b.door_z() + b.door_side * 1.3))
+            .collect();
+        let mut home = ZoneDef::empty(HOME, ZoneKind::Indoor, HOME_HALF_X, HOME_HALF_Z);
+        home.name = "집";
         Self {
-            zones: vec![outdoor, office],
+            zones: vec![outdoor, office, home],
             props,
             buildings,
             roads,
             furniture,
             seats,
             shops,
+            house_entrances,
+            home_exit: Vec3::new(0.0, 0.0, HOME_HALF_Z - 0.8),
+            home_arrival: Vec3::new(0.0, 0.0, HOME_HALF_Z - 2.2),
         }
     }
 

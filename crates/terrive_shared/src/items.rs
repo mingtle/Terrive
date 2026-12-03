@@ -1,5 +1,7 @@
 //! 물건과 돈. 서버가 판정하고 저장하며, 클라이언트는 이름·설명을 보여줄 때 같은 목록을 쓴다.
 
+use crate::map::FurnitureKind;
+
 /// 물건 종류 번호 (저장소·네트워크에 이 번호로 오간다. 한 번 정한 번호는 바꾸지 않는다)
 pub type ItemId = u16;
 
@@ -8,6 +10,20 @@ pub struct ItemDef {
     pub name: &'static str,
     /// 썼을 때 보여 줄 말
     pub use_text: &'static str,
+    /// 집에 놓을 수 있는 가구라면 그 모양
+    pub furniture: Option<Placeable>,
+}
+
+/// 집에 놓는 가구의 모양과 바닥 크기
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placeable {
+    pub kind: FurnitureKind,
+    pub width: f32,
+    pub depth: f32,
+}
+
+const fn place(kind: FurnitureKind, width: f32, depth: f32) -> Option<Placeable> {
+    Some(Placeable { kind, width, depth })
 }
 
 pub const COFFEE: ItemId = 1;
@@ -15,32 +31,89 @@ pub const SANDWICH: ItemId = 2;
 pub const COOKIE: ItemId = 3;
 pub const FLOWERS: ItemId = 4;
 pub const POTTED_PLANT: ItemId = 5;
+pub const CHAIR: ItemId = 6;
+pub const TABLE: ItemId = 7;
+pub const RUG: ItemId = 8;
+pub const LAMP: ItemId = 9;
+pub const BOOKSHELF: ItemId = 10;
+pub const SOFA: ItemId = 11;
+pub const BED: ItemId = 12;
+
+/// 가구를 쓰면 보여 줄 말 (집 밖에서)
+const PLACE_AT_HOME: &str = "가구는 내 집에서 쓰면 놓을 수 있어요";
 
 pub const ITEMS: &[ItemDef] = &[
     ItemDef {
         id: COFFEE,
         name: "커피",
         use_text: "따뜻한 커피를 마셨어요. 정신이 번쩍!",
+        furniture: None,
     },
     ItemDef {
         id: SANDWICH,
         name: "샌드위치",
         use_text: "샌드위치를 먹었어요. 든든해요!",
+        furniture: None,
     },
     ItemDef {
         id: COOKIE,
         name: "쿠키",
         use_text: "바삭한 쿠키를 먹었어요.",
+        furniture: None,
     },
     ItemDef {
         id: FLOWERS,
         name: "꽃다발",
         use_text: "꽃향기를 맡았어요. 기분이 좋아져요.",
+        furniture: None,
     },
     ItemDef {
         id: POTTED_PLANT,
         name: "작은 화분",
-        use_text: "화분에 물을 줬어요.",
+        use_text: PLACE_AT_HOME,
+        furniture: place(FurnitureKind::Plant, 0.7, 0.7),
+    },
+    ItemDef {
+        id: CHAIR,
+        name: "의자",
+        use_text: PLACE_AT_HOME,
+        furniture: place(FurnitureKind::Chair, 0.6, 0.6),
+    },
+    ItemDef {
+        id: TABLE,
+        name: "탁자",
+        use_text: PLACE_AT_HOME,
+        furniture: place(FurnitureKind::Table, 1.4, 0.9),
+    },
+    ItemDef {
+        id: RUG,
+        name: "러그",
+        use_text: PLACE_AT_HOME,
+        furniture: place(FurnitureKind::Rug, 2.4, 1.6),
+    },
+    ItemDef {
+        id: LAMP,
+        name: "스탠드 조명",
+        use_text: PLACE_AT_HOME,
+        furniture: place(FurnitureKind::Lamp, 0.5, 0.5),
+    },
+    ItemDef {
+        id: BOOKSHELF,
+        name: "책장",
+        use_text: PLACE_AT_HOME,
+        furniture: place(FurnitureKind::Bookshelf, 1.2, 0.4),
+    },
+    ItemDef {
+        id: SOFA,
+        name: "소파",
+        use_text: PLACE_AT_HOME,
+        furniture: place(FurnitureKind::Sofa, 2.2, 0.9),
+    },
+    ItemDef {
+        id: BED,
+        name: "침대",
+        use_text: PLACE_AT_HOME,
+        furniture: place(FurnitureKind::Bed, 1.4, 2.1),
     },
 ];
 

@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    Account, CharacterRecord, Result, Store, TokenHash, WalletRecord, WorkDayRecord, WorldRecord,
+    Account, CharacterRecord, DecorRecord, Result, Store, TokenHash, WalletRecord, WorkDayRecord,
+    WorldRecord,
 };
 
 #[derive(Default)]
@@ -14,6 +15,7 @@ struct Inner {
     characters: HashMap<u64, CharacterRecord>,
     wallets: HashMap<u64, WalletRecord>,
     work_days: HashMap<(u64, u64), WorkDayRecord>,
+    homes: HashMap<u64, Vec<DecorRecord>>,
     world: Option<WorldRecord>,
     next_id: u64,
 }
@@ -61,6 +63,7 @@ impl Store for MemoryStore {
                 .filter(|((a, _), _)| *a == id)
                 .max_by_key(|((_, day), _)| *day)
                 .map(|(_, w)| *w),
+            home: inner.homes.get(&id).cloned().unwrap_or_default(),
         })
     }
 
@@ -71,6 +74,11 @@ impl Store for MemoryStore {
 
     fn save_wallet(&mut self, account: u64, wallet: &WalletRecord) -> Result<()> {
         self.inner().wallets.insert(account, wallet.clone());
+        Ok(())
+    }
+
+    fn save_home(&mut self, account: u64, pieces: &[DecorRecord]) -> Result<()> {
+        self.inner().homes.insert(account, pieces.to_vec());
         Ok(())
     }
 

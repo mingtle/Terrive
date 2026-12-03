@@ -4,6 +4,7 @@ mod character;
 mod chat;
 mod components;
 mod environment;
+mod home;
 mod hud;
 mod identity;
 mod input;
@@ -12,6 +13,7 @@ mod net;
 mod scenery;
 mod screenshot;
 mod systems;
+mod weather;
 
 use terrive_core::WorldClock;
 use terrive_core::ecs::{Schedule, World};
@@ -30,7 +32,7 @@ use net::{NetClient, NetState};
 
 /// T를 누르고 있으면 시간이 이만큼 빨리 흐른다 (오프라인일 때만)
 const FAST_TIME: f64 = 40.0;
-const CONTROLS: &str = "WASD 이동 · Shift 달리기 · Space 점프 · 우클릭 드래그 시점 · Enter 채팅 · 1 손 흔들기 · 2 박수 · 3 춤 · F 앉기/가게 · I 가방";
+const CONTROLS: &str = "WASD 이동 · Shift 달리기 · Space 점프 · 우클릭 드래그 시점 · Enter 채팅 · 1 손 흔들기 · 2 박수 · 3 춤 · F 앉기/가게/집 · I 가방";
 
 /// 한글 글꼴 (Noto Sans KR, SIL OFL 1.1 — assets/fonts/OFL.txt)
 pub const FONT: &[u8] = include_bytes!("../../../assets/fonts/NotoSansKR-VF.ttf");
@@ -127,6 +129,7 @@ impl Client {
         world.insert_resource(actions::ActionState::default());
         world.insert_resource(net::WalletView::default());
         world.insert_resource(hud::WorkView::default());
+        world.insert_resource(home::HomeView::default());
         world.insert_resource(OrbitCamera::new());
 
         if options.offline {
@@ -201,19 +204,37 @@ impl Client {
         };
         let zone = systems::current_zone(&self.world);
         systems::collect_draws(&self.world, zone, &mut self.draws);
-        let lighting = if is_indoor(self.world.resource::<SharedMap>(), zone) {
+        let clock = self.world.resource::<WorldClock>();
+        let now = terrive_shared::weather::weather_at(clock.day(), clock.hour());
+        let indoor = is_indoor(self.world.resource::<SharedMap>(), zone);
+        let camera = self.world.resource::<OrbitCamera>().camera();
+        let lighting = if indoor {
             environment::indoor_lighting()
         } else {
-            environment::lighting(self.world.resource::<WorldClock>())
+            let mut l = environment::lighting(clock);
+            weather::apply(&mut l, &now);
+            let seconds =
+                (clock.day() as f64 * 24.0 + clock.hour()) * 3600.0 / terrive_shared::TIME_SCALE;
+            weather::particles(
+                &now,
+                camera.target,
+                seconds,
+                self.world.resource::<Meshes>(),
+                &mut self.draws,
+            );
+            l
         };
         let network = self.network_status();
-        let clock = self.world.resource::<WorldClock>();
-        let status = hud::Status {
-            place: self
-                .world
+        let place = home::place_name(&self.world, zone).unwrap_or_else(|| {
+            self.world
                 .resource::<SharedMap>()
                 .zone(zone)
-                .map_or("", |z| z.name),
+                .map_or("", |z| z.name)
+                .to_string()
+        });
+        let status = hud::Status {
+            place: &place,
+            weather: now.kind.name(),
             day: clock.day(),
             hour: clock.hour(),
             work: if self.online() {
@@ -235,7 +256,7 @@ impl Client {
             &mut self.overlay,
         );
         let scene = Scene {
-            camera: self.world.resource::<OrbitCamera>().camera(),
+            camera,
             lighting,
             draws: &self.draws,
             overlay: &self.overlay,
@@ -269,11 +290,13 @@ impl Client {
 
     fn update_title(&mut self) {
         let zone = systems::current_zone(&self.world);
-        let place = self
-            .world
-            .resource::<SharedMap>()
-            .zone(zone)
-            .map_or("", |z| z.name);
+        let place = home::place_name(&self.world, zone).unwrap_or_else(|| {
+            self.world
+                .resource::<SharedMap>()
+                .zone(zone)
+                .map_or("", |z| z.name)
+                .to_string()
+        });
         let title = format!("Terrive — {place}");
         if title != self.title {
             if let Some(win) = &self.window {

@@ -1,5 +1,7 @@
 //! 서버 게임 상태: 접속 관리, 입력 반영, 시뮬레이션, 스냅샷 전송, 저장.
 
+mod home;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::Instant;
@@ -10,9 +12,10 @@ use terrive_core::sha256::sha256;
 use terrive_math::Vec3;
 use terrive_net::Endpoint;
 use terrive_shared::components::{Action, InZone, Motion, MoveInput, Mover, Transform};
+use terrive_shared::home::DecorPiece;
 use terrive_shared::items::{self, Inventory, ItemId, format_coins, object_particle};
 use terrive_shared::map::{
-    OUTDOOR, SHOP_REACH, SharedMap, WorldMap, ZoneKind, horizontal_distance,
+    OUTDOOR, SHOP_REACH, SharedMap, WorldMap, ZoneKind, home_zone_of, horizontal_distance, is_home,
 };
 use terrive_shared::movement::movement_system;
 use terrive_shared::protocol::{
@@ -76,6 +79,8 @@ struct Client {
     in_office: bool,
     /// 지금 일하는 중인지
     working: bool,
+    /// 집에서 나가면 돌아갈 곳 (들어온 집 입구)
+    return_to: Vec3,
 }
 
 /// 한 번 더 보낼 말
@@ -101,6 +106,10 @@ pub struct Server {
     tick: u32,
     next_chat_id: u32,
     chat_echoes: Vec<ChatEcho>,
+    /// 계정별 집에 놓인 가구 (접속한 적 있는 사람의 것을 기억한다)
+    homes: HashMap<u64, Vec<DecorPiece>>,
+    /// 집주인 이름 (집에 손님만 남아 있을 때도 보여 주려고)
+    home_owner_names: HashMap<u64, String>,
 }
 
 impl Server {
@@ -145,6 +154,8 @@ impl Server {
             tick: 0,
             next_chat_id: 1,
             chat_echoes: Vec::new(),
+            homes: HashMap::new(),
+            home_owner_names: HashMap::new(),
         }
     }
 
@@ -204,6 +215,10 @@ impl Server {
                 item,
             } => self.on_buy(from, request, shop, item),
             ClientMsg::UseItem { request, item } => self.on_use(from, request, item),
+            ClientMsg::EnterHome { request, host } => self.on_enter_home(from, request, host),
+            ClientMsg::LeaveHome { request } => self.on_leave_home(from, request),
+            ClientMsg::ListHomes => self.on_list_homes(from),
+            ClientMsg::PickUp { request, piece } => self.on_pickup(from, request, piece),
         }
     }
 
@@ -285,6 +300,9 @@ impl Server {
         let Some(def) = items::item(item) else {
             return;
         };
+        if self.try_place(from, item) {
+            return;
+        }
         let Some(c) = self.clients.get_mut(&from) else {
             return;
         };
@@ -502,6 +520,15 @@ impl Server {
         let map = self.world.resource::<SharedMap>().clone();
         let (record, is_new) = match account.character {
             // 지도가 바뀌어 없어진 구역이면 바깥 시작 지점으로
+            // 남의 집에서 나갔으면 바깥 집 입구에서 시작
+            Some(c) if is_home(c.zone) && c.zone != home_zone_of(id) => (
+                CharacterRecord {
+                    zone: OUTDOOR,
+                    position: map.house_entrances.first().copied().unwrap_or(Vec3::ZERO),
+                    ..c
+                },
+                false,
+            ),
             Some(c) if map.zone(c.zone).is_none() => (
                 CharacterRecord {
                     zone: OUTDOOR,
@@ -576,6 +603,25 @@ impl Server {
             "[server] 접속: 계정 {id} {name} ({addr}){}",
             if is_new { " · 새 캐릭터" } else { "" }
         );
+        // 집 가구: 처음 들어온 사람이면 저장소에서 읽은 것을 정리해서 기억한다
+        self.homes.entry(id).or_insert_with(|| {
+            let mut pieces: Vec<DecorPiece> = account
+                .home
+                .iter()
+                .filter(|d| items::item(d.item).is_some_and(|i| i.furniture.is_some()))
+                .take(terrive_shared::home::MAX_DECOR)
+                .map(|d| DecorPiece {
+                    id: d.id,
+                    item: d.item,
+                    x: d.x,
+                    z: d.z,
+                    yaw: d.yaw,
+                })
+                .collect();
+            pieces.dedup_by_key(|p| p.id);
+            pieces
+        });
+        self.home_owner_names.insert(id, name.clone());
         let client = Client {
             id,
             entity,
@@ -593,6 +639,7 @@ impl Server {
             work,
             in_office: false,
             working: false,
+            return_to: map.house_entrances.first().copied().unwrap_or(Vec3::ZERO),
         };
         let welcome = welcome(&client);
         self.clients.insert(addr, client);
@@ -676,6 +723,7 @@ impl Server {
                 self.send(*addr, &wallet_msg(c));
                 self.send(*addr, &work_msg(c));
             }
+            self.resend_decor();
         }
 
         // 말 한 번 더 보내기
@@ -1600,6 +1648,167 @@ mod tests {
         assert!(day.clock_out.is_some());
         assert_eq!(day.earned, 20);
         assert_eq!(saved.wallet.unwrap().coins, items::START_COINS + 20);
+    }
+
+    #[test]
+    fn homes_decorating_and_visiting_neighbors() {
+        let store = MemoryStore::new();
+        let (mut server, server_addr) = new_server(&store);
+        let mut a = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut b = Endpoint::bind("127.0.0.1:0").unwrap();
+        let (pa, account_a) = join(&mut server, server_addr, &mut a, 7);
+        let (pb, _) = join(&mut server, server_addr, &mut b, 8);
+        let map = server.world.resource::<SharedMap>().clone();
+        let entrance = map.house_entrances[0];
+        let zone_of = |s: &Server, p| s.world.get::<InZone>(p).unwrap().0;
+        let send = |ep: &mut Endpoint, msg: ClientMsg| ep.send(server_addr, &msg.encode());
+
+        // 입구에서 멀면 못 들어간다
+        server
+            .world
+            .insert(pa, Transform::at(Vec3::new(50.0, 0.0, 50.0)));
+        send(
+            &mut a,
+            ClientMsg::EnterHome {
+                request: 1,
+                host: None,
+            },
+        );
+        deliver(&mut server);
+        assert_eq!(zone_of(&server, pa), OUTDOOR);
+
+        // 입구에서 내 집으로
+        server.world.insert(pa, Transform::at(entrance));
+        send(
+            &mut a,
+            ClientMsg::EnterHome {
+                request: 2,
+                host: None,
+            },
+        );
+        deliver(&mut server);
+        assert_eq!(zone_of(&server, pa), home_zone_of(account_a));
+        let msgs = drain(&mut a);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, ServerMsg::Decor { pieces, .. } if pieces.is_empty()))
+        );
+
+        // 가방의 소파를 쓰면 앞에 놓인다
+        server
+            .clients
+            .values_mut()
+            .find(|c| c.id == account_a)
+            .unwrap()
+            .wallet
+            .add(items::SOFA, 1);
+        send(
+            &mut a,
+            ClientMsg::UseItem {
+                request: 3,
+                item: items::SOFA,
+            },
+        );
+        deliver(&mut server);
+        let pieces = server.homes[&account_a].clone();
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].item, items::SOFA);
+        let msgs = drain(&mut a);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, ServerMsg::Decor { pieces, .. } if pieces.len() == 1))
+        );
+        assert_eq!(
+            server
+                .clients
+                .values()
+                .find(|c| c.id == account_a)
+                .unwrap()
+                .wallet
+                .count(items::SOFA),
+            0
+        );
+
+        // 이웃 목록에 내가 보이고, 이웃이 놀러 온다
+        server.world.insert(pb, Transform::at(entrance));
+        send(&mut b, ClientMsg::ListHomes);
+        let msgs = pump(&mut server, &mut b);
+        assert!(
+            matches!(&msgs[0], ServerMsg::Homes { entries } if entries == &vec![(pa.to_bits(), "테스터".to_string())])
+        );
+        send(
+            &mut b,
+            ClientMsg::EnterHome {
+                request: 1,
+                host: Some(pa.to_bits()),
+            },
+        );
+        deliver(&mut server);
+        assert_eq!(zone_of(&server, pb), home_zone_of(account_a));
+        let msgs = drain(&mut b);
+        assert!(msgs.iter().any(|m| matches!(m, ServerMsg::Decor { pieces, owner, .. } if pieces.len() == 1 && owner == "테스터")));
+
+        // 손님은 가구를 집어넣을 수 없다
+        send(
+            &mut b,
+            ClientMsg::PickUp {
+                request: 2,
+                piece: pieces[0].id,
+            },
+        );
+        deliver(&mut server);
+        assert_eq!(server.homes[&account_a].len(), 1);
+
+        // 주인은 가까이에서 집어넣는다
+        server.world.insert(pa, Transform::at(pieces[0].position()));
+        send(
+            &mut a,
+            ClientMsg::PickUp {
+                request: 4,
+                piece: pieces[0].id,
+            },
+        );
+        deliver(&mut server);
+        assert!(server.homes[&account_a].is_empty());
+
+        // 다시 놓고, 문 앞에서 나가면 들어온 입구로
+        send(
+            &mut a,
+            ClientMsg::UseItem {
+                request: 5,
+                item: items::SOFA,
+            },
+        );
+        deliver(&mut server);
+        server.world.insert(pa, Transform::at(map.home_exit));
+        send(&mut a, ClientMsg::LeaveHome { request: 6 });
+        deliver(&mut server);
+        assert_eq!(zone_of(&server, pa), OUTDOOR);
+        assert!(horizontal_distance(position(&server, pa), entrance) < 0.01);
+
+        // 주인이 집에 없으면 놀러 갈 수 없다
+        server.world.insert(pb, InZone(OUTDOOR));
+        server.world.insert(pb, Transform::at(entrance));
+        send(
+            &mut b,
+            ClientMsg::EnterHome {
+                request: 3,
+                host: Some(pa.to_bits()),
+            },
+        );
+        deliver(&mut server);
+        assert_eq!(zone_of(&server, pb), OUTDOOR);
+        assert!(
+            notices(&drain(&mut b))
+                .iter()
+                .any(|t| t.contains("집에 없어요"))
+        );
+
+        // 놓은 가구는 저장된다
+        drop(server);
+        let saved = store.clone().login(&sha256(&[7; TOKEN_LEN]), "").unwrap();
+        assert_eq!(saved.home.len(), 1);
+        assert_eq!(saved.home[0].item, items::SOFA);
     }
 
     #[test]

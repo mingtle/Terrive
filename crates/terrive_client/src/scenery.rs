@@ -8,8 +8,8 @@ use terrive_math::{Mat4, Vec3};
 use terrive_render::{MeshId, Rgb};
 use terrive_shared::components::{InZone, Transform};
 use terrive_shared::map::{
-    Building, BuildingKind, Furniture, FurnitureKind, INTERIOR_WALL_HEIGHT, OUTDOOR, WorldMap,
-    ZoneKind,
+    Building, BuildingKind, Furniture, FurnitureKind, HOME, INTERIOR_WALL_HEIGHT, OFFICE, OUTDOOR,
+    WorldMap, ZoneId, ZoneKind,
 };
 use terrive_shared::worldgen::{Prop, PropKind};
 
@@ -63,6 +63,19 @@ const CHAIRS: [Rgb; 3] = [[0.30, 0.55, 0.90], [0.95, 0.55, 0.35], [0.40, 0.75, 0
 const POT: Rgb = [0.80, 0.45, 0.30];
 const SOFA: Rgb = [0.55, 0.45, 0.80];
 const COUNTER: Rgb = [0.60, 0.42, 0.30];
+const HOME_FLOOR: Rgb = [0.80, 0.62, 0.44];
+const HOME_WALL: Rgb = [1.00, 0.93, 0.84];
+const WOOD: Rgb = [0.62, 0.42, 0.26];
+const RUG: Rgb = [0.92, 0.55, 0.50];
+const LAMP_SHADE: Rgb = [1.00, 0.92, 0.62];
+const BOOKS: [Rgb; 4] = [
+    [0.85, 0.35, 0.35],
+    [0.35, 0.55, 0.85],
+    [0.95, 0.80, 0.35],
+    [0.45, 0.70, 0.45],
+];
+const BEDDING: Rgb = [0.65, 0.80, 0.98];
+const PILLOW: Rgb = [1.0, 1.0, 1.0];
 
 fn part(mesh: MeshId, pos: Vec3, scale: Vec3, color: Rgb, outline: bool) -> Part {
     Part {
@@ -75,6 +88,39 @@ fn part(mesh: MeshId, pos: Vec3, scale: Vec3, color: Rgb, outline: bool) -> Part
 
 fn spawn_model(world: &mut World, zone: u16, transform: Transform, parts: Vec<Part>) {
     world.spawn_with((transform, Model { parts }, InZone(zone)));
+}
+
+/// 집에 놓인 가구들을 엔티티로 만든다 (Decor 표시가 붙는다)
+pub fn spawn_decor(
+    world: &mut World,
+    zone: ZoneId,
+    pieces: &[terrive_shared::home::DecorPiece],
+    meshes: &Meshes,
+) -> Vec<terrive_core::ecs::Entity> {
+    let mut out = Vec::new();
+    for p in pieces {
+        let Some(shape) = terrive_shared::items::item(p.item).and_then(|d| d.furniture) else {
+            continue;
+        };
+        let f = Furniture {
+            zone,
+            kind: shape.kind,
+            position: p.position(),
+            yaw: p.yaw,
+            width: shape.width,
+            depth: shape.depth,
+        };
+        let transform = Transform::at(f.position).with_yaw(f.yaw);
+        out.push(world.spawn_with((
+            transform,
+            Model {
+                parts: furniture_parts(&f, meshes),
+            },
+            InZone(zone),
+            crate::components::Decor(p.id),
+        )));
+    }
+    out
 }
 
 pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
@@ -114,13 +160,13 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
         );
     }
 
-    // 실내: 바닥, 낮은 벽, 가구
+    // 실내: 바닥, 낮은 벽, 가구. 집(HOME 틀)은 사람마다 따로지만 방 모양은 하나만 만든다.
     for zone in map.zones.iter().filter(|z| z.kind == ZoneKind::Indoor) {
         spawn_model(
             world,
             zone.id,
             Transform::default(),
-            room_parts(zone.half_x, zone.half_z, meshes),
+            room_parts(zone.id, zone.half_x, zone.half_z, meshes),
         );
     }
     for f in &map.furniture {
@@ -286,36 +332,33 @@ fn building_parts(b: &Building, meshes: &Meshes) -> Vec<Part> {
 }
 
 /// 실내 바닥과 위에서 들여다볼 수 있게 낮게 자른 벽. 남쪽 벽 가운데에 출입문 자리.
-fn room_parts(hx: f32, hz: f32, meshes: &Meshes) -> Vec<Part> {
+fn room_parts(zone: ZoneId, hx: f32, hz: f32, meshes: &Meshes) -> Vec<Part> {
     let t = 0.3;
     let wh = INTERIOR_WALL_HEIGHT;
     let gap = 1.3;
-    let mut parts = vec![
-        part(
-            meshes.quad,
-            Vec3::Y * 0.01,
-            Vec3::new(hx * 2.0, 1.0, hz * 2.0),
-            FLOOR,
-            false,
-        ),
+    let home = zone == HOME;
+    let mut parts = vec![part(
+        meshes.quad,
+        Vec3::Y * 0.01,
+        Vec3::new(hx * 2.0, 1.0, hz * 2.0),
+        if home { HOME_FLOOR } else { FLOOR },
+        false,
+    )];
+    if zone == OFFICE {
         // 책상 구역 카펫
-        part(
-            meshes.quad,
-            Vec3::new(-6.25, 0.02, -0.5),
-            Vec3::new(6.5, 1.0, 8.5),
-            CARPET,
-            false,
-        ),
-        part(
-            meshes.quad,
-            Vec3::new(6.25, 0.02, -0.5),
-            Vec3::new(6.5, 1.0, 8.5),
-            CARPET,
-            false,
-        ),
-    ];
+        for x in [-6.25, 6.25] {
+            parts.push(part(
+                meshes.quad,
+                Vec3::new(x, 0.02, -0.5),
+                Vec3::new(6.5, 1.0, 8.5),
+                CARPET,
+                false,
+            ));
+        }
+    }
+    let wall_color = if home { HOME_WALL } else { INNER_WALL };
     let mut wall = |pos: Vec3, size: Vec3| {
-        parts.push(part(meshes.cube, pos, size, INNER_WALL, true));
+        parts.push(part(meshes.cube, pos, size, wall_color, true));
     };
     wall(
         Vec3::new(0.0, wh / 2.0, -hz - t / 2.0),
@@ -348,7 +391,7 @@ fn room_parts(hx: f32, hz: f32, meshes: &Meshes) -> Vec<Part> {
 }
 
 /// 가구 모양. 좌표는 가구 중심 기준 (가구의 yaw로 함께 돈다).
-fn furniture_parts(f: &Furniture, meshes: &Meshes) -> Vec<Part> {
+pub fn furniture_parts(f: &Furniture, meshes: &Meshes) -> Vec<Part> {
     let (w, d) = (f.width, f.depth);
     let c = |pos: Vec3, size: Vec3, color: Rgb| part(meshes.cube, pos, size, color, true);
     let pick = ((f.position.x * 7.0 + f.position.z * 3.0).abs() as usize) % CHAIRS.len();
@@ -421,6 +464,89 @@ fn furniture_parts(f: &Furniture, meshes: &Meshes) -> Vec<Part> {
                 Vec3::new(w / 2.0 - 0.12, 0.4, 0.0),
                 Vec3::new(0.24, 0.4, d),
                 SOFA,
+            ),
+        ],
+        FurnitureKind::Table => vec![
+            c(Vec3::Y * 0.72, Vec3::new(w, 0.07, d), WOOD),
+            c(
+                Vec3::new(-w / 2.0 + 0.08, 0.35, -d / 2.0 + 0.08),
+                Vec3::new(0.07, 0.7, 0.07),
+                WOOD,
+            ),
+            c(
+                Vec3::new(w / 2.0 - 0.08, 0.35, -d / 2.0 + 0.08),
+                Vec3::new(0.07, 0.7, 0.07),
+                WOOD,
+            ),
+            c(
+                Vec3::new(-w / 2.0 + 0.08, 0.35, d / 2.0 - 0.08),
+                Vec3::new(0.07, 0.7, 0.07),
+                WOOD,
+            ),
+            c(
+                Vec3::new(w / 2.0 - 0.08, 0.35, d / 2.0 - 0.08),
+                Vec3::new(0.07, 0.7, 0.07),
+                WOOD,
+            ),
+        ],
+        FurnitureKind::Rug => vec![
+            part(
+                meshes.quad,
+                Vec3::Y * 0.025,
+                Vec3::new(w, 1.0, d),
+                RUG,
+                false,
+            ),
+            part(
+                meshes.quad,
+                Vec3::Y * 0.03,
+                Vec3::new(w * 0.7, 1.0, d * 0.6),
+                PILLOW,
+                false,
+            ),
+        ],
+        FurnitureKind::Lamp => vec![
+            c(Vec3::Y * 0.04, Vec3::new(0.35, 0.08, 0.35), WOOD),
+            c(Vec3::Y * 0.65, Vec3::new(0.05, 1.2, 0.05), DESK_LEG),
+            part(
+                meshes.cone,
+                Vec3::Y * 1.35,
+                Vec3::new(0.55, 0.4, 0.55),
+                LAMP_SHADE,
+                true,
+            ),
+        ],
+        FurnitureKind::Bookshelf => {
+            let mut v = vec![c(Vec3::Y * 0.9, Vec3::new(w, 1.8, d), WOOD)];
+            for (row, y) in [0.35f32, 0.95, 1.5].into_iter().enumerate() {
+                for i in 0..4 {
+                    v.push(part(
+                        meshes.cube,
+                        Vec3::new(-w / 2.0 + 0.2 + i as f32 * 0.26, y, d / 2.0 + 0.01),
+                        Vec3::new(0.2, 0.4, 0.05),
+                        BOOKS[(i + row) % BOOKS.len()],
+                        false,
+                    ));
+                }
+            }
+            v
+        }
+        FurnitureKind::Bed => vec![
+            c(Vec3::Y * 0.2, Vec3::new(w, 0.4, d), WOOD),
+            c(
+                Vec3::new(0.0, 0.48, 0.1),
+                Vec3::new(w - 0.1, 0.16, d - 0.4),
+                BEDDING,
+            ),
+            c(
+                Vec3::new(0.0, 0.5, -d / 2.0 + 0.3),
+                Vec3::new(w * 0.7, 0.14, 0.35),
+                PILLOW,
+            ),
+            c(
+                Vec3::new(0.0, 0.65, -d / 2.0 + 0.04),
+                Vec3::new(w, 0.9, 0.08),
+                WOOD,
             ),
         ],
         FurnitureKind::Plant => vec![

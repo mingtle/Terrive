@@ -206,6 +206,9 @@ mod tests {
                 yaw: 1.5,
             }],
             shops: Vec::new(),
+            house_entrances: Vec::new(),
+            home_exit: Vec3::ZERO,
+            home_arrival: Vec3::ZERO,
         })
     }
 

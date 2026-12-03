@@ -73,6 +73,7 @@ fn visit(
             if *vertices > MAX_VERTICES {
                 return Err("모델이 너무 큼".into());
             }
+            let has_split = reader.read_normals().is_none();
             let normals = reader
                 .read_normals()
                 .map(|n| n.map(|n| Vec3::new(n[0], n[1], n[2])).collect());
@@ -84,7 +85,14 @@ fn visit(
             let c = mat.pbr_metallic_roughness().base_color_factor();
             out.push(ModelPart {
                 name: name.clone(),
-                mesh: MeshData::from_triangles(positions, normals, indices)?,
+                mesh: {
+                    let mesh = MeshData::from_triangles(positions, normals, indices)?;
+                    // 정점 색: 법선이 없어 정점을 면마다 나눈 경우는 색을 쓰지 않는다
+                    match reader.read_colors(0) {
+                        Some(c) if !has_split => mesh.with_colors(c.into_rgb_f32().collect())?,
+                        _ => mesh,
+                    }
+                },
                 color: [c[0], c[1], c[2]],
                 material: mat.name().unwrap_or("").to_string(),
                 transform,

@@ -57,6 +57,10 @@ cargo run --release -p terrive_client -- --offline --bench 10   # 성능 측정 
 
 ## 캐릭터와 모션
 
+- 마을 사람: Kenney Mini Characters(CC0) 12명을 Blender 스크립트(`tools/blender/kenney_characters.py`)로 바꿔 쓴다.
+  생김새에 따라 사람마다 한 명을 고르고, 관절 자리는 부위 모양에서 계산해 같은 모션 시스템으로 움직인다.
+  색은 정점 색으로 구웠고(렌더러가 정점 색을 지원), 피부는 빛이 스미는 재질, 머리는 결과 윤기를 받는다.
+
 - 캐릭터는 2.5등신 오리지널 디자인(큰 둥근 머리, 비니 모자, 볼터치)이다. Blender에서 부위마다 따로 만들고 물체 이름을
   `뼈__설명`으로 붙인다 (예: `forearm_l__hand_tint_skin`). 피부·옷·바지·모자 색은 사람마다 게임이 칠한다.
 - 뼈 11개(엉덩이, 가슴, 머리, 양팔·팔뚝, 양허벅지·정강이)의 관절 위치는 `crates/terrive_client/src/skeleton.rs`의
@@ -199,5 +203,5 @@ blender --background --factory-startup --python tools/blender/props.py -- assets
 ## 라이선스 원칙
 
 의존성은 MIT/Apache-2.0/BSD/Zlib 등 허용적 라이선스만 쓴다 (`deny.toml`, CI에서 검사).
-에셋은 직접 제작하거나 CC0만 사용한다 (재질 텍스처: Poly Haven CC0). 예외: 한글 글꼴 Noto Sans KR (SIL Open Font License 1.1,
+에셋은 직접 제작하거나 CC0만 사용한다 (재질 텍스처: Poly Haven CC0, 마을 사람: Kenney Mini Characters CC0). 예외: 한글 글꼴 Noto Sans KR (SIL Open Font License 1.1,
 `assets/fonts/OFL.txt`) — 게임과 함께 무료로 배포할 수 있고, 라이선스 문서를 함께 넣는다.

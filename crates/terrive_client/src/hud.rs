@@ -174,7 +174,17 @@ pub fn build(
         if !here(e) || name.0.is_empty() {
             continue;
         }
-        let head = t.position + Vec3::Y * HEAD_TOP;
+        // 이름표: 그 사람 모델의 머리 위
+        let top = world
+            .get::<crate::components::CharacterLook>(e)
+            .and_then(|look| {
+                world
+                    .try_resource::<crate::models::Models>()
+                    .and_then(|m| m.rig_for(look))
+                    .map(|r| r.height + 0.3)
+            })
+            .unwrap_or(HEAD_TOP);
+        let head = t.position + Vec3::Y * top;
         let mut tag = Text::new(
             name.0.clone(),
             Anchor::World {

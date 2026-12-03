@@ -36,6 +36,7 @@ struct VIn {
     @location(6) m3: vec4<f32>,
     @location(7) color: vec4<f32>,
     @location(8) surface: vec4<f32>,   // x: 바람에 흔들림, y: 물, w: 재질 번호
+    @location(9) vcolor: vec3<f32>,    // 정점 색 (물체 색에 곱함)
 };
 
 // 장면 색과 함께 법선(xyz)·카메라까지 거리(w)를 적는다 (후처리의 구석 그늘·햇살·흐림용)
@@ -195,7 +196,7 @@ fn vs_main(v: VIn) -> VOut {
     o.clip = g.view_proj * vec4<f32>(world, 1.0);
     o.world = world;
     o.normal = model_normal(model, v.normal);
-    o.color = v.color.rgb;
+    o.color = v.color.rgb * v.vcolor;
     o.glow = v.color.a;
     o.water = v.surface.y;
     o.material = v.surface.w;
@@ -428,7 +429,9 @@ fn fs_main(i: VOut) -> FOut {
     }
     if (i.material > 99.5 && i.material < 100.5) {
         // 피부: 볼과 코끝이 살짝 붉다 (빛을 받는 둥근 곳)
-        s.albedo *= vec3<f32>(0.95, 0.88, 0.84);
+        // 너무 붉거나 짙지 않게 살짝 맑게
+        let lum = dot(s.albedo, vec3<f32>(0.3, 0.55, 0.15));
+        s.albedo = mix(vec3<f32>(lum), s.albedo, 0.8) * 1.05;
     }
     if (blades) {
         // 뿌리 쪽은 잎에 가려 어둡고, 끝은 햇빛에 바랜다
@@ -462,7 +465,7 @@ fn fs_main(i: VOut) -> FOut {
     var c = (s.albedo * (1.0 - f) / 3.14159 * diffuse_ndl * 3.14159 + spec * ndl) * sun * shadow;
     if (skin) {
         let scatter = max(diffuse_ndl - ndl, 0.0);
-        c += s.albedo * vec3<f32>(1.0, 0.35, 0.25) * scatter * sun * 0.25 * shadow;
+        c += s.albedo * vec3<f32>(1.0, 0.5, 0.4) * scatter * sun * 0.15 * shadow;
     }
     // 잎: 해를 등지면 빛이 비쳐 보인다
     if (foliage) {

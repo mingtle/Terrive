@@ -61,6 +61,21 @@ const EYE_CENTER: Vec3 = Vec3::new(0.0, 1.41, 0.385);
 /// 모자 방울이 매달린 곳 (모델 좌표)
 const POMPOM_ROOT: Vec3 = Vec3::new(0.0, 1.9, -0.04);
 
+/// 생김새로 정하는 번호 (마을 사람 모델 고르기). 같은 생김새면 늘 같은 번호.
+pub fn look_index(look: &CharacterLook) -> u32 {
+    let mut h: u32 = 2166136261;
+    for v in look
+        .outfit
+        .iter()
+        .chain(&look.skin)
+        .chain(&look.hat)
+        .chain(&look.hair)
+    {
+        h = (h ^ v.to_bits()).wrapping_mul(16777619);
+    }
+    h ^ (h >> 15)
+}
+
 /// 사람마다 다른 0..1 값 (깜빡임·방울 흔들림이 다 같이 움직이지 않게)
 fn personal_seed(look: &CharacterLook) -> f32 {
     let v =
@@ -122,9 +137,10 @@ fn draw_rigged(
         phase: anim.phase,
         time: anim.clock,
         vertical: motion.vertical_speed,
+        hip_height: rig.pivots[Bone::Hips.index()].y,
     });
     let base = Mat4::from_translation(t.position) * Mat4::from_rotation_y(t.yaw);
-    let bones = body.part_matrices(base);
+    let bones = body.part_matrices_with(base, &rig.pivots);
     let pants = pants_color(look.outfit);
     let seed = personal_seed(look);
     // 손 흔들기·박수·춤 중에는 입을 벌리고 웃는다
@@ -173,10 +189,26 @@ fn draw_rigged(
 
     // 낚싯대: 두 손 사이에서 앞으로 비스듬히
     if blend.fish > 0.5 {
-        let local = body.part_matrices(Mat4::IDENTITY);
-        let grip = (local[Bone::ForearmL.index()].transform_point(HAND_L)
-            + local[Bone::ForearmR.index()].transform_point(HAND_R))
-            * 0.5;
+        let local = body.part_matrices_with(Mat4::IDENTITY, &rig.pivots);
+        // 손: 기본 모델은 정해진 자리, 마을 사람 모델은 팔 끝 (아래팔 관절에서 팔 길이 절반 아래)
+        let default = rig.pivots == skeleton::default_pivots();
+        let hand = |arm: Bone, fore: Bone, fixed: Vec3| {
+            if default {
+                fixed
+            } else {
+                let p = rig.pivots[fore.index()];
+                p - Vec3::Y * (rig.pivots[arm.index()].y - p.y)
+            }
+        };
+        let grip = (local[Bone::ForearmL.index()].transform_point(hand(
+            Bone::ArmL,
+            Bone::ForearmL,
+            HAND_L,
+        )) + local[Bone::ForearmR.index()].transform_point(hand(
+            Bone::ArmR,
+            Bone::ForearmR,
+            HAND_R,
+        ))) * 0.5;
         fishing_rod(t, base, grip, anim.clock, stance.bite, meshes, out);
     }
 }

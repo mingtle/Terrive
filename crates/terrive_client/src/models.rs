@@ -12,13 +12,64 @@ use terrive_render::{MeshData, Renderer, Rgb, Surface, load_glb};
 use terrive_shared::map::FurnitureKind;
 
 use crate::components::{NightLight, Part};
-use crate::skeleton::Bone;
+use crate::skeleton::{BONE_COUNT, Bone};
 use terrive_render::Material;
 
 const STREET_LAMP: &[u8] = include_bytes!("../../../assets/models/street_lamp.glb");
 const FISH_STALL: &[u8] = include_bytes!("../../../assets/models/fish_stall.glb");
 const SEED_STALL: &[u8] = include_bytes!("../../../assets/models/seed_stall.glb");
 const CHARACTER: &[u8] = include_bytes!("../../../assets/models/character.glb");
+/// 마을 사람들 (Kenney Mini Characters, CC0 → tools/blender/kenney_characters.py로 바꿈)
+const PEOPLE: [(&str, &[u8]); 12] = [
+    (
+        "female-a",
+        include_bytes!("../../../assets/models/people/female-a.glb"),
+    ),
+    (
+        "female-b",
+        include_bytes!("../../../assets/models/people/female-b.glb"),
+    ),
+    (
+        "female-c",
+        include_bytes!("../../../assets/models/people/female-c.glb"),
+    ),
+    (
+        "female-d",
+        include_bytes!("../../../assets/models/people/female-d.glb"),
+    ),
+    (
+        "female-e",
+        include_bytes!("../../../assets/models/people/female-e.glb"),
+    ),
+    (
+        "female-f",
+        include_bytes!("../../../assets/models/people/female-f.glb"),
+    ),
+    (
+        "male-a",
+        include_bytes!("../../../assets/models/people/male-a.glb"),
+    ),
+    (
+        "male-b",
+        include_bytes!("../../../assets/models/people/male-b.glb"),
+    ),
+    (
+        "male-c",
+        include_bytes!("../../../assets/models/people/male-c.glb"),
+    ),
+    (
+        "male-d",
+        include_bytes!("../../../assets/models/people/male-d.glb"),
+    ),
+    (
+        "male-e",
+        include_bytes!("../../../assets/models/people/male-e.glb"),
+    ),
+    (
+        "male-f",
+        include_bytes!("../../../assets/models/people/male-f.glb"),
+    ),
+];
 const BUILDING_KIT: &[u8] = include_bytes!("../../../assets/models/building_kit.glb");
 const GRASS_TUFT: &[u8] = include_bytes!("../../../assets/models/grass_tuft.glb");
 const BUSH: &[u8] = include_bytes!("../../../assets/models/bush.glb");
@@ -240,15 +291,78 @@ pub struct RigPart {
 }
 
 /// 뼈대가 있는 캐릭터 모델
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CharacterRig {
     pub parts: Vec<RigPart>,
+    /// 관절 위치 (모델 좌표, 서 있는 기본 자세)
+    pub pivots: [Vec3; BONE_COUNT],
+    /// 머리 꼭대기 높이 (이름표 자리)
+    pub height: f32,
+}
+
+impl Default for CharacterRig {
+    fn default() -> Self {
+        Self {
+            parts: Vec::new(),
+            pivots: crate::skeleton::default_pivots(),
+            height: 2.0,
+        }
+    }
+}
+
+impl CharacterRig {
+    /// 부위 모양으로 관절 자리를 정한다 (팔·다리가 한 덩어리인 모델용):
+    /// 몸통·머리는 아래 가운데, 팔은 위쪽 몸 가까이, 다리는 위 가운데. 아래팔·정강이는 팔다리 가운데.
+    fn fit_pivots(&mut self, bounds: &[(Bone, Vec3, Vec3)]) {
+        let span = |bone: Bone| {
+            bounds.iter().filter(|(b, ..)| *b == bone).fold(
+                None,
+                |acc: Option<(Vec3, Vec3)>, (_, lo, hi)| {
+                    Some(match acc {
+                        None => (*lo, *hi),
+                        Some((a, b)) => (
+                            Vec3::new(a.x.min(lo.x), a.y.min(lo.y), a.z.min(lo.z)),
+                            Vec3::new(b.x.max(hi.x), b.y.max(hi.y), b.z.max(hi.z)),
+                        ),
+                    })
+                },
+            )
+        };
+        let mid = |lo: Vec3, hi: Vec3| (lo + hi) * 0.5;
+        if let Some((lo, hi)) = span(Bone::Chest) {
+            let p = Vec3::new(0.0, lo.y + 0.02, mid(lo, hi).z);
+            self.pivots[Bone::Hips.index()] = p;
+            self.pivots[Bone::Chest.index()] = p + Vec3::Y * 0.05;
+        }
+        if let Some((lo, hi)) = span(Bone::Head) {
+            self.pivots[Bone::Head.index()] = Vec3::new(0.0, lo.y, mid(lo, hi).z);
+            self.height = hi.y;
+        }
+        for (arm, fore) in [(Bone::ArmL, Bone::ForearmL), (Bone::ArmR, Bone::ForearmR)] {
+            if let Some((lo, hi)) = span(arm) {
+                let c = mid(lo, hi);
+                let inner = if c.x > 0.0 { lo.x } else { hi.x };
+                let x = inner + (c.x - inner) * 0.6;
+                self.pivots[arm.index()] = Vec3::new(x, hi.y - (hi.x - lo.x) * 0.45, c.z);
+                self.pivots[fore.index()] = c;
+            }
+        }
+        for (thigh, shin) in [(Bone::ThighL, Bone::ShinL), (Bone::ThighR, Bone::ShinR)] {
+            if let Some((lo, hi)) = span(thigh) {
+                let c = mid(lo, hi);
+                self.pivots[thigh.index()] = Vec3::new(c.x, hi.y, c.z);
+                self.pivots[shin.index()] = c;
+            }
+        }
+    }
 }
 
 /// 불러온 모델들
 #[derive(Default, Clone)]
 pub struct Models {
     pub character: Option<CharacterRig>,
+    /// 마을 사람 모델 여럿 (사람마다 하나를 고른다)
+    pub people: Vec<CharacterRig>,
     pub building_kit: Kit,
     pub grass_tuft: Asset,
     pub bush: Asset,
@@ -264,7 +378,15 @@ pub struct Models {
 impl Models {
     pub fn upload(renderer: &mut Renderer) -> Self {
         Self {
-            character: rig(renderer, "character", CHARACTER),
+            character: rig(renderer, "character", CHARACTER).map(|(r, _)| r),
+            people: PEOPLE
+                .iter()
+                .filter_map(|(label, bytes)| {
+                    let (mut r, bounds) = rig(renderer, label, bytes)?;
+                    r.fit_pivots(&bounds);
+                    Some(r)
+                })
+                .collect(),
             building_kit: kit(renderer, "building_kit", BUILDING_KIT),
             grass_tuft: asset(renderer, "grass_tuft", GRASS_TUFT),
             bush: asset(renderer, "bush", BUSH),
@@ -414,8 +536,10 @@ fn merge(parts: Vec<terrive_render::ModelPart>) -> Vec<(Look, MeshData)> {
     groups
 }
 
-/// 캐릭터 모델: 뼈 이름이 붙은 부위만 쓴다
-fn rig(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Option<CharacterRig> {
+/// 캐릭터 모델: 뼈 이름이 붙은 부위만 쓴다. 부위마다 크기(뼈, 최소, 최대)도 돌려준다.
+type PartBounds = Vec<(Bone, Vec3, Vec3)>;
+
+fn rig(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Option<(CharacterRig, PartBounds)> {
     let model = match load_glb(bytes) {
         Ok(m) => m,
         Err(e) => {
@@ -424,10 +548,14 @@ fn rig(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Option<CharacterRi
         }
     };
     let mut rig = CharacterRig::default();
+    let mut bounds = Vec::new();
     for (look, mesh) in merge(model) {
         let Some(bone) = look.bone else {
             continue;
         };
+        if let Some((lo, hi)) = mesh.bounds() {
+            bounds.push((bone, lo, hi));
+        }
         rig.parts.push(RigPart {
             bone,
             part: Part {
@@ -443,7 +571,18 @@ fn rig(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Option<CharacterRi
             feature: look.feature,
         });
     }
-    (!rig.parts.is_empty()).then_some(rig)
+    (!rig.parts.is_empty()).then_some((rig, bounds))
+}
+
+impl Models {
+    /// 이 사람의 캐릭터 모델: 마을 사람 모델 중 생김새로 하나를 고른다
+    pub fn rig_for(&self, look: &crate::components::CharacterLook) -> Option<&CharacterRig> {
+        if self.people.is_empty() {
+            return self.character.as_ref();
+        }
+        let i = (crate::character::look_index(look) as usize) % self.people.len();
+        self.people.get(i)
+    }
 }
 
 /// 건물 부품 모음: 조각을 부품 이름("부품__설명"의 앞)별로 나눠 합친다

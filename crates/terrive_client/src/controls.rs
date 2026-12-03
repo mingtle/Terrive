@@ -237,7 +237,13 @@ pub enum MenuResult {
     Quit,
 }
 
-const MAIN_ITEMS: [&str; 5] = ["계속하기", "조작 키 바꾸기", "마우스 감도", "마우스 위아래 뒤집기", "게임 끝내기"];
+const MAIN_ITEMS: [&str; 5] = [
+    "계속하기",
+    "조작 키 바꾸기",
+    "마우스 감도",
+    "마우스 위아래 뒤집기",
+    "게임 끝내기",
+];
 
 /// 일시정지 메뉴 상태
 #[derive(Debug, Default)]
@@ -423,7 +429,12 @@ impl Menu {
                 .map(|(i, s)| {
                     let value = match i {
                         2 => format!("◀ {:.1} ▶", bindings.sensitivity),
-                        3 => (if bindings.invert_y { "켜짐" } else { "꺼짐" }).to_string(),
+                        3 => (if bindings.invert_y {
+                            "켜짐"
+                        } else {
+                            "꺼짐"
+                        })
+                        .to_string(),
                         _ => String::new(),
                     };
                     (s.to_string(), value)
@@ -499,7 +510,15 @@ impl Menu {
             } else {
                 [0.88, 0.88, 0.9, 1.0]
             };
-            let mut l = Text::new(label.clone(), Anchor::Screen { x: rx + 14.0, y: y + 8.0 }, 19.0, color);
+            let mut l = Text::new(
+                label.clone(),
+                Anchor::Screen {
+                    x: rx + 14.0,
+                    y: y + 8.0,
+                },
+                19.0,
+                color,
+            );
             l.pivot = (0.0, 0.0);
             out.texts.push(l);
             if !value.is_empty() {
@@ -518,7 +537,9 @@ impl Menu {
         }
         let help = match self.page {
             Page::Keys if self.waiting => "바꿀 키를 누르세요 (Esc 취소)",
-            Page::Keys => "고른 뒤 Enter나 클릭 → 새 키 누르기 · 같은 키를 쓰던 동작과는 서로 바뀝니다",
+            Page::Keys => {
+                "고른 뒤 Enter나 클릭 → 새 키 누르기 · 같은 키를 쓰던 동작과는 서로 바뀝니다"
+            }
             _ => "↑↓ 고르기 · Enter/클릭 실행 · ←→ 값 바꾸기 · Esc 닫기",
         };
         let mut hint = Text::new(

@@ -345,7 +345,8 @@ impl Client {
         );
         self.perf.draw(&mut self.overlay, h as f32);
         let bindings = self.world.resource::<Input>().bindings.clone();
-        self.menu.draw(&bindings, (w as f32, h as f32), &mut self.overlay);
+        self.menu
+            .draw(&bindings, (w as f32, h as f32), &mut self.overlay);
         self.scene_ms = started.elapsed().as_secs_f32() * 1000.0;
         let scene = Scene {
             camera,

@@ -1,19 +1,34 @@
-//! 메시 데이터와 기본 도형. 정점 = 위치(3) + 법선(3) + 외곽선용 부드러운 법선(3)
+//! 메시 데이터와 기본 도형. 정점 = 위치(3) + 법선(3) + 외곽선용 부드러운 법선(3) + 정점 색(3)
 
 use std::collections::HashMap;
 
 use terrive_math::{Mat4, Vec3};
 
-pub(crate) const FLOATS_PER_VERTEX: usize = 9;
+pub(crate) const FLOATS_PER_VERTEX: usize = 12;
 
 #[derive(Debug, Clone, Default)]
 pub struct MeshData {
     positions: Vec<Vec3>,
     normals: Vec<Vec3>,
+    /// 정점 색 (선형 RGB). 비어 있으면 모두 흰색. 그릴 때 물체 색과 곱한다.
+    colors: Vec<[f32; 3]>,
     pub(crate) indices: Vec<u32>,
 }
 
 impl MeshData {
+    /// 정점 색을 붙인다 (정점 수와 같아야 한다)
+    pub fn with_colors(mut self, colors: Vec<[f32; 3]>) -> Result<MeshData, String> {
+        if colors.len() != self.positions.len() {
+            return Err("정점 색 수가 정점 수와 다름".into());
+        }
+        self.colors = colors;
+        Ok(self)
+    }
+
+    fn color(&self, i: usize) -> [f32; 3] {
+        self.colors.get(i).copied().unwrap_or([1.0; 3])
+    }
+
     fn push_vertex(&mut self, p: Vec3, n: Vec3) -> u32 {
         self.positions.push(p);
         self.normals.push(n);
@@ -52,6 +67,7 @@ impl MeshData {
             Some(normals) if normals.len() == positions.len() => Ok(MeshData {
                 positions,
                 normals,
+                colors: Vec::new(),
                 indices,
             }),
             Some(_) => Err("법선 수가 정점 수와 다름".into()),
@@ -76,6 +92,12 @@ impl MeshData {
     /// 다른 메시를 변환해서 이 메시에 붙인다. 여러 조각을 한 번에 그리도록 합칠 때 쓴다.
     pub fn append(&mut self, other: &MeshData, transform: Mat4) {
         let base = self.positions.len() as u32;
+        // 한쪽에만 정점 색이 있으면 다른 쪽은 흰색으로 채운다
+        if !self.colors.is_empty() || !other.colors.is_empty() {
+            self.colors.resize(self.positions.len(), [1.0; 3]);
+            self.colors
+                .extend((0..other.positions.len()).map(|i| other.color(i)));
+        }
         // 법선은 역행렬의 전치로 옮겨야 늘린 모양에서도 면에 수직이다
         let inv = transform.inverse().unwrap_or(Mat4::IDENTITY);
         let c = inv.cols;
@@ -224,9 +246,12 @@ impl MeshData {
             *sums.entry(key(*p)).or_default() += *n;
         }
         let mut out = Vec::with_capacity(self.positions.len() * FLOATS_PER_VERTEX);
-        for (p, n) in self.positions.iter().zip(&self.normals) {
+        for (i, (p, n)) in self.positions.iter().zip(&self.normals).enumerate() {
             let smooth = sums[&key(*p)].normalize();
-            out.extend_from_slice(&[p.x, p.y, p.z, n.x, n.y, n.z, smooth.x, smooth.y, smooth.z]);
+            let c = self.color(i);
+            out.extend_from_slice(&[
+                p.x, p.y, p.z, n.x, n.y, n.z, smooth.x, smooth.y, smooth.z, c[0], c[1], c[2],
+            ]);
         }
         out
     }

@@ -9,8 +9,8 @@ use terrive_shared::map::{HOME, OUTDOOR, ZoneId, is_home};
 use crate::Meshes;
 use crate::camera::OrbitCamera;
 use crate::character;
-use crate::controls::Control;
 use crate::components::{CharacterLook, LocalPlayer, Model, NightLight, WalkAnim};
+use crate::controls::Control;
 use crate::input::Input;
 
 const MOUSE_SENSITIVITY: f32 = 0.005;
@@ -181,7 +181,7 @@ pub fn collect_draws(world: &World, zone: ZoneId, night: f32, out: &mut Vec<Draw
         let stance = character::Stance { pose, bite };
         let rig = world
             .try_resource::<crate::models::Models>()
-            .and_then(|m| m.character.as_ref());
+            .and_then(|m| m.rig_for(look));
         character::draw(t, look, &anim, &motion, stance, meshes, rig, out);
     }
 }

@@ -310,7 +310,10 @@ pub enum Event {
     /// 입력기에서 조합 중인 글자 (예: 'ㅎ' → '하' → '한'). 완성되면 Text로 온다.
     Preedit(String),
     /// 마우스 커서 위치 (창 안 픽셀)
-    CursorMoved { x: f32, y: f32 },
+    CursorMoved {
+        x: f32,
+        y: f32,
+    },
     /// 창이 앞에 왔는지(true) 다른 창으로 넘어갔는지(false)
     Focused(bool),
 }

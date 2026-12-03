@@ -133,8 +133,19 @@ impl BodyPose {
         out
     }
 
-    /// 뼈마다 부위 변환: 기본 자세에서 만든 부위를 이 자세로 옮기는 행렬
+    /// 뼈마다 부위 변환: 기본 자세에서 만든 부위를 이 자세로 옮기는 행렬 (기본 관절 위치)
+    #[cfg(test)]
     pub fn part_matrices(&self, base: Mat4) -> [Mat4; BONE_COUNT] {
+        self.part_matrices_with(base, &default_pivots())
+    }
+
+    /// 모델마다 다른 관절 위치로
+    pub fn part_matrices_with(
+        &self,
+        base: Mat4,
+        pivots: &[Vec3; BONE_COUNT],
+    ) -> [Mat4; BONE_COUNT] {
+        let pivot = |b: Bone| pivots[b.index()];
         let mut world = [Mat4::IDENTITY; BONE_COUNT];
         for bone in BONES {
             let r = self.rot[bone.index()];
@@ -142,18 +153,23 @@ impl BodyPose {
                 * Mat4::from_rotation_x(r.x)
                 * Mat4::from_rotation_z(r.z);
             world[bone.index()] = match bone.parent() {
-                None => base * Mat4::from_translation(bone.pivot() + self.offset) * rotation,
+                None => base * Mat4::from_translation(pivot(bone) + self.offset) * rotation,
                 Some(p) => {
-                    world[p.index()] * Mat4::from_translation(bone.pivot() - p.pivot()) * rotation
+                    world[p.index()] * Mat4::from_translation(pivot(bone) - pivot(p)) * rotation
                 }
             };
         }
         let mut parts = world;
         for bone in BONES {
-            parts[bone.index()] = world[bone.index()] * Mat4::from_translation(-bone.pivot());
+            parts[bone.index()] = world[bone.index()] * Mat4::from_translation(-pivot(bone));
         }
         parts
     }
+}
+
+/// props.py 캐릭터의 관절 위치
+pub fn default_pivots() -> [Vec3; BONE_COUNT] {
+    BONES.map(|b| b.pivot())
 }
 
 /// 각 동작의 비중 (0~1). 바뀔 때 부드럽게 옮겨 간다.
@@ -205,6 +221,8 @@ pub struct Drive {
     pub time: f32,
     /// 위아래 속력 (점프 중 올라가면 +)
     pub vertical: f32,
+    /// 이 캐릭터의 엉덩이 관절 높이 (앉을 때 의자에 맞춘다)
+    pub hip_height: f32,
 }
 
 /// 지금 자세
@@ -317,7 +335,7 @@ fn airborne(d: &Drive) -> BodyPose {
 fn sit(d: &Drive) -> BodyPose {
     let mut pose = BodyPose::default();
     breathe(&mut pose, d.time);
-    pose.offset = Vec3::new(0.0, SEAT_HEIGHT + 0.06 - Bone::Hips.pivot().y, -0.1);
+    pose.offset = Vec3::new(0.0, SEAT_HEIGHT + 0.06 - d.hip_height, -0.1);
     pose.set(Bone::ThighL, -1.5, 0.0, 0.04);
     pose.set(Bone::ThighR, -1.5, 0.0, -0.04);
     pose.set(Bone::ShinL, 1.45, 0.0, 0.0);
@@ -423,6 +441,7 @@ mod tests {
             phase: 0.7,
             time: 1.3,
             vertical: 0.0,
+            hip_height: Bone::Hips.pivot().y,
         }
     }
 

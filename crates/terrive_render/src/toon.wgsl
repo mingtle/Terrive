@@ -33,6 +33,14 @@ struct VIn {
     @location(8) surface: vec4<f32>,   // x: 바람에 흔들림, y: 물, z: 돌길
 };
 
+// 장면 색과 함께 법선(xyz)·카메라까지 거리(w)를 적는다 (후처리의 구석 그늘·햇살·흐림용)
+struct FOut {
+    @location(0) color: vec4<f32>,
+    @location(1) gbuf: vec4<f32>,
+};
+
+const SKY_DISTANCE: f32 = 10000.0;
+
 struct VOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) world: vec3<f32>,
@@ -150,7 +158,7 @@ fn vs_main(v: VIn) -> VOut {
 }
 
 @fragment
-fn fs_main(i: VOut) -> @location(0) vec4<f32> {
+fn fs_main(i: VOut) -> FOut {
     var n = normalize(i.normal);
     let l = normalize(g.sun_dir.xyz);
     let view = normalize(g.camera_pos.xyz - i.world);
@@ -236,7 +244,10 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
     // 빛나는 물체: 빛과 상관없이 제 색보다 밝게 (후처리에서 빛이 번진다)
     c = mix(c, i.color * (1.7 + 0.9 * (1.0 - rim)), i.glow);
 
-    return vec4<f32>(apply_fog(c, i.world), 1.0);
+    // 빛나는 것은 구석 그늘을 받지 않게 법선을 비운다
+    let gn = select(n, vec3<f32>(0.0), i.glow > 0.5);
+    return FOut(vec4<f32>(apply_fog(c, i.world), 1.0),
+                vec4<f32>(gn, distance(i.world, g.camera_pos.xyz)));
 }
 
 // 외곽선: 앞면을 잘라내고 법선 방향으로 부풀린 메시를 그린다 (inverted hull)
@@ -259,10 +270,11 @@ fn vs_outline(v: VIn) -> VOut {
 }
 
 @fragment
-fn fs_outline(i: VOut) -> @location(0) vec4<f32> {
+fn fs_outline(i: VOut) -> FOut {
     // 외곽선 색에 물체 색을 조금 섞어 너무 새까맣지 않게
     let c = mix(g.outline_color.rgb, i.color * 0.25, 0.35);
-    return vec4<f32>(apply_fog(c, i.world), 1.0);
+    return FOut(vec4<f32>(apply_fog(c, i.world), 1.0),
+                vec4<f32>(normalize(i.normal), distance(i.world, g.camera_pos.xyz)));
 }
 
 struct SkyOut {
@@ -282,7 +294,7 @@ fn vs_sky(@builtin(vertex_index) idx: u32) -> SkyOut {
 }
 
 @fragment
-fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
+fn fs_sky(i: SkyOut) -> FOut {
     let p = g.inv_view_proj * vec4<f32>(i.ndc, 1.0, 1.0);
     let dir = normalize(p.xyz / p.w - g.camera_pos.xyz);
     let t = g.extra.x;
@@ -305,6 +317,7 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
     }
 
     // 뭉게구름: 하늘 높이에 깔린 판에 노이즈를 그리고 천천히 흘려보낸다
+    var open = 1.0;
     if (dir.y > 0.0) {
         let uv = dir.xz / (dir.y + 0.35) * 1.1 + vec2<f32>(t * 0.010, t * 0.004);
         let dens_raw = fbm(uv);
@@ -322,9 +335,11 @@ fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
         // 흐리면 전체가 회색에 가깝게
         cloud = mix(cloud, vec3<f32>(dot(cloud, vec3<f32>(0.3333))), g.extra.y * 0.5);
         c = mix(c, cloud, dens * 0.92);
+        open = 1.0 - dens * 0.85;
     }
 
     // 지평선 아래는 땅 쪽 색으로
     c = mix(c, mix(g.sky_horizon.rgb, g.ground_ambient.rgb, 0.5), 1.0 - smoothstep(-0.25, 0.0, dir.y));
-    return vec4<f32>(c, 1.0);
+    // 하늘의 gbuf: x에 구름 없이 트인 정도 (햇살 줄기가 구름에 가려지게)
+    return FOut(vec4<f32>(c, 1.0), vec4<f32>(open, 0.0, 0.0, SKY_DISTANCE));
 }

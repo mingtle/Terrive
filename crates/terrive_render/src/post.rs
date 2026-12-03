@@ -1,9 +1,18 @@
 //! 후처리: 장면을 HDR(1보다 밝은 빛도 담는) 그림에 그린 뒤,
-//! 밝은 곳을 번지게(블룸) 하고 톤 커브·색 보정을 거쳐 화면에 낸다.
+//! 구석 그늘(SSAO), 햇살 줄기, 먼 곳 흐림(피사계 심도), 밝은 곳 번짐(블룸)을 더하고
+//! 톤 커브·색 보정을 거쳐 화면에 낸다.
+//!
+//! 장면을 그릴 때 화소마다 법선과 카메라까지 거리도 함께 적어 둔다 (gbuf).
 
 pub(crate) const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// 장면과 함께 적는 법선(xyz)·거리(w)
+pub(crate) const GBUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// 하늘 화소의 거리
+pub(crate) const SKY_DISTANCE: f32 = 10000.0;
 /// 블룸 단계 수 (반씩 줄어드는 그림)
 const BLOOM_LEVELS: usize = 6;
+/// 후처리 설정 버퍼 크기 (post.wgsl의 Params)
+const PARAMS_SIZE: u64 = 224;
 
 /// 후처리 설정 (Lighting에서 온다)
 #[derive(Debug, Clone, Copy)]
@@ -17,6 +26,25 @@ pub struct PostSettings {
     pub contrast: f32,
     /// 밝은 곳 노랗게·어두운 곳 푸르게 (0 없음 ~ 1)
     pub warmth: f32,
+    /// 구석·틈이 어두워지는 정도 (0 없음 ~ 1)
+    pub ambient_occlusion: f32,
+    /// 먼 곳이 흐려지는 정도 (0 없음 ~ 1)
+    pub depth_of_field: f32,
+    /// 해 쪽으로 뻗는 햇살 줄기 세기 (0 없음 ~ 1)
+    pub sun_rays: f32,
+}
+
+/// 후처리에 필요한 카메라와 해 정보 (매 프레임)
+pub(crate) struct FrameView {
+    pub view_proj: terrive_math::Mat4,
+    pub inv_view_proj: terrive_math::Mat4,
+    pub camera: terrive_math::Vec3,
+    /// 초점 거리 (카메라가 바라보는 곳까지)
+    pub focus: f32,
+    /// 해의 화면 위치 (0~1)와 보이는 정도
+    pub sun_uv: [f32; 2],
+    pub sun_visible: f32,
+    pub sun_color: [f32; 3],
 }
 
 impl Default for PostSettings {
@@ -29,6 +57,9 @@ impl Default for PostSettings {
             vignette: 0.2,
             contrast: 1.08,
             warmth: 0.4,
+            ambient_occlusion: 0.7,
+            depth_of_field: 0.5,
+            sun_rays: 0.0,
         }
     }
 }
@@ -41,16 +72,20 @@ pub(crate) struct Post {
     /// 장면을 그리는 곳 (MSAA면 여러 표본, 아니면 hdr 그 자체)
     pub scene_msaa: Option<wgpu::TextureView>,
     pub hdr: wgpu::TextureView,
-    mips: Vec<Target>,
-    /// 각 그림을 원본으로 읽는 묶음: [hdr, mip0, mip1, ...]
-    reads: Vec<wgpu::BindGroup>,
-    final_read: wgpu::BindGroup,
+    /// 법선·거리 (MSAA면 여러 표본, 아니면 gbuf 그 자체)
+    pub gbuf_msaa: Option<wgpu::TextureView>,
+    pub gbuf: wgpu::TextureView,
+    t: Targets,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
     bright: wgpu::RenderPipeline,
     down: wgpu::RenderPipeline,
     up: wgpu::RenderPipeline,
+    ao: wgpu::RenderPipeline,
+    ao_blur: wgpu::RenderPipeline,
+    blur: wgpu::RenderPipeline,
+    rays: wgpu::RenderPipeline,
     finish: wgpu::RenderPipeline,
 }
 
@@ -97,6 +132,10 @@ impl Post {
                     count: None,
                 },
                 tex_entry(3),
+                tex_entry(4),
+                tex_entry(5),
+                tex_entry(6),
+                tex_entry(7),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -142,6 +181,10 @@ impl Post {
         let bright = make("bloom bright", "fs_bright", HDR_FORMAT, None);
         let down = make("bloom down", "fs_down", HDR_FORMAT, None);
         let up = make("bloom up", "fs_up", HDR_FORMAT, Some(add));
+        let ao = make("ao", "fs_ao", HDR_FORMAT, None);
+        let ao_blur = make("ao blur", "fs_ao_blur", HDR_FORMAT, None);
+        let blur = make("dof blur", "fs_blur", HDR_FORMAT, None);
+        let rays = make("sun rays", "fs_rays", HDR_FORMAT, None);
         let finish = make("post final", "fs_final", out_format, None);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("post"),
@@ -153,11 +196,11 @@ impl Post {
         });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("post params"),
-            size: 32,
+            size: PARAMS_SIZE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (scene_msaa, hdr, mips, reads, final_read) = targets(
+        let t = targets(
             device,
             &layout,
             &sampler,
@@ -167,23 +210,27 @@ impl Post {
             sample_count,
         );
         Post {
-            scene_msaa,
-            hdr,
-            mips,
-            reads,
-            final_read,
+            scene_msaa: t.scene_msaa.clone(),
+            hdr: t.hdr.clone(),
+            gbuf_msaa: t.gbuf_msaa.clone(),
+            gbuf: t.gbuf.clone(),
+            t,
             layout,
             sampler,
             params,
             bright,
             down,
             up,
+            ao,
+            ao_blur,
+            blur,
+            rays,
             finish,
         }
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32, sample_count: u32) {
-        let (scene_msaa, hdr, mips, reads, final_read) = targets(
+        let t = targets(
             device,
             &self.layout,
             &self.sampler,
@@ -192,15 +239,16 @@ impl Post {
             height,
             sample_count,
         );
-        self.scene_msaa = scene_msaa;
-        self.hdr = hdr;
-        self.mips = mips;
-        self.reads = reads;
-        self.final_read = final_read;
+        self.scene_msaa = t.scene_msaa.clone();
+        self.hdr = t.hdr.clone();
+        self.gbuf_msaa = t.gbuf_msaa.clone();
+        self.gbuf = t.gbuf.clone();
+        self.t = t;
     }
 
-    pub fn write_params(&self, queue: &wgpu::Queue, s: &PostSettings) {
-        let v = [
+    pub fn write_params(&self, queue: &wgpu::Queue, s: &PostSettings, f: &FrameView) {
+        let mut v = Vec::with_capacity(PARAMS_SIZE as usize / 4);
+        v.extend_from_slice(&[
             s.bloom_threshold,
             0.5,
             s.bloom_strength,
@@ -209,79 +257,139 @@ impl Post {
             s.vignette,
             s.contrast,
             s.warmth,
-        ];
+        ]);
+        v.extend_from_slice(&f.view_proj.to_flat());
+        v.extend_from_slice(&f.inv_view_proj.to_flat());
+        v.extend_from_slice(&[f.camera.x, f.camera.y, f.camera.z, f.focus]);
+        v.extend_from_slice(&[
+            s.ambient_occlusion.clamp(0.0, 1.0),
+            s.depth_of_field.clamp(0.0, 1.0),
+            s.sun_rays.max(0.0),
+            0.0,
+        ]);
+        v.extend_from_slice(&[f.sun_uv[0], f.sun_uv[1], f.sun_visible, 0.0]);
+        v.extend_from_slice(&[f.sun_color[0], f.sun_color[1], f.sun_color[2], 0.0]);
+        debug_assert_eq!(v.len() * 4, PARAMS_SIZE as usize);
         queue.write_buffer(&self.params, 0, crate::f32_bytes(&v));
+    }
+
+    /// 구석 그늘, 흐린 장면, 햇살 줄기를 그린다 (장면과 gbuf가 다 그려진 뒤)
+    pub fn effects(&self, encoder: &mut wgpu::CommandEncoder, s: &PostSettings) -> u32 {
+        let t = &self.t;
+        let mut calls = 0;
+        if s.ambient_occlusion > 0.0 {
+            full_pass(encoder, &t.ao_raw, &self.ao, &t.read_gbuf, "ao");
+            full_pass(encoder, &t.ao, &self.ao_blur, &t.read_ao_raw, "ao blur");
+            calls += 2;
+        }
+        if s.depth_of_field > 0.0 {
+            full_pass(encoder, &t.blurred, &self.blur, &t.read_hdr_plain, "dof");
+            calls += 1;
+        }
+        if s.sun_rays > 0.0 {
+            full_pass(encoder, &t.rays, &self.rays, &t.read_gbuf, "sun rays");
+            calls += 1;
+        }
+        calls
     }
 
     /// 블룸 단계들을 그린다 (장면이 hdr에 다 그려진 뒤)
     pub fn bloom(&self, encoder: &mut wgpu::CommandEncoder) -> u32 {
+        let t = &self.t;
         let pass = |encoder: &mut wgpu::CommandEncoder,
                     target: &wgpu::TextureView,
                     pipeline: &wgpu::RenderPipeline,
                     read: &wgpu::BindGroup,
                     load: wgpu::LoadOp<wgpu::Color>| {
-            let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("bloom"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            p.set_pipeline(pipeline);
-            p.set_bind_group(0, read, &[]);
-            p.draw(0..3, 0..1);
+            draw_pass(encoder, target, pipeline, read, load, "bloom");
         };
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
-        pass(
-            encoder,
-            &self.mips[0].view,
-            &self.bright,
-            &self.reads[0],
-            clear,
-        );
-        for i in 1..self.mips.len() {
-            pass(
-                encoder,
-                &self.mips[i].view,
-                &self.down,
-                &self.reads[i],
-                clear,
-            );
+        pass(encoder, &t.mips[0].view, &self.bright, &t.reads[0], clear);
+        for i in 1..t.mips.len() {
+            pass(encoder, &t.mips[i].view, &self.down, &t.reads[i], clear);
         }
-        for i in (0..self.mips.len() - 1).rev() {
+        for i in (0..t.mips.len() - 1).rev() {
             pass(
                 encoder,
-                &self.mips[i].view,
+                &t.mips[i].view,
                 &self.up,
-                &self.reads[i + 2],
+                &t.reads[i + 2],
                 wgpu::LoadOp::Load,
             );
         }
-        (self.mips.len() * 2) as u32
+        (t.mips.len() * 2) as u32
     }
 
     /// 톤 커브·색 보정을 거쳐 화면 쪽 패스에 그린다
     pub fn finish<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         pass.set_pipeline(&self.finish);
-        pass.set_bind_group(0, &self.final_read, &[]);
+        pass.set_bind_group(0, &self.t.final_read, &[]);
         pass.draw(0..3, 0..1);
     }
 }
 
-type Targets = (
-    Option<wgpu::TextureView>,
-    wgpu::TextureView,
-    Vec<Target>,
-    Vec<wgpu::BindGroup>,
-    wgpu::BindGroup,
-);
+fn draw_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    pipeline: &wgpu::RenderPipeline,
+    read: &wgpu::BindGroup,
+    load: wgpu::LoadOp<wgpu::Color>,
+    label: &str,
+) {
+    let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+    });
+    p.set_pipeline(pipeline);
+    p.set_bind_group(0, read, &[]);
+    p.draw(0..3, 0..1);
+}
+
+fn full_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    pipeline: &wgpu::RenderPipeline,
+    read: &wgpu::BindGroup,
+    label: &str,
+) {
+    draw_pass(
+        encoder,
+        target,
+        pipeline,
+        read,
+        wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+        label,
+    );
+}
+
+struct Targets {
+    scene_msaa: Option<wgpu::TextureView>,
+    hdr: wgpu::TextureView,
+    gbuf_msaa: Option<wgpu::TextureView>,
+    gbuf: wgpu::TextureView,
+    mips: Vec<Target>,
+    /// 반 크기 그림들
+    ao_raw: wgpu::TextureView,
+    ao: wgpu::TextureView,
+    blurred: wgpu::TextureView,
+    rays: wgpu::TextureView,
+    /// 각 그림을 원본으로 읽는 블룸 묶음: [hdr, mip0, mip1, ...]
+    reads: Vec<wgpu::BindGroup>,
+    read_gbuf: wgpu::BindGroup,
+    read_ao_raw: wgpu::BindGroup,
+    read_hdr_plain: wgpu::BindGroup,
+    final_read: wgpu::BindGroup,
+}
 
 fn targets(
     device: &wgpu::Device,
@@ -311,16 +419,26 @@ fn targets(
             .create_view(&wgpu::TextureViewDescriptor::default())
     };
     let readable = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-    let scene_msaa = (sample_count > 1).then(|| {
-        texture(
-            "hdr msaa",
-            width,
-            height,
-            sample_count,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
-        )
-    });
+    let msaa = |label| {
+        (sample_count > 1).then(|| {
+            texture(
+                label,
+                width,
+                height,
+                sample_count,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            )
+        })
+    };
+    let scene_msaa = msaa("hdr msaa");
     let hdr = texture("hdr", width, height, 1, readable);
+    let gbuf_msaa = msaa("gbuf msaa");
+    let gbuf = texture("gbuf", width, height, 1, readable);
+    let (hw, hh) = ((width / 2).max(1), (height / 2).max(1));
+    let ao_raw = texture("ao raw", hw, hh, 1, readable);
+    let ao = texture("ao", hw, hh, 1, readable);
+    let blurred = texture("dof", hw, hh, 1, readable);
+    let rays = texture("rays", hw, hh, 1, readable);
     let mut mips = Vec::new();
     let (mut w, mut h) = (width / 2, height / 2);
     while mips.len() < BLOOM_LEVELS && w >= 4 && h >= 4 {
@@ -335,15 +453,20 @@ fn targets(
             view: texture("bloom", 1, 1, 1, readable),
         });
     }
-    let read = |src: &wgpu::TextureView, second: &wgpu::TextureView| {
+    // 묶음의 그림 칸: 0 원본, 3 블룸, 4 gbuf, 5 그늘, 6 흐린 장면, 7 햇살.
+    // 쓰지 않는 칸에는 빈 그림 (그리는 대상과 같은 그림을 읽으면 안 되므로).
+    let unused = texture("unused", 1, 1, 1, wgpu::TextureUsages::TEXTURE_BINDING);
+    let read = |views: [&wgpu::TextureView; 6]| {
+        let [src, bloom, gbuf, ao, blurred, rays] = views;
+        let tex = |binding, view| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        };
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("post read"),
             layout,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(src),
-                },
+                tex(0, src),
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(sampler),
@@ -352,19 +475,37 @@ fn targets(
                     binding: 2,
                     resource: params.as_entire_binding(),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(second),
-                },
+                tex(3, bloom),
+                tex(4, gbuf),
+                tex(5, ao),
+                tex(6, blurred),
+                tex(7, rays),
             ],
         })
     };
-    // 블룸 단계에서는 두 번째 그림을 쓰지 않는다 (그리는 대상과 겹치면 안 되므로 빈 그림)
-    let unused = texture("unused", 1, 1, 1, wgpu::TextureUsages::TEXTURE_BINDING);
-    let mut reads = vec![read(&hdr, &unused)];
+    let u = &unused;
+    let mut reads = vec![read([&hdr, u, u, u, u, u])];
     for m in &mips {
-        reads.push(read(&m.view, &unused));
+        reads.push(read([&m.view, u, u, u, u, u]));
     }
-    let final_read = read(&hdr, &mips[0].view);
-    (scene_msaa, hdr, mips, reads, final_read)
+    let read_gbuf = read([&gbuf, u, u, u, u, u]);
+    let read_ao_raw = read([&ao_raw, u, &gbuf, u, u, u]);
+    let read_hdr_plain = read([&hdr, u, u, u, u, u]);
+    let final_read = read([&hdr, &mips[0].view, &gbuf, &ao, &blurred, &rays]);
+    Targets {
+        scene_msaa,
+        hdr,
+        gbuf_msaa,
+        gbuf,
+        mips,
+        ao_raw,
+        ao,
+        blurred,
+        rays,
+        reads,
+        read_gbuf,
+        read_ao_raw,
+        read_hdr_plain,
+        final_read,
+    }
 }

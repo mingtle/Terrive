@@ -525,11 +525,18 @@ impl Renderer {
                     module: &shader,
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: post::HDR_FORMAT,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets: &[
+                        Some(wgpu::ColorTargetState {
+                            format: post::HDR_FORMAT,
+                            blend: Some(wgpu::BlendState::REPLACE),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: post::GBUF_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                    ],
                 }),
                 multiview: None,
                 cache: None,
@@ -804,12 +811,18 @@ impl Renderer {
         self.prepare_batches(scene);
         self.write_instances(scene.draws);
         self.write_overlay(scene);
-        self.post.write_params(&self.queue, &scene.lighting.post);
+        let frame = self.frame_view(scene);
+        self.post
+            .write_params(&self.queue, &scene.lighting.post, &frame);
 
         let frame_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let (color_view, resolve) = match &self.post.scene_msaa {
             Some(msaa) => (msaa, Some(&self.post.hdr)),
             None => (&self.post.hdr, None),
+        };
+        let (gbuf_view, gbuf_resolve) = match &self.post.gbuf_msaa {
+            Some(msaa) => (msaa, Some(&self.post.gbuf)),
+            None => (&self.post.gbuf, None),
         };
 
         let mut encoder = self
@@ -850,14 +863,29 @@ impl Renderer {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color_view,
-                    resolve_target: resolve,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: color_view,
+                        resolve_target: resolve,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: gbuf_view,
+                        resolve_target: gbuf_resolve,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.0,
+                                g: 0.0,
+                                b: 0.0,
+                                a: post::SKY_DISTANCE as f64,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
@@ -894,6 +922,7 @@ impl Renderer {
                 calls += 1;
             }
         }
+        calls += self.post.effects(&mut encoder, &scene.lighting.post);
         calls += self.post.bloom(&mut encoder);
         {
             // 톤 커브·색 보정을 거쳐 화면에, 그 위에 글자와 사각형
@@ -923,6 +952,40 @@ impl Renderer {
         self.stats.draw_calls = calls;
         self.stats.draws = scene.draws.len() as u32;
         encoder
+    }
+
+    /// 후처리에 넘길 카메라와 해 정보
+    fn frame_view(&self, scene: &Scene) -> post::FrameView {
+        let cam = &scene.camera;
+        let l = &scene.lighting;
+        let view_proj = self.view_proj(cam);
+        let sun = l.sun_dir.normalize();
+        let forward = (cam.target - cam.position).normalize();
+        // 해가 화면 쪽에 있고 지평선 위에 있을 때만 햇살 줄기
+        let toward = sun.dot(forward);
+        let mut sun_uv = [0.5, -1.0];
+        let mut sun_visible = 0.0;
+        if toward > 0.0 && sun.y > 0.0 {
+            let p = cam.position + sun * 500.0;
+            let m = &view_proj.cols;
+            let w = m[0][3] * p.x + m[1][3] * p.y + m[2][3] * p.z + m[3][3];
+            if w > 0.0 {
+                let ndc = view_proj.transform_point(p);
+                sun_uv = [ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5];
+                let edge = (toward / 0.35).clamp(0.0, 1.0);
+                let height = (sun.y / 0.05).clamp(0.0, 1.0);
+                sun_visible = edge * height * l.sun_intensity.clamp(0.0, 1.0);
+            }
+        }
+        post::FrameView {
+            view_proj,
+            inv_view_proj: view_proj.inverse().unwrap_or(Mat4::IDENTITY),
+            camera: cam.position,
+            focus: (cam.target - cam.position).length(),
+            sun_uv,
+            sun_visible,
+            sun_color: l.sun_color,
+        }
     }
 
     fn view_proj(&self, cam: &Camera) -> Mat4 {

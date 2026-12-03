@@ -65,6 +65,9 @@ pub fn indoor_lighting() -> Lighting {
         post: PostSettings {
             bloom_strength: 0.5,
             vignette: 0.18,
+            // 실내는 좁아 먼 곳이 없고, 구석 그늘이 더 잘 보인다
+            depth_of_field: 0.0,
+            ambient_occlusion: 0.8,
             ..PostSettings::default()
         },
     }
@@ -122,6 +125,8 @@ pub fn lighting(clock: &WorldClock) -> Lighting {
             bloom_threshold: 1.6 - 0.8 * (1.0 - day),
             exposure: 0.84 + 0.16 * (1.0 - day),
             warmth: 0.4 + 0.4 * golden,
+            // 햇살 줄기는 해가 낮을 때(아침·저녁) 가장 잘 보인다
+            sun_rays: 0.3 * day + 0.6 * golden,
             ..PostSettings::default()
         },
     }

@@ -786,6 +786,7 @@ mod tests {
         server
             .world
             .insert(me, Transform::at(Vec3::new(0.0, 0.0, -20.0)));
+        // 실제 클라이언트처럼 입력을 조금씩 보내며 진행 (대기열 한도를 넘지 않게)
         let frames: Vec<_> = (1..=120).map(|seq| frame(seq, 0.0, -1.0)).collect();
         for chunk in frames.chunks(MAX_INPUTS_PER_PACKET) {
             client.send(
@@ -795,10 +796,10 @@ mod tests {
                 }
                 .encode(),
             );
-        }
-        deliver(&mut server);
-        for _ in 0..120 {
-            server.tick(TICK_DT);
+            deliver(&mut server);
+            for _ in 0..chunk.len() {
+                server.tick(TICK_DT);
+            }
         }
         assert_eq!(
             server.world.get::<InZone>(me).unwrap().0,

@@ -20,6 +20,8 @@ pub struct Part {
     pub night: NightLight,
     /// 바람에 흔들리는 잎, 물결치는 물 같은 표면
     pub surface: Surface,
+    /// 텍스처 재질
+    pub material: terrive_render::Material,
 }
 
 /// 밤에 켜지는 불
@@ -36,6 +38,11 @@ pub enum NightLight {
 impl Part {
     pub fn lit_at_night(mut self, kind: NightLight) -> Self {
         self.night = kind;
+        self
+    }
+
+    pub fn material(mut self, material: terrive_render::Material) -> Self {
+        self.material = material;
         self
     }
 

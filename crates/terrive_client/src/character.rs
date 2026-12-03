@@ -167,6 +167,7 @@ fn draw_rigged(
             outline: rp.part.outline,
             glow: 0.0,
             surface: rp.part.surface,
+            material: rp.part.material,
         });
     }
 
@@ -198,6 +199,7 @@ fn fishing_rod(
             outline,
             glow: 0.0,
             surface: terrive_render::Surface::Solid,
+            material: terrive_render::Material::Plain,
         })
     };
     let dir = Vec3::new(0.0, ROD_ANGLE.sin(), ROD_ANGLE.cos());
@@ -281,6 +283,7 @@ fn draw_primitive(
             outline,
             glow: 0.0,
             surface: terrive_render::Surface::Solid,
+            material: terrive_render::Material::Plain,
         })
     };
 

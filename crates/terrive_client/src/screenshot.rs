@@ -362,6 +362,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir)?;
     let mut renderer = Renderer::headless(WIDTH, HEIGHT)?;
     renderer.set_font(FONT)?;
+    crate::textures::load(&mut renderer);
     let meshes = Meshes::upload(&mut renderer);
     let map = WorldMap::shared();
 
@@ -637,6 +638,7 @@ fn motion_sheet(
                 outline: false,
                 night: crate::components::NightLight::None,
                 surface: terrive_render::Surface::Solid,
+                material: terrive_render::Material::Plain,
             }],
         },
         InZone(OUTDOOR),

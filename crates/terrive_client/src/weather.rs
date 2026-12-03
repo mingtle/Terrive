@@ -96,6 +96,7 @@ pub fn particles(w: &WeatherNow, center: Vec3, seconds: f64, meshes: &Meshes, ou
             outline: false,
             glow: 0.3,
             surface: terrive_render::Surface::Solid,
+            material: terrive_render::Material::Plain,
         });
     }
     let flakes = (MAX_FLAKES as f32 * w.snow) as u32;
@@ -114,6 +115,7 @@ pub fn particles(w: &WeatherNow, center: Vec3, seconds: f64, meshes: &Meshes, ou
             outline: false,
             glow: 0.5,
             surface: terrive_render::Surface::Solid,
+            material: terrive_render::Material::Plain,
         });
     }
 }

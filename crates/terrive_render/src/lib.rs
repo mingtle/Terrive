@@ -2,6 +2,7 @@
 //! 창 쪽은 표준 인터페이스(raw-window-handle)만 요구하므로 특정 창 라이브러리에 묶이지 않는다.
 
 mod batch;
+mod material;
 mod mesh;
 pub mod model;
 pub mod png;
@@ -14,6 +15,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use terrive_math::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
+pub use material::{Material, MaterialImages};
 pub use mesh::MeshData;
 pub use model::{ModelPart, load_glb};
 pub use post::PostSettings;
@@ -35,6 +37,8 @@ pub struct Draw {
     /// 스스로 빛나는 정도 (0 보통 그림자 셰이딩 ~ 1 빛과 상관없이 제 색). 등불 같은 것에 쓴다.
     pub glow: f32,
     pub surface: Surface,
+    /// 사진 같은 재질 (텍스처). 색이 텍스처에 곱해진다.
+    pub material: Material,
 }
 
 /// 표면의 움직임과 질감
@@ -48,8 +52,6 @@ pub enum Surface {
     Cloth,
     /// 물: 잔물결과 반짝임
     Water,
-    /// 돌을 깐 길: 엇갈린 돌 무늬와 줄눈
-    Paving,
 }
 
 impl Surface {
@@ -60,7 +62,6 @@ impl Surface {
             Surface::Foliage => [1.0, 0.0, 0.0],
             Surface::Cloth => [0.35, 0.0, 0.0],
             Surface::Water => [0.0, 1.0, 0.0],
-            Surface::Paving => [0.0, 0.0, 1.0],
         }
     }
 }
@@ -86,6 +87,8 @@ pub struct Lighting {
     pub fog_density: f32,
     pub outline_color: Rgb,
     pub show_sun_disc: bool,
+    /// 외곽선을 그릴지 (사실적인 그림에서는 끈다)
+    pub outlines: bool,
     /// 해(달)가 드리우는 그림자 진하기 (0 없음 ~ 1)
     pub shadow_strength: f32,
     /// 하늘의 구름 양 (0 맑음 ~ 1 흐림)
@@ -232,6 +235,8 @@ pub struct Renderer {
     globals_bind: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
     shadow_bind: wgpu::BindGroup,
+    /// 재질 텍스처 배열: 색, 노멀, AO·거칠기
+    material_textures: [wgpu::Texture; 3],
     shadow_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     main_pipeline: wgpu::RenderPipeline,
@@ -447,7 +452,50 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                material_entry(2),
+                material_entry(3),
+                material_entry(4),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
+        });
+        // 재질 텍스처 배열 (불러오기 전에는 무늬 없는 기본값)
+        let material_textures = [
+            create_material_array(
+                &device,
+                &queue,
+                "material albedo",
+                true,
+                [255, 255, 255, 255],
+            ),
+            create_material_array(
+                &device,
+                &queue,
+                "material normal",
+                false,
+                [128, 128, 255, 255],
+            ),
+            create_material_array(&device, &queue, "material arm", false, [255, 160, 0, 255]),
+        ];
+        let material_views = material_textures.each_ref().map(|t| {
+            t.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            })
+        });
+        let material_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("material"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
         });
         let shadow_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow"),
@@ -460,6 +508,22 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&material_views[0]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&material_views[1]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&material_views[2]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&material_sampler),
                 },
             ],
         });
@@ -618,6 +682,7 @@ impl Renderer {
             globals_bind,
             shadow_view,
             shadow_bind,
+            material_textures,
             shadow_pipeline,
             sky_pipeline,
             main_pipeline,
@@ -633,6 +698,30 @@ impl Renderer {
             camera_batches: Vec::new(),
             shadow_batches: Vec::new(),
         })
+    }
+
+    /// 재질 텍스처를 불러온다 (JPEG, 512x512). 잘못된 재질은 건너뛰고 오류를 모아 돌려준다.
+    pub fn load_materials(&mut self, images: &[MaterialImages]) -> std::result::Result<(), String> {
+        let mut errors = Vec::new();
+        for img in images {
+            let layer = img.material.id() as u32;
+            if layer == 0 || layer >= material::MAX_MATERIALS {
+                continue;
+            }
+            for (i, bytes) in [img.albedo, img.normal, img.arm].into_iter().enumerate() {
+                match material::decode_jpeg(bytes) {
+                    Ok(rgba) => {
+                        write_material_layer(&self.queue, &self.material_textures[i], layer, rgba)
+                    }
+                    Err(e) => errors.push(format!("{}: {e}", img.material.file_name())),
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join(", "))
+        }
     }
 
     /// 글자에 쓸 글꼴 (TTF/OTF). 설정하기 전에는 글자가 그려지지 않는다.
@@ -914,7 +1003,8 @@ impl Renderer {
             }
 
             pass.set_pipeline(&self.outline_pipeline);
-            for b in self.camera_batches.iter().filter(|b| b.outline) {
+            let outlines = scene.lighting.outlines;
+            for b in self.camera_batches.iter().filter(|b| b.outline && outlines) {
                 let m = &self.meshes[b.mesh];
                 pass.set_vertex_buffer(0, m.vertices.slice(..));
                 pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -1177,7 +1267,7 @@ impl Renderer {
             data.extend_from_slice(&d.transform.to_flat());
             data.extend_from_slice(&[d.color[0], d.color[1], d.color[2], d.glow]);
             let [sway, water, paving] = d.surface.params();
-            data.extend_from_slice(&[sway, water, paving, 0.0]);
+            data.extend_from_slice(&[sway, water, paving, d.material.id()]);
         }
         if !data.is_empty() {
             self.queue
@@ -1382,6 +1472,88 @@ fn create_ui(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u
         vertices: create_ui_vertex_buffer(device, 1024),
         vertex_capacity: 1024,
         vertex_count: 0,
+    }
+}
+
+fn material_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+/// 재질 텍스처 배열을 만들고 모든 칸을 `fill` 색으로 채운다
+fn create_material_array(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    srgb: bool,
+    fill: [u8; 4],
+) -> wgpu::Texture {
+    let size = material::TEXTURE_SIZE;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: material::MAX_MATERIALS,
+        },
+        mip_level_count: material::mip_count(size),
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: if srgb {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        },
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let plain: Vec<u8> = fill.repeat((size * size) as usize);
+    for layer in 0..material::MAX_MATERIALS {
+        write_material_layer(queue, &texture, layer, plain.clone());
+    }
+    texture
+}
+
+/// 한 칸에 그림과 작은 그림들(밉맵)을 쓴다
+fn write_material_layer(queue: &wgpu::Queue, texture: &wgpu::Texture, layer: u32, rgba: Vec<u8>) {
+    let mut size = material::TEXTURE_SIZE;
+    let mut level = rgba;
+    for mip in 0..material::mip_count(material::TEXTURE_SIZE) {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: mip,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: layer,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &level,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size * 4),
+                rows_per_image: Some(size),
+            },
+            wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+        );
+        if size > 1 {
+            level = material::half(&level, size);
+            size /= 2;
+        }
     }
 }
 

@@ -1,5 +1,5 @@
-// Terrive 툰 셰이더: 부드러운 셀 셰이딩 + 림 라이트 + 반구 환경광 + 접지 그늘 + 거리 안개
-// + 외곽선 + 구름 하늘. 결과는 HDR(1보다 밝을 수 있음)이고 후처리(post.wgsl)가 화면에 맞춘다.
+// Terrive 셰이더: 물리 기반(PBR) 셰이딩 + 사진 재질 텍스처 + 해 그림자 + 하늘빛 + 공기원근
+// + 구름 하늘 (+ 고르면 외곽선). 결과는 HDR이고 후처리(post.wgsl)가 화면에 맞춘다.
 
 struct Globals {
     view_proj: mat4x4<f32>,
@@ -20,6 +20,11 @@ struct Globals {
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(1) @binding(0) var shadow_map: texture_depth_2d;
 @group(1) @binding(1) var shadow_sampler: sampler_comparison;
+// 재질 텍스처 배열 (칸 = 재질 번호): 색(sRGB), 노멀(OpenGL), R: AO · G: 거칠기
+@group(1) @binding(2) var mat_albedo: texture_2d_array<f32>;
+@group(1) @binding(3) var mat_normal: texture_2d_array<f32>;
+@group(1) @binding(4) var mat_arm: texture_2d_array<f32>;
+@group(1) @binding(5) var mat_sampler: sampler;
 
 struct VIn {
     @location(0) pos: vec3<f32>,
@@ -30,7 +35,7 @@ struct VIn {
     @location(5) m2: vec4<f32>,
     @location(6) m3: vec4<f32>,
     @location(7) color: vec4<f32>,
-    @location(8) surface: vec4<f32>,   // x: 바람에 흔들림, y: 물, z: 돌길
+    @location(8) surface: vec4<f32>,   // x: 바람에 흔들림, y: 물, w: 재질 번호
 };
 
 // 장면 색과 함께 법선(xyz)·카메라까지 거리(w)를 적는다 (후처리의 구석 그늘·햇살·흐림용)
@@ -49,14 +54,24 @@ struct VOut {
     /// 스스로 빛나는 정도
     @location(3) glow: f32,
     @location(4) water: f32,
-    @location(5) paving: f32,
+    /// 재질 번호 (0: 텍스처 없음)
+    @location(5) material: f32,
+    /// 모델 좌표 위치와 법선 (몸에 붙어 다니는 옷 텍스처용)
+    @location(6) local: vec3<f32>,
+    @location(7) local_normal: vec3<f32>,
+    @location(8) sway: f32,
 };
 
 fn apply_fog(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
-    // 가까운 곳(카메라에서 30m 안)은 또렷하게, 그 뒤로 서서히 흐려진다
-    let d = max(distance(world, g.camera_pos.xyz) - 30.0, 0.0) * g.params.x * 1.15;
+    // 공기원근: 멀수록 하늘빛에 묻힌다 (가까운 곳은 또렷하게)
+    let dist = distance(world, g.camera_pos.xyz);
+    let d = max(dist - 25.0, 0.0) * g.params.x * 1.15;
     let f = 1.0 - exp(-d * d);
-    return mix(c, g.sky_horizon.rgb, clamp(f, 0.0, 1.0));
+    // 해 쪽을 볼 때는 안개가 햇빛을 받아 따뜻하게 빛난다
+    let dir = normalize(world - g.camera_pos.xyz);
+    let toward = pow(max(dot(dir, normalize(g.sun_dir.xyz)), 0.0), 6.0) * g.sun_dir.w;
+    let haze = mix(g.sky_horizon.rgb, g.sun_color.rgb * 1.2, toward * 0.6);
+    return mix(c, haze, clamp(f, 0.0, 1.0));
 }
 
 // sin을 쓰지 않는 해시 (GPU에서 큰 값의 sin은 정밀도가 떨어져 무늬가 네모나게 깨진다)
@@ -153,12 +168,178 @@ fn vs_main(v: VIn) -> VOut {
     o.color = v.color.rgb;
     o.glow = v.color.a;
     o.water = v.surface.y;
-    o.paving = v.surface.z;
+    o.material = v.surface.w;
+    o.local = v.pos;
+    o.local_normal = v.normal;
+    o.sway = v.surface.x;
     return o;
+}
+
+// ---------------------------------------------------------------- 재질 텍스처
+
+struct Surf {
+    albedo: vec3<f32>,
+    n: vec3<f32>,
+    rough: f32,
+    ao: f32,
+};
+
+// 재질마다: x 텍스처 한 장의 크기(m), y 펼치는 방식
+// (0: 위에서 내려다본 땅, 1: 면을 따라, 2: 세 방향 월드, 3: 세 방향 모델 좌표)
+const MATS = array<vec2<f32>, 13>(
+    vec2<f32>(1.0, 0.0),
+    vec2<f32>(2.6, 0.0),   // 1 잔디 땅
+    vec2<f32>(2.6, 0.0),   // 2 흙
+    vec2<f32>(2.2, 0.0),   // 3 돌길
+    vec2<f32>(2.2, 1.0),   // 4 칠한 벽
+    vec2<f32>(2.8, 1.0),   // 5 기와
+    vec2<f32>(1.4, 1.0),   // 6 나무판
+    vec2<f32>(1.2, 2.0),   // 7 나무껍질
+    vec2<f32>(2.0, 2.0),   // 8 바위
+    vec2<f32>(2.6, 0.0),   // 9 모래
+    vec2<f32>(2.6, 1.0),   // 10 콘크리트
+    vec2<f32>(0.35, 3.0),  // 11 옷감
+    vec2<f32>(0.22, 3.0),  // 12 뜨개
+);
+
+struct Tex {
+    albedo: vec3<f32>,
+    tn: vec3<f32>,   // 접선 공간 노멀
+    arm: vec2<f32>,  // AO, 거칠기
+};
+
+// 화면 한 칸만큼 움직일 때 위치 변화 (분기 안에서도 밉맵을 고를 수 있게 미리 구해 둔다)
+struct Grad {
+    wx: vec3<f32>,
+    wy: vec3<f32>,
+    lx: vec3<f32>,
+    ly: vec3<f32>,
+};
+
+fn tex_at(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, layer: i32) -> Tex {
+    var t: Tex;
+    t.albedo = textureSampleGrad(mat_albedo, mat_sampler, uv, layer, dx, dy).rgb;
+    t.tn = textureSampleGrad(mat_normal, mat_sampler, uv, layer, dx, dy).xyz * 2.0 - 1.0;
+    t.arm = textureSampleGrad(mat_arm, mat_sampler, uv, layer, dx, dy).rg;
+    return t;
+}
+
+fn mix_tex(a: Tex, b: Tex, k: f32) -> Tex {
+    var t: Tex;
+    t.albedo = mix(a.albedo, b.albedo, k);
+    t.tn = normalize(mix(a.tn, b.tn, k));
+    t.arm = mix(a.arm, b.arm, k);
+    return t;
+}
+
+/// 접선 공간 노멀 → 월드 (t: 텍스처 u 방향)
+fn to_world(tn: vec3<f32>, n: vec3<f32>, t0: vec3<f32>) -> vec3<f32> {
+    let t = normalize(t0 - n * dot(n, t0));
+    let b = cross(n, t);
+    return normalize(t * tn.x + b * tn.y + n * tn.z);
+}
+
+fn surface_of(i: VOut, n0: vec3<f32>, gr: Grad) -> Surf {
+    var s: Surf;
+    s.albedo = i.color;
+    s.n = n0;
+    s.rough = 0.6;
+    s.ao = 1.0;
+    let id = i32(round(i.material));
+    if (id <= 0 || id >= 13) {
+        return s;
+    }
+    let info = MATS[id];
+    let mode = i32(info.y);
+    let p = i.world / info.x;
+    let px = gr.wx / info.x;
+    let py = gr.wy / info.x;
+    var tx: Tex;
+    if (mode == 0) {
+        // 땅: 위에서 펼치고, 같은 무늬가 반복돼 보이지 않게 크게 돌린 두 번째 무늬와 섞는다
+        let uv = vec2<f32>(p.x, -p.z);
+        let dx = vec2<f32>(px.x, -px.z);
+        let dy = vec2<f32>(py.x, -py.z);
+        let a = tex_at(uv, dx, dy, id);
+        let r = mat2x2<f32>(0.8, -0.6, 0.6, 0.8);
+        let b = tex_at(r * uv * 0.43 + vec2<f32>(0.37, 0.71), r * dx * 0.43, r * dy * 0.43, id);
+        let k = smoothstep(0.3, 0.7, noise2(i.world.xz * 0.06));
+        tx = mix_tex(a, b, k);
+        s.n = to_world(tx.tn, n0, vec3<f32>(1.0, 0.0, 0.0));
+    } else if (mode == 1) {
+        // 면을 따라: 가로는 수평, 세로는 면의 위쪽 (지붕은 비탈 방향)
+        var t = vec3<f32>(1.0, 0.0, 0.0);
+        if (abs(n0.y) < 0.999) {
+            t = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), n0));
+        }
+        let b = cross(n0, t);
+        let uv = vec2<f32>(dot(p, t), dot(p, b));
+        tx = tex_at(uv, vec2<f32>(dot(px, t), dot(px, b)), vec2<f32>(dot(py, t), dot(py, b)), id);
+        s.n = to_world(tx.tn, n0, t);
+    } else {
+        // 세 방향에서 비춰 섞는다 (둥근 것)
+        var q = p;
+        var qx = px;
+        var qy = py;
+        var wn = n0;
+        if (mode == 3) {
+            q = i.local / info.x;
+            qx = gr.lx / info.x;
+            qy = gr.ly / info.x;
+            wn = normalize(i.local_normal);
+        }
+        var w = pow(abs(wn), vec3<f32>(4.0));
+        w = w / (w.x + w.y + w.z);
+        let tx_x = tex_at(q.zy, qx.zy, qy.zy, id);
+        let tx_y = tex_at(q.xz, qx.xz, qy.xz, id);
+        let tx_z = tex_at(q.xy, qx.xy, qy.xy, id);
+        tx.albedo = tx_x.albedo * w.x + tx_y.albedo * w.y + tx_z.albedo * w.z;
+        tx.arm = tx_x.arm * w.x + tx_y.arm * w.y + tx_z.arm * w.z;
+        let bump = vec3<f32>(0.0, tx_x.tn.y, tx_x.tn.x) * w.x
+            + vec3<f32>(tx_y.tn.x, 0.0, tx_y.tn.y) * w.y
+            + vec3<f32>(tx_z.tn.x, tx_z.tn.y, 0.0) * w.z;
+        let k = select(1.0, 0.5, mode == 3);
+        s.n = normalize(n0 + bump * k);
+    }
+    s.albedo = i.color * tx.albedo;
+    s.ao = tx.arm.x;
+    s.rough = clamp(tx.arm.y, 0.08, 1.0);
+    return s;
+}
+
+// ---------------------------------------------------------------- 빛 (PBR)
+
+fn ggx(ndh: f32, rough: f32) -> f32 {
+    let a = rough * rough;
+    let a2 = a * a;
+    let d = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / (3.14159 * d * d + 1e-5);
+}
+
+fn smith(ndv: f32, ndl: f32, rough: f32) -> f32 {
+    let k = (rough + 1.0) * (rough + 1.0) / 8.0;
+    let gv = ndv / (ndv * (1.0 - k) + k);
+    let gl = ndl / (ndl * (1.0 - k) + k);
+    return gv * gl;
+}
+
+fn fresnel(cos_t: f32, f0: vec3<f32>) -> vec3<f32> {
+    return f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - cos_t, 5.0);
+}
+
+/// 하늘에서 오는 빛 (방향별): 위는 하늘색, 아래는 땅에서 튄 빛
+fn sky_light(dir: vec3<f32>) -> vec3<f32> {
+    let up = dir.y * 0.5 + 0.5;
+    return mix(g.ground_ambient.rgb, mix(g.sky_horizon.rgb, g.sky_top.rgb, smoothstep(0.5, 1.0, up)), smoothstep(0.2, 0.65, up));
 }
 
 @fragment
 fn fs_main(i: VOut) -> FOut {
+    var gr: Grad;
+    gr.wx = dpdx(i.world);
+    gr.wy = dpdy(i.world);
+    gr.lx = dpdx(i.local);
+    gr.ly = dpdy(i.local);
     var n = normalize(i.normal);
     let l = normalize(g.sun_dir.xyz);
     let view = normalize(g.camera_pos.xyz - i.world);
@@ -172,80 +353,80 @@ fn fs_main(i: VOut) -> FOut {
         n = normalize(n + vec3<f32>(wx, 0.0, wz) * 0.12 * i.water);
     }
 
-    // 부드러운 셀 셰이딩: 밝은 면/그림자 면 두 단계, 경계는 그림처럼 번지게
-    let ndl = dot(n, l);
-    let shade = mix(1.0, sun_visibility(i.world, n), g.params.w);
-    let band = smoothstep(-0.04, 0.22, ndl);
-    let lit = band * g.sun_dir.w * shade;
-    var light = mix(g.shadow_color.rgb, g.sun_color.rgb, lit);
-    // 명암 경계에 도는 따뜻한 빛 (피부·천이 살아 보이게)
-    let terminator = band * (1.0 - band) * 4.0 * shade;
-    light += g.sun_color.rgb * vec3<f32>(1.0, 0.55, 0.35) * terminator * 0.12 * g.sun_dir.w;
-
-    // 반구 환경광: 위쪽 면은 하늘색, 아래쪽 면은 땅색을 받는다
-    let hemi = mix(g.ground_ambient.rgb, g.sky_top.rgb, n.y * 0.5 + 0.5);
-    light += hemi * 0.3;
-
-    // 접지 그늘: 벽·줄기·사람 발치가 땅에 닿는 곳을 살짝 어둡게 (바닥면은 그대로)
-    let upright = 1.0 - smoothstep(0.5, 0.85, n.y);
-    let contact = mix(0.68, 1.0, smoothstep(0.0, 0.8, i.world.y));
-    light *= mix(1.0, contact, upright);
-
-    // 땅: 넓은 면이 단색으로 보이지 않게 물감 얼룩 같은 색 변화
-    var base = i.color;
-    if (n.y > 0.8 && i.world.y < 0.08 && i.water <= 0.0) {
-        let q = i.world.xz;
-        let big = fbm(q * 0.045);
-        let small = noise2(q * 0.6);
-        base *= 0.86 + big * 0.26 + small * 0.06;
-        base = mix(base, base * vec3<f32>(1.12, 1.05, 0.7), smoothstep(0.55, 0.75, big) * 0.5);
+    var s = surface_of(i, n, gr);
+    // 땅: 넓은 면의 큰 얼룩 (멀리서 같은 무늬가 반복돼 보이지 않게)
+    if (n.y > 0.8 && i.world.y < 0.3 && i.water <= 0.0) {
+        let big = fbm(i.world.xz * 0.035);
+        s.albedo *= 0.82 + big * 0.36;
+        s.albedo = mix(s.albedo, s.albedo * vec3<f32>(1.1, 1.04, 0.78), smoothstep(0.55, 0.75, big) * 0.45);
     }
-    // 돌길: 줄마다 반 칸씩 엇갈린 돌, 돌마다 조금 다른 색, 어두운 줄눈과 밝은 모서리
-    if (i.paving > 0.0) {
-        let size = vec2<f32>(0.9, 0.6);
-        var q = i.world.xz / size;
-        let row = floor(q.y);
-        q.x += fract(row * 0.5) * 1.0;
-        let cell = floor(q);
-        let f = fract(q) - 0.5;
-        // 돌 가장자리까지 거리 (미터)
-        let edge = min((0.5 - abs(f.x)) * size.x, (0.5 - abs(f.y)) * size.y);
-        let px = length(fwidth(i.world.xz));
-        let grout = 1.0 - smoothstep(0.008, 0.026 + px, edge);
-        let tone = hash2(cell + vec2<f32>(17.0, 3.0));
-        let warm = hash2(cell * 1.7 + vec2<f32>(5.0, 11.0));
-        var stone = base * (0.9 + tone * 0.16);
-        stone = mix(stone, stone * vec3<f32>(1.05, 1.0, 0.9), warm * 0.5);
-        // 돌 윗면 가장자리가 해 쪽으로 살짝 밝다 (둥글게 깎인 느낌)
-        let bevel = smoothstep(0.04, 0.09, edge) * (1.0 - smoothstep(0.09, 0.16, edge));
-        stone *= 1.0 + bevel * 0.05;
-        // 멀리서는 무늬가 반짝이지 않게 줄인다
-        let near = 1.0 - smoothstep(0.05, 0.14, px);
-        base = mix(base, mix(stone, base * 0.8, grout), i.paving * near);
+    let skin = i.material > 50.0;
+    let foliage = i.sway > 0.5;
+    if (skin) {
+        s.rough = 0.5;
     }
-    var c = base * light;
+    if (foliage) {
+        s.rough = 0.7;
+    }
+    if (i.water > 0.0) {
+        s.rough = 0.06;
+    }
+    n = s.n;
 
-    // 부드러운 하이라이트
+    let ndl_raw = dot(n, l);
+    let ndl = max(ndl_raw, 0.0);
+    let ndv = max(dot(n, view), 1e-3);
     let h = normalize(l + view);
-    c += g.sun_color.rgb * smoothstep(0.94, 0.99, dot(n, h)) * 0.07 * lit;
+    let ndh = max(dot(n, h), 0.0);
+    let shadow = mix(1.0, sun_visibility(i.world, i.normal), g.params.w);
+    let sun = g.sun_color.rgb * g.sun_dir.w * 2.6;
 
-    // 림 라이트: 가장자리를 밝게 띄워 캐릭터가 배경에서 도드라지게
-    let rim = 1.0 - max(dot(n, view), 0.0);
-    c += smoothstep(0.6, 0.8, rim) * 0.25 * mix(g.sky_horizon.rgb, g.sun_color.rgb, 0.6) * max(lit, 0.35);
+    // 해: 퍼지는 빛(램버트)과 반사광(GGX)
+    var diffuse_ndl = ndl;
+    if (skin) {
+        // 피부: 빛이 살 속으로 스며 경계가 부드럽고 살짝 붉다
+        diffuse_ndl = max((ndl_raw + 0.45) / 1.45, 0.0);
+    }
+    let f0 = vec3<f32>(0.04);
+    let f = fresnel(max(dot(h, view), 0.0), f0);
+    let spec = ggx(ndh, s.rough) * smith(ndv, ndl, s.rough) * f / (4.0 * ndv * max(ndl, 1e-3) + 1e-3);
+    var c = (s.albedo * (1.0 - f) / 3.14159 * diffuse_ndl * 3.14159 + spec * ndl) * sun * shadow;
+    if (skin) {
+        let scatter = max(diffuse_ndl - ndl, 0.0);
+        c += s.albedo * vec3<f32>(1.0, 0.35, 0.25) * scatter * sun * 0.25 * shadow;
+    }
+    // 잎: 해를 등지면 빛이 비쳐 보인다
+    if (foliage) {
+        c += s.albedo * vec3<f32>(1.1, 1.2, 0.6) * max(-ndl_raw, 0.0) * sun * 0.3 * shadow;
+    }
+
+    // 하늘빛: 퍼지는 빛은 법선 방향의 하늘색, 반사는 비친 방향의 하늘색
+    let ambient = sky_light(n) * 1.15;
+    var ao = s.ao;
+    // 접지 그늘: 벽·줄기·사람 발치가 땅에 닿는 곳
+    let upright = 1.0 - smoothstep(0.5, 0.85, n.y);
+    ao *= mix(1.0, mix(0.72, 1.0, smoothstep(0.0, 0.7, i.world.y)), upright);
+    c += s.albedo * ambient * ao;
+    let r = reflect(-view, n);
+    let fr = fresnel(ndv, f0) * (1.0 - s.rough) * (1.0 - s.rough);
+    c += sky_light(r) * fr * ao * 0.9;
+    // 옷감: 가장자리가 부드럽게 빛난다
+    if (i.material > 10.5 && i.material < 12.5) {
+        c += s.albedo * sky_light(n) * pow(1.0 - ndv, 3.0) * 0.5;
+    }
 
     // 물: 하늘이 비치고, 햇빛이 반짝인다
     if (i.water > 0.0) {
-        let fres = pow(rim, 3.0);
-        c = mix(c, g.sky_horizon.rgb * 1.05, fres * 0.55 * i.water);
-        let spec = pow(max(dot(n, h), 0.0), 220.0);
-        c += g.sun_color.rgb * spec * 3.5 * lit * i.water;
+        let fres = pow(1.0 - ndv, 3.0);
+        c = mix(c, sky_light(r) * 1.05, fres * 0.6 * i.water);
+        c += g.sun_color.rgb * pow(ndh, 400.0) * 6.0 * shadow * g.sun_dir.w * i.water;
     }
 
     // 빛나는 물체: 빛과 상관없이 제 색보다 밝게 (후처리에서 빛이 번진다)
-    c = mix(c, i.color * (1.7 + 0.9 * (1.0 - rim)), i.glow);
+    c = mix(c, i.color * (1.7 + 0.9 * ndv), i.glow);
 
     // 빛나는 것은 구석 그늘을 받지 않게 법선을 비운다
-    let gn = select(n, vec3<f32>(0.0), i.glow > 0.5);
+    let gn = select(i.normal, vec3<f32>(0.0), i.glow > 0.5);
     return FOut(vec4<f32>(apply_fog(c, i.world), 1.0),
                 vec4<f32>(gn, distance(i.world, g.camera_pos.xyz)));
 }
@@ -265,7 +446,10 @@ fn vs_outline(v: VIn) -> VOut {
     o.color = v.color.rgb;
     o.glow = v.color.a;
     o.water = 0.0;
-    o.paving = 0.0;
+    o.material = 0.0;
+    o.local = v.pos;
+    o.local_normal = v.normal;
+    o.sway = 0.0;
     return o;
 }
 

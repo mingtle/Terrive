@@ -19,8 +19,9 @@ use crate::Meshes;
 use crate::components::{Model, NightLight, Part};
 use crate::models::Models;
 
-const GRASS: Rgb = [0.36, 0.66, 0.24];
-const ROAD: Rgb = [0.86, 0.80, 0.66];
+/// 사진 재질 위에 곱하는 색 (텍스처가 이미 제 색을 가진다)
+const GRASS: Rgb = [0.78, 1.00, 0.55];
+const ROAD: Rgb = [1.00, 0.97, 0.92];
 const LEAF_GREENS: [Rgb; 4] = [
     [0.22, 0.58, 0.20],
     [0.35, 0.70, 0.22],
@@ -34,8 +35,8 @@ const FLOWERS: [Rgb; 4] = [
     [0.70, 0.55, 1.00],
     [1.00, 1.00, 0.95],
 ];
-const TRUNK: Rgb = [0.45, 0.28, 0.16];
-const ROCK: Rgb = [0.58, 0.58, 0.66];
+const TRUNK: Rgb = [0.85, 0.75, 0.65];
+const ROCK: Rgb = [0.95, 0.95, 0.95];
 
 const WALLS: [Rgb; 5] = [
     [0.93, 0.92, 0.86],
@@ -107,6 +108,7 @@ fn part(mesh: MeshId, pos: Vec3, scale: Vec3, color: Rgb, outline: bool) -> Part
         outline,
         night: NightLight::None,
         surface: terrive_render::Surface::Solid,
+        material: terrive_render::Material::Plain,
     }
 }
 
@@ -120,7 +122,8 @@ fn pond_parts(meshes: &Meshes) -> Vec<Part> {
             Vec3::new((r + 0.8) * 2.0, 0.1, (r + 0.8) * 2.0),
             SAND,
             false,
-        ),
+        )
+        .material(terrive_render::Material::Sand),
         part(
             meshes.sphere,
             Vec3::Y * 0.0,
@@ -368,6 +371,7 @@ pub fn festival_draws(meshes: &Meshes, time: f32, out: &mut Vec<terrive_render::
             outline: true,
             glow: 0.0,
             surface: terrive_render::Surface::Solid,
+            material: terrive_render::Material::Plain,
         });
         tops.push(at + Vec3::Y * 3.1);
     }
@@ -386,6 +390,7 @@ pub fn festival_draws(meshes: &Meshes, time: f32, out: &mut Vec<terrive_render::
                 outline: true,
                 glow: 0.9,
                 surface: terrive_render::Surface::Solid,
+                material: terrive_render::Material::Plain,
             });
         }
     }
@@ -468,7 +473,10 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
         world,
         OUTDOOR,
         Transform::default(),
-        vec![part(meshes.plane, Vec3::ZERO, Vec3::ONE, GRASS, false)],
+        vec![
+            part(meshes.plane, Vec3::ZERO, Vec3::ONE, GRASS, false)
+                .material(terrive_render::Material::Grass),
+        ],
     );
     let models = world.try_resource::<Models>();
     let lamp = models
@@ -503,7 +511,7 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
                     ROAD,
                     false,
                 )
-                .surface(terrive_render::Surface::Paving),
+                .material(terrive_render::Material::Cobble),
             ],
         );
     }
@@ -581,7 +589,8 @@ fn prop_parts(prop: &Prop, meshes: &Meshes) -> Vec<Part> {
                     Vec3::new(0.35 * s, trunk_h, 0.35 * s),
                     TRUNK,
                     true,
-                ),
+                )
+                .material(terrive_render::Material::Bark),
                 part(
                     meshes.sphere,
                     Vec3::Y * (trunk_h + crown * 0.35),
@@ -602,13 +611,16 @@ fn prop_parts(prop: &Prop, meshes: &Meshes) -> Vec<Part> {
         }
         PropKind::Pine { leaf } => {
             let green = LEAF_GREENS[*leaf as usize % LEAF_GREENS.len()];
-            let mut parts = vec![part(
-                meshes.cube,
-                Vec3::Y * (0.5 * s),
-                Vec3::new(0.3 * s, s, 0.3 * s),
-                TRUNK,
-                true,
-            )];
+            let mut parts = vec![
+                part(
+                    meshes.cube,
+                    Vec3::Y * (0.5 * s),
+                    Vec3::new(0.3 * s, s, 0.3 * s),
+                    TRUNK,
+                    true,
+                )
+                .material(terrive_render::Material::Bark),
+            ];
             for (i, (w, h)) in [(2.2, 1.8), (1.7, 1.5), (1.1, 1.3)].into_iter().enumerate() {
                 parts.push(
                     part(
@@ -623,13 +635,16 @@ fn prop_parts(prop: &Prop, meshes: &Meshes) -> Vec<Part> {
             }
             parts
         }
-        PropKind::Rock => vec![part(
-            meshes.sphere,
-            Vec3::Y * (0.15 * s),
-            Vec3::new(1.3 * s, 0.8 * s, s),
-            ROCK,
-            true,
-        )],
+        PropKind::Rock => vec![
+            part(
+                meshes.sphere,
+                Vec3::Y * (0.15 * s),
+                Vec3::new(1.3 * s, 0.8 * s, s),
+                ROCK,
+                true,
+            )
+            .material(terrive_render::Material::Rock),
+        ],
         PropKind::Flowers { color, offsets } => {
             let color = FLOWERS[*color as usize % FLOWERS.len()];
             offsets
@@ -674,6 +689,14 @@ fn face_yaw(side: f32) -> f32 {
 
 /// Blender 부품으로 조립한 건물: 받침돌, 박공지붕과 굴뚝(집·가게), 창틀 창문과 덧창, 화분,
 /// 처마 달린 현관, 벽 등불, 가게 진열창과 차양, 회사 유리 출입구와 옥상 실외기
+/// 건물 벽 재질: 회사는 콘크리트, 집과 가게는 칠한 벽
+fn wall_material(b: &Building) -> terrive_render::Material {
+    match b.kind {
+        BuildingKind::Office => terrive_render::Material::Concrete,
+        _ => terrive_render::Material::Plaster,
+    }
+}
+
 fn kit_building_parts(b: &Building, meshes: &Meshes, kit: &crate::models::Kit) -> Vec<Part> {
     let (w, d, h) = (b.footprint.width(), b.footprint.depth(), b.height);
     let wall = WALLS[b.color as usize % WALLS.len()];
@@ -693,7 +716,8 @@ fn kit_building_parts(b: &Building, meshes: &Meshes, kit: &crate::models::Kit) -
             Vec3::new(w, h, d),
             wall,
             true,
-        ),
+        )
+        .material(wall_material(b)),
         // 받침돌: 벽 아래 띠
         part(
             meshes.cube,
@@ -701,7 +725,8 @@ fn kit_building_parts(b: &Building, meshes: &Meshes, kit: &crate::models::Kit) -
             Vec3::new(w + 0.16, 0.4, d + 0.16),
             PLINTH,
             true,
-        ),
+        )
+        .material(terrive_render::Material::Concrete),
     ];
     let put = |name: &str, at: Mat4, parts: &mut Vec<Part>| {
         kit.place(name, at, colors, parts);
@@ -860,13 +885,16 @@ fn building_parts(b: &Building, meshes: &Meshes) -> Vec<Part> {
     let wall = WALLS[b.color as usize % WALLS.len()];
     let roof = ROOFS[b.color as usize % ROOFS.len()];
     let center = b.footprint.center();
-    let mut parts = vec![part(
-        meshes.cube,
-        Vec3::Y * (h / 2.0),
-        Vec3::new(w, h, d),
-        wall,
-        true,
-    )];
+    let mut parts = vec![
+        part(
+            meshes.cube,
+            Vec3::Y * (h / 2.0),
+            Vec3::new(w, h, d),
+            wall,
+            true,
+        )
+        .material(wall_material(b)),
+    ];
 
     // 지붕: 회사는 평평한 옥상, 집과 가게는 네모뿔 지붕
     match b.kind {
@@ -891,6 +919,7 @@ fn building_parts(b: &Building, meshes: &Meshes) -> Vec<Part> {
                 outline: true,
                 night: NightLight::None,
                 surface: terrive_render::Surface::Solid,
+                material: terrive_render::Material::RoofTiles,
             });
         }
     }
@@ -949,13 +978,16 @@ fn room_parts(zone: ZoneId, hx: f32, hz: f32, meshes: &Meshes) -> Vec<Part> {
     let wh = INTERIOR_WALL_HEIGHT;
     let gap = 1.3;
     let home = zone == HOME;
-    let mut parts = vec![part(
-        meshes.quad,
-        Vec3::Y * 0.01,
-        Vec3::new(hx * 2.0, 1.0, hz * 2.0),
-        if home { HOME_FLOOR } else { FLOOR },
-        false,
-    )];
+    let mut parts = vec![
+        part(
+            meshes.quad,
+            Vec3::Y * 0.01,
+            Vec3::new(hx * 2.0, 1.0, hz * 2.0),
+            if home { HOME_FLOOR } else { FLOOR },
+            false,
+        )
+        .material(terrive_render::Material::Wood),
+    ];
     if zone == OFFICE {
         // 책상 구역 카펫
         for x in [-6.25, 6.25] {

@@ -20,6 +20,7 @@ mod scenery;
 mod screenshot;
 mod skeleton;
 mod systems;
+mod textures;
 mod weather;
 
 use terrive_core::WorldClock;
@@ -450,6 +451,7 @@ impl App for Client {
         if let Err(e) = renderer.set_font(FONT) {
             eprintln!("글꼴을 읽지 못했습니다 (글자 없이 실행): {e}");
         }
+        textures::load(&mut renderer);
         let meshes = Meshes::upload(&mut renderer);
         self.world.insert_resource(meshes);
         let models = models::Models::upload(&mut renderer);

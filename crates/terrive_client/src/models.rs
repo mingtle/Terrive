@@ -13,6 +13,7 @@ use terrive_shared::map::FurnitureKind;
 
 use crate::components::{NightLight, Part};
 use crate::skeleton::Bone;
+use terrive_render::Material;
 
 const STREET_LAMP: &[u8] = include_bytes!("../../../assets/models/street_lamp.glb");
 const FISH_STALL: &[u8] = include_bytes!("../../../assets/models/fish_stall.glb");
@@ -312,6 +313,7 @@ struct Look {
     /// 캐릭터 부위가 붙은 뼈
     bone: Option<Bone>,
     feature: Feature,
+    material: Material,
 }
 
 fn look_of(full: &str, color: Rgb) -> Look {
@@ -348,6 +350,7 @@ fn look_of(full: &str, color: Rgb) -> Look {
         },
         bone: Bone::from_name(full),
         feature: Feature::of(name),
+        material: material_of(name),
         surface: if name.contains("leaves") || name.contains("sway") {
             Surface::Foliage
         } else if name.contains("awning") || name.contains("scallop") || name.contains("cloth") {
@@ -360,11 +363,44 @@ fn look_of(full: &str, color: Rgb) -> Look {
     }
 }
 
+/// 물체 이름의 "mat_<재질>"로 텍스처 재질을 고른다 (예: "wall_mat_plaster")
+fn material_of(name: &str) -> Material {
+    let Some((_, rest)) = name.split_once("mat_") else {
+        return Material::Plain;
+    };
+    let key = rest.split(['_', '.']).next().unwrap_or("");
+    Material::TEXTURED
+        .into_iter()
+        .chain([Material::Skin])
+        .find(|m| m.file_name() == key)
+        .unwrap_or(Material::Plain)
+}
+
+/// Blender 재질 이름으로 사진 재질을 고른다 (props.py의 재질 이름들)
+fn material_from_blender(name: &str) -> Material {
+    // Blender가 같은 이름을 다시 쓰면 "wood.001"처럼 붙인다
+    let name = name.split('.').next().unwrap_or("");
+    match name {
+        "wood" | "plank" | "post" | "crate" | "slat" | "counter" | "desk" | "leg" => Material::Wood,
+        "stone" => Material::Rock,
+        "soil" => Material::Dirt,
+        "wall_tint" => Material::Plaster,
+        "roof_tint" => Material::RoofTiles,
+        "tint_outfit" | "tint_pants" | "sofa" | "rug" | "bedding" | "pillow" => Material::Cloth,
+        "tint_hat" | "pom" | "sock" => Material::Knit,
+        "tint_skin" | "cheek" => Material::Skin,
+        _ => Material::Plain,
+    }
+}
+
 /// 모델 조각들을 생김새별로 메시 하나씩으로 합친다 (변환은 정점에 굽는다)
 fn merge(parts: Vec<terrive_render::ModelPart>) -> Vec<(Look, MeshData)> {
     let mut groups: Vec<(Look, MeshData)> = Vec::new();
     for p in parts {
-        let look = look_of(&p.name, p.color);
+        let mut look = look_of(&p.name, p.color);
+        if look.material == Material::Plain {
+            look.material = material_from_blender(&p.material);
+        }
         let i = match groups.iter().position(|(l, _)| *l == look) {
             Some(i) => i,
             None => {
@@ -400,6 +436,7 @@ fn rig(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Option<CharacterRi
                 outline: look.outline,
                 night: look.night,
                 surface: look.surface,
+                material: look.material,
             },
             tint: look.tint,
             feature: look.feature,
@@ -430,6 +467,7 @@ fn kit(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Kit {
                         outline: look.outline,
                         night: look.night,
                         surface: look.surface,
+                        material: look.material,
                     },
                     look.tint,
                 )
@@ -469,6 +507,7 @@ fn asset(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Asset {
                     outline: look.outline,
                     night: look.night,
                     surface: look.surface,
+                    material: look.material,
                 });
             }
             asset

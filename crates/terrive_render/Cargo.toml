@@ -11,3 +11,4 @@ pollster.workspace = true
 terrive_math.workspace = true
 ab_glyph.workspace = true
 gltf.workspace = true
+zune-jpeg.workspace = true

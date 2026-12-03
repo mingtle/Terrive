@@ -16,6 +16,8 @@ pub struct ModelPart {
     pub name: String,
     pub mesh: MeshData,
     pub color: Rgb,
+    /// Blender 재질 이름 (예: "wood")
+    pub material: String,
     /// 모델 원점 기준 변환
     pub transform: Mat4,
 }
@@ -78,14 +80,13 @@ fn visit(
                 Some(i) => i.into_u32().collect(),
                 None => (0..positions.len() as u32).collect(),
             };
-            let c = primitive
-                .material()
-                .pbr_metallic_roughness()
-                .base_color_factor();
+            let mat = primitive.material();
+            let c = mat.pbr_metallic_roughness().base_color_factor();
             out.push(ModelPart {
                 name: name.clone(),
                 mesh: MeshData::from_triangles(positions, normals, indices)?,
                 color: [c[0], c[1], c[2]],
+                material: mat.name().unwrap_or("").to_string(),
                 transform,
             });
         }

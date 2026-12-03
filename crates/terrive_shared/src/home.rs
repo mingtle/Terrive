@@ -4,8 +4,11 @@ use std::f32::consts::FRAC_PI_2;
 
 use terrive_math::Vec3;
 
-use crate::items::{ItemId, Placeable};
-use crate::map::{HOME_HALF_X, HOME_HALF_Z};
+use crate::items::{self, ItemId, Placeable};
+use crate::map::{FurnitureKind, HOME_HALF_X, HOME_HALF_Z, Rect};
+
+/// 문 앞(나가는 곳, 들어와 서는 곳)은 이만큼 비워 둔다 (가구로 막혀 갇히지 않게)
+const DOORWAY_CLEAR: f32 = 0.6;
 
 /// 한 집에 놓을 수 있는 가구 수
 pub const MAX_DECOR: usize = 40;
@@ -54,6 +57,38 @@ pub fn placement(position: Vec3, yaw: f32, shape: &Placeable) -> (f32, f32, f32)
     (x.clamp(-lx, lx), z.clamp(-lz, lz), snapped_yaw)
 }
 
+/// 바닥에서 가구가 차지하는 사각형 (90도 단위로 돌린 것을 반영)
+pub fn footprint(x: f32, z: f32, yaw: f32, shape: &Placeable) -> Rect {
+    let quarter = (yaw / FRAC_PI_2).round() as i32;
+    let (w, d) = if quarter.rem_euclid(2) == 1 {
+        (shape.depth, shape.width)
+    } else {
+        (shape.width, shape.depth)
+    };
+    Rect::centered(x, z, w, d)
+}
+
+/// 몸이 부딪히는 가구들의 사각형 (러그처럼 밟고 지나가는 것은 빼고)
+pub fn decor_boxes(pieces: &[DecorPiece]) -> Vec<Rect> {
+    pieces
+        .iter()
+        .filter_map(|p| {
+            let shape = items::item(p.item)?.furniture?;
+            (shape.kind != FurnitureKind::Rug).then(|| footprint(p.x, p.z, p.yaw, &shape))
+        })
+        .collect()
+}
+
+/// 이 자리에 놓으면 문 앞을 막는지 (`spots`: 나가는 곳, 들어와 서는 곳)
+pub fn blocks_doorway(x: f32, z: f32, yaw: f32, shape: &Placeable, spots: &[Vec3]) -> bool {
+    shape.kind != FurnitureKind::Rug
+        && spots.iter().any(|s| {
+            footprint(x, z, yaw, shape)
+                .grow(DOORWAY_CLEAR)
+                .contains(s.x, s.z)
+        })
+}
+
 /// 비어 있는 가장 작은 번호
 pub fn next_id(pieces: &[DecorPiece]) -> u32 {
     (1..)
@@ -84,6 +119,25 @@ mod tests {
             x <= HOME_HALF_X - 0.45 + 1e-6,
             "돌려 놓으면 깊이가 x 방향: {x}"
         );
+    }
+
+    #[test]
+    fn boxes_skip_rugs_and_turn_with_yaw() {
+        let piece = |item, yaw| DecorPiece {
+            id: 1,
+            item,
+            x: 1.0,
+            z: 2.0,
+            yaw,
+        };
+        let boxes = decor_boxes(&[piece(items::SOFA, FRAC_PI_2), piece(items::RUG, 0.0)]);
+        assert_eq!(boxes.len(), 1, "러그는 밟고 지나간다");
+        let b = boxes[0];
+        assert!((b.width() - 0.9).abs() < 1e-5 && (b.depth() - 2.2).abs() < 1e-5);
+
+        let door = Vec3::new(0.0, 0.0, 4.2);
+        assert!(blocks_doorway(0.0, 3.5, 0.0, &SOFA, &[door]));
+        assert!(!blocks_doorway(0.0, -2.0, 0.0, &SOFA, &[door]));
     }
 
     #[test]

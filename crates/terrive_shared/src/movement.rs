@@ -10,11 +10,26 @@ use crate::map::{
 };
 
 pub const GRAVITY: f32 = 20.0;
+
+/// 구역마다 지도 밖에서 더해진 장애물 (집에 놓은 가구 등).
+/// 서버와 클라이언트가 같은 내용을 가져야 예측이 서버 판정과 맞는다.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ZoneObstacles(pub std::collections::HashMap<ZoneId, Vec<Rect>>);
+
+impl ZoneObstacles {
+    pub fn get(&self, zone: ZoneId) -> &[Rect] {
+        self.0.get(&zone).map_or(&[], Vec::as_slice)
+    }
+}
 const TURN_RATE: f32 = 12.0;
 
 /// MoveInput을 가진 모든 Mover를 한 스텝 움직인다. 지도(SharedMap) 리소스가 필요하다.
 pub fn movement_system(world: &mut World, dt: f32) {
     let map: SharedMap = world.resource::<SharedMap>().clone();
+    let obstacles = world
+        .try_resource::<ZoneObstacles>()
+        .cloned()
+        .unwrap_or_default();
     let movers: Vec<_> = world
         .query2::<Mover, MoveInput>()
         .map(|(e, m, i)| (e, *m, *i))
@@ -26,14 +41,26 @@ pub fn movement_system(world: &mut World, dt: f32) {
         };
         let mut motion = world.get::<Motion>(e).copied().unwrap_or_default();
         let mut zone = world.get::<InZone>(e).copied().unwrap_or_default().0;
-        step(&mut t, &mut motion, &mut zone, &mover, &input, &map, dt);
+        let extra = obstacles.get(zone);
+        step(
+            &mut t,
+            &mut motion,
+            &mut zone,
+            &mover,
+            &input,
+            &map,
+            extra,
+            dt,
+        );
         world.insert(e, t);
         world.insert(e, motion);
         world.insert(e, InZone(zone));
     }
 }
 
-/// 한 존재의 이동 한 스텝 (순수 함수: 테스트·예측·서버 판정에 공용)
+/// 한 존재의 이동 한 스텝 (순수 함수: 테스트·예측·서버 판정에 공용).
+/// `extra`: 지금 구역에 더 놓인 장애물 (ZoneObstacles).
+#[allow(clippy::too_many_arguments)]
 pub fn step(
     t: &mut Transform,
     motion: &mut Motion,
@@ -41,6 +68,7 @@ pub fn step(
     mover: &Mover,
     input: &MoveInput,
     map: &WorldMap,
+    extra: &[Rect],
     dt: f32,
 ) {
     let Some(def) = map.zone(*zone) else {
@@ -108,6 +136,9 @@ pub fn step(
     }
     motion.on_ground = t.position.y <= 0.0;
 
+    for b in extra {
+        push_out_of_box(t, mover.body_radius, b);
+    }
     collide(t, mover.body_radius, def);
 
     // 문: 트리거 영역에 들어가면 연결된 구역으로

@@ -239,7 +239,9 @@ pub fn net_receive(world: &mut World, dt: f32) {
                         }
                         // 새 접속: 입력 순번을 처음부터 다시 센다
                         if let Some(sim) = world.try_resource_mut::<LocalSim>() {
+                            let obstacles = std::mem::take(&mut sim.predictor.obstacles);
                             sim.predictor = Predictor::new(sim.predictor.body);
+                            sim.predictor.obstacles = obstacles;
                         }
                         net.sent.clear();
                         net.my_last_tick = 0;

@@ -13,6 +13,7 @@ use terrive_shared::items::{self, ItemId, object_particle};
 use terrive_shared::map::{
     HOME_DOOR_REACH, OUTDOOR, SharedMap, ZoneId, home_zone_of, horizontal_distance, is_home,
 };
+use terrive_shared::movement::ZoneObstacles;
 use terrive_shared::protocol::{MAX_WHOIS, ServerMsg};
 use terrive_store::{DecorRecord, Job};
 
@@ -117,6 +118,19 @@ impl Server {
         for zone in zones {
             self.send_decor_to_zone(zone);
         }
+    }
+
+    /// 이 사람 집의 가구를 몸이 부딪히는 장애물로 반영한다
+    pub(super) fn refresh_obstacles(&mut self, account: u64) {
+        let boxes = self
+            .homes
+            .get(&account)
+            .map(|p| home::decor_boxes(p))
+            .unwrap_or_default();
+        self.world
+            .resource_mut::<ZoneObstacles>()
+            .0
+            .insert(home_zone_of(account), boxes);
     }
 
     fn save_home(&self, account: u64) {
@@ -278,6 +292,11 @@ impl Server {
             return true;
         }
         let (x, z, yaw) = home::placement(t.position, t.yaw, &shape);
+        let map: SharedMap = self.world.resource::<SharedMap>().clone();
+        if home::blocks_doorway(x, z, yaw, &shape, &[map.home_exit, map.home_arrival]) {
+            self.notice(from, "문 앞은 비워 둬야 해요. 다른 곳을 보고 놓아 주세요");
+            return true;
+        }
         let pieces = self.homes.entry(account).or_default();
         pieces.push(DecorPiece {
             id: home::next_id(pieces),
@@ -287,6 +306,7 @@ impl Server {
             yaw,
         });
         self.save_home(account);
+        self.refresh_obstacles(account);
         self.wallet_changed(from);
         self.send_decor_to_zone(zone);
         self.notice(
@@ -330,6 +350,7 @@ impl Server {
             p.remove(found);
         }
         self.save_home(account);
+        self.refresh_obstacles(account);
         self.wallet_changed(from);
         self.send_decor_to_zone(zone);
         let name = items::item(item).map_or("가구", |d| d.name);

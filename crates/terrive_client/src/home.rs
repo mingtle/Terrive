@@ -32,6 +32,12 @@ pub fn apply_decor(world: &mut World, zone: ZoneId, owner: String, pieces: Vec<D
         Some(meshes) => crate::scenery::spawn_decor(world, zone, &pieces, &meshes),
         None => Vec::new(),
     };
+    // 내 캐릭터 예측도 서버처럼 가구에 부딪히게
+    if let Some(sim) = world.try_resource_mut::<crate::local::LocalSim>() {
+        let obstacles = &mut sim.predictor.obstacles.0;
+        obstacles.clear();
+        obstacles.insert(zone, terrive_shared::home::decor_boxes(&pieces));
+    }
     let view = world.resource_mut::<HomeView>();
     view.zone = Some(zone);
     view.owner = owner;

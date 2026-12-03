@@ -44,6 +44,8 @@ pub struct Predictor {
     history: VecDeque<InputFrame>,
     next_seq: u32,
     last_ack: u32,
+    /// 집 가구 같은 더해진 장애물 (서버가 쓰는 것과 같게 맞춰 둔다)
+    pub obstacles: movement::ZoneObstacles,
 }
 
 impl Predictor {
@@ -54,6 +56,7 @@ impl Predictor {
             history: VecDeque::with_capacity(HISTORY),
             next_seq: 1,
             last_ack: 0,
+            obstacles: Default::default(),
         }
     }
 
@@ -100,6 +103,7 @@ impl Predictor {
     }
 
     fn apply(&mut self, frame: &InputFrame, map: &WorldMap, dt: f32) {
+        let zone = self.body.zone;
         movement::step(
             &mut self.body.transform,
             &mut self.body.motion,
@@ -107,6 +111,7 @@ impl Predictor {
             &self.mover,
             &frame.to_input(),
             map,
+            self.obstacles.get(zone),
             dt,
         );
     }
@@ -158,6 +163,7 @@ mod tests {
                 &self.mover,
                 &f.to_input(),
                 map,
+                &[],
                 TICK_DT,
             );
             self.ack = f.seq;

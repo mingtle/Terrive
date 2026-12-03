@@ -157,6 +157,8 @@ impl Server {
             );
         }
         world.insert_resource::<SharedMap>(map);
+        // 집에 놓인 가구처럼 지도 밖에서 더해지는 장애물
+        world.insert_resource(terrive_shared::movement::ZoneObstacles::default());
 
         Self {
             endpoint,
@@ -665,6 +667,7 @@ impl Server {
             pieces
         });
         self.home_owner_names.insert(id, name.clone());
+        self.refresh_obstacles(id);
         let client = Client {
             id,
             entity,
@@ -1921,6 +1924,77 @@ mod tests {
     }
 
     #[test]
+    fn placed_furniture_blocks_walking_but_not_the_door() {
+        let (mut server, server_addr) = new_server(&MemoryStore::new());
+        let mut a = client_of(server_addr);
+        let (me, account) = join(&mut server, server_addr, &mut a, 11);
+        let map = server.world.resource::<SharedMap>().clone();
+        let send = |ep: &mut SecureClient, msg: ClientMsg| ep.send(server_addr, &msg.encode());
+        let home = home_zone_of(account);
+        server.world.insert(me, InZone(home));
+        server
+            .clients
+            .values_mut()
+            .find(|c| c.id == account)
+            .unwrap()
+            .wallet
+            .add(items::BOOKSHELF, 2);
+
+        // 문 쪽을 보고 문 앞에 놓으려 하면 거절
+        server
+            .world
+            .insert(me, Transform::at(map.home_arrival).with_yaw(0.0));
+        send(
+            &mut a,
+            ClientMsg::UseItem {
+                request: 1,
+                item: items::BOOKSHELF,
+            },
+        );
+        deliver(&mut server);
+        assert!(server.homes[&account].is_empty(), "문 앞은 막을 수 없다");
+
+        // 방 안쪽을 보고 놓으면 된다
+        server.world.insert(
+            me,
+            Transform::at(Vec3::new(0.0, 0.0, -1.0)).with_yaw(std::f32::consts::PI),
+        );
+        send(
+            &mut a,
+            ClientMsg::UseItem {
+                request: 2,
+                item: items::BOOKSHELF,
+            },
+        );
+        deliver(&mut server);
+        assert_eq!(server.homes[&account].len(), 1);
+        let shelf = server.homes[&account][0];
+
+        // 책장을 향해 걸어가도 뚫고 지나가지 못한다
+        let mut seq = 0;
+        for _ in 0..90 {
+            seq += 1;
+            let dz = if shelf.z < -1.0 { -1.0 } else { 1.0 };
+            send(
+                &mut a,
+                ClientMsg::Input {
+                    frames: vec![frame(seq, 0.0, dz)],
+                },
+            );
+            deliver(&mut server);
+            server.tick(TICK_DT);
+        }
+        let p = position(&server, me);
+        let shape = items::item(items::BOOKSHELF).unwrap().furniture.unwrap();
+        let body = Mover::default().body_radius;
+        let fp = terrive_shared::home::footprint(shelf.x, shelf.z, shelf.yaw, &shape);
+        assert!(
+            !fp.grow(body - 0.01).contains(p.x, p.z),
+            "가구 안으로 들어가면 안 된다: {p:?} / {fp:?}"
+        );
+    }
+
+    #[test]
     fn homes_decorating_and_visiting_neighbors() {
         let store = MemoryStore::new();
         let (mut server, server_addr) = new_server(&store);
@@ -2043,7 +2117,10 @@ mod tests {
         deliver(&mut server);
         assert!(server.homes[&account_a].is_empty());
 
-        // 다시 놓고, 문 앞에서 나가면 들어온 입구로
+        // 방 안쪽을 보고 다시 놓고, 문 앞에서 나가면 들어온 입구로
+        server
+            .world
+            .insert(pa, Transform::at(Vec3::ZERO).with_yaw(std::f32::consts::PI));
         send(
             &mut a,
             ClientMsg::UseItem {

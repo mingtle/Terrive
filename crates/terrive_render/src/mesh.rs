@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use terrive_math::Vec3;
+use terrive_math::{Mat4, Vec3};
 
 pub(crate) const FLOATS_PER_VERTEX: usize = 9;
 
@@ -71,6 +71,33 @@ impl MeshData {
                 Ok(m)
             }
         }
+    }
+
+    /// 다른 메시를 변환해서 이 메시에 붙인다. 여러 조각을 한 번에 그리도록 합칠 때 쓴다.
+    pub fn append(&mut self, other: &MeshData, transform: Mat4) {
+        let base = self.positions.len() as u32;
+        // 법선은 역행렬의 전치로 옮겨야 늘린 모양에서도 면에 수직이다
+        let inv = transform.inverse().unwrap_or(Mat4::IDENTITY);
+        let c = inv.cols;
+        self.positions.extend(
+            other
+                .positions
+                .iter()
+                .map(|p| transform.transform_point(*p)),
+        );
+        self.normals.extend(other.normals.iter().map(|n| {
+            let m = Vec3::new(
+                c[0][0] * n.x + c[0][1] * n.y + c[0][2] * n.z,
+                c[1][0] * n.x + c[1][1] * n.y + c[1][2] * n.z,
+                c[2][0] * n.x + c[2][1] * n.y + c[2][2] * n.z,
+            );
+            if m.length() > 1e-12 {
+                m.normalize()
+            } else {
+                *n
+            }
+        }));
+        self.indices.extend(other.indices.iter().map(|i| i + base));
     }
 
     pub fn vertex_count(&self) -> usize {
@@ -198,6 +225,24 @@ mod tests {
             let [a, b, c] = [0, 1, 2].map(|i| m.positions[t[i] as usize]);
             let face = (b - a).cross(c - a);
             assert!(face.dot(m.normals[t[0] as usize]) > 0.0, "뒤집힌 삼각형");
+        }
+    }
+
+    /// 붙인 조각은 변환된 위치에 있고, 늘려도 법선이 면에 수직이며 감김이 유지된다
+    #[test]
+    fn append_bakes_transform() {
+        let mut m = MeshData::default();
+        m.append(&MeshData::cube(), Mat4::IDENTITY);
+        let t = Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0))
+            * Mat4::from_scale(Vec3::new(4.0, 1.0, 1.0));
+        m.append(&MeshData::cube(), t);
+        assert_eq!(m.vertex_count(), 48);
+        assert_eq!(m.indices.len(), 72);
+        let (lo, hi) = m.bounds().unwrap();
+        assert!((lo.x + 0.5).abs() < 1e-5 && (hi.x - 7.0).abs() < 1e-5);
+        assert_outward(&m);
+        for n in &m.normals {
+            assert!((n.length() - 1.0).abs() < 1e-4);
         }
     }
 

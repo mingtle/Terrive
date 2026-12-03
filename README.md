@@ -72,10 +72,15 @@ glTF 바이너리(`.glb`)로 내보낸다. Blender는 만드는 도구일 뿐 �
 
 ```
 blender --background --factory-startup --python tools/blender/props.py -- assets/models
+blender --background --factory-startup --python tools/blender/props.py -- assets/models chair sofa   # 일부만
 ```
 
+지금 있는 모델: 가로등, 가구 11종(책상·의자·회의 탁자·계산대·소파·식탁·러그·스탠드·책장·침대·화분), 낚시터 매점과 씨앗 가게 가판대.
+
 - 단위는 미터, 원점은 바닥 가운데. 재질은 기본 색만 쓰고 명암·외곽선은 툰 셰이더가 입힌다.
-- 물체 이름에 `light`가 들어가면 밤에 불이 켜지고, `window`는 밤에 일부 창만 켜지며, `noline`은 외곽선을 그리지 않는다.
+- 물체 이름에 `light`가 들어가면 밤에 불이 켜지고, `window`는 밤에 일부 창만 켜지며, `noline`은 외곽선을 그리지 않는다, `tint`는 게임이 색을 바꿔 칠한다(의자 천).
+- 가구는 게임의 자리 크기에 맞춰 만든다. 앞쪽은 게임의 +Z. 크기가 다른 자리에 놓으면 가로·세로로 늘린다.
+- 불러올 때 같은 색 조각들을 메시 하나로 합친다. 조각이 수십 개여도 그리기 호출은 재질 수만큼이다.
 - 모델 파일이 깨져 있으면 기본 도형으로 그린다.
 
 ## 통신 암호화

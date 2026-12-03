@@ -17,6 +17,7 @@ use terrive_shared::worldgen::{Prop, PropKind};
 
 use crate::Meshes;
 use crate::components::{Model, NightLight, Part};
+use crate::models::Models;
 
 const GRASS: Rgb = [0.36, 0.66, 0.24];
 const ROAD: Rgb = [0.86, 0.80, 0.66];
@@ -442,11 +443,10 @@ pub fn spawn_decor(
             depth: shape.depth,
         };
         let transform = Transform::at(f.position).with_yaw(f.yaw);
+        let parts = furniture_parts(&f, meshes, world.try_resource::<Models>());
         out.push(world.spawn_with((
             transform,
-            Model {
-                parts: furniture_parts(&f, meshes),
-            },
+            Model { parts },
             InZone(zone),
             crate::components::Decor(p.id),
         )));
@@ -462,11 +462,21 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
         Transform::default(),
         vec![part(meshes.plane, Vec3::ZERO, Vec3::ONE, GRASS, false)],
     );
-    let lamp = world
-        .try_resource::<crate::models::Models>()
-        .map(|m| m.street_lamp.clone())
-        .filter(|parts| !parts.is_empty())
+    let models = world.try_resource::<Models>();
+    let lamp = models
+        .and_then(|m| m.street_lamp.parts())
         .unwrap_or_else(|| street_lamp_parts(meshes));
+    let fish_stall = models
+        .and_then(|m| m.fish_stall.parts())
+        .unwrap_or_else(|| stall_parts(meshes, AWNING, Goods::Fish));
+    let seed_stall = models
+        .and_then(|m| m.seed_stall.parts())
+        .unwrap_or_else(|| stall_parts(meshes, SEED_AWNING, Goods::Seeds));
+    let furniture: Vec<_> = map
+        .furniture
+        .iter()
+        .map(|f| (*f, furniture_parts(f, meshes, models)))
+        .collect();
     for p in terrive_shared::map::STREET_LAMPS {
         spawn_model(world, OUTDOOR, Transform::at(p), lamp.clone());
     }
@@ -505,18 +515,8 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
         Transform::at(POND_CENTER),
         pond_parts(meshes),
     );
-    spawn_model(
-        world,
-        OUTDOOR,
-        Transform::at(FISHING_STALL),
-        stall_parts(meshes, AWNING, Goods::Fish),
-    );
-    spawn_model(
-        world,
-        OUTDOOR,
-        Transform::at(SEED_STALL),
-        stall_parts(meshes, SEED_AWNING, Goods::Seeds),
-    );
+    spawn_model(world, OUTDOOR, Transform::at(FISHING_STALL), fish_stall);
+    spawn_model(world, OUTDOOR, Transform::at(SEED_STALL), seed_stall);
     spawn_model(
         world,
         OUTDOOR,
@@ -542,9 +542,9 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
             room_parts(zone.id, zone.half_x, zone.half_z, meshes),
         );
     }
-    for f in &map.furniture {
+    for (f, parts) in furniture {
         let transform = Transform::at(f.position).with_yaw(f.yaw);
-        spawn_model(world, f.zone, transform, furniture_parts(f, meshes));
+        spawn_model(world, f.zone, transform, parts);
     }
 }
 
@@ -785,10 +785,17 @@ fn room_parts(zone: ZoneId, hx: f32, hz: f32, meshes: &Meshes) -> Vec<Part> {
 }
 
 /// 가구 모양. 좌표는 가구 중심 기준 (가구의 yaw로 함께 돈다).
-pub fn furniture_parts(f: &Furniture, meshes: &Meshes) -> Vec<Part> {
+/// Blender 모델이 있으면 그것을, 없으면 기본 도형으로 만든다.
+pub fn furniture_parts(f: &Furniture, meshes: &Meshes, models: Option<&Models>) -> Vec<Part> {
+    let pick = ((f.position.x * 7.0 + f.position.z * 3.0).abs() as usize) % CHAIRS.len();
+    models
+        .and_then(|m| m.furniture(f.kind, f.width, f.depth, CHAIRS[pick]))
+        .unwrap_or_else(|| furniture_primitive_parts(f, meshes, pick))
+}
+
+fn furniture_primitive_parts(f: &Furniture, meshes: &Meshes, pick: usize) -> Vec<Part> {
     let (w, d) = (f.width, f.depth);
     let c = |pos: Vec3, size: Vec3, color: Rgb| part(meshes.cube, pos, size, color, true);
-    let pick = ((f.position.x * 7.0 + f.position.z * 3.0).abs() as usize) % CHAIRS.len();
     match f.kind {
         FurnitureKind::Desk => vec![
             c(Vec3::Y * 0.74, Vec3::new(w, 0.07, d), DESK),

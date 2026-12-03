@@ -26,7 +26,16 @@ cargo run -p terrive_client -- --server 1.2.3.4:7777 --name 민트
 cargo run -p terrive_client -- --offline          # 혼자
 cargo run -p terrive_client -- --lag 200 --jitter 40 --loss 5   # 지연 시뮬레이터 (왕복 200ms, 손실 5%)
 cargo run -p terrive_client -- --screenshot shots # 창 없이 스크린샷만 저장
+cargo run --release -p terrive_client -- --offline --bench 10   # 성능 측정 (10초 뒤 평균을 찍고 끝냄)
 ```
+
+## 성능
+
+- 게임 중 **F3**: 화면 아래에 FPS와 프레임 시간(갱신·장면·명령·대기), 물체 수, 그리기 호출 수가 보인다.
+- `--bench 초`: 수직 동기화를 끄고 재어 1초마다, 끝에 평균을 찍는다. `TERRIVE_BENCH_VSYNC=1`이면 켠 채로 잰다.
+- 같은 메시를 쓰는 물체는 한 번의 그리기 호출로 묶어 그린다(인스턴싱). 카메라와 해 그림자 범위 밖의 물체는 빼고 그린다(절두체 컬링).
+- Windows에서는 DX12를 먼저 쓴다. 노트북(내장+외장 그래픽)에서 Vulkan은 화면 갱신이 몇 프레임씩 밀려 끊겨 보였다.
+  다른 백엔드를 쓰려면 `WGPU_BACKEND=vulkan` 처럼 지정한다.
 
 ## 마을과 구역
 

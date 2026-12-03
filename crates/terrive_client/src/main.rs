@@ -12,6 +12,7 @@ mod input;
 mod local;
 mod models;
 mod net;
+mod perf;
 mod play;
 mod race;
 mod scenery;
@@ -84,11 +85,18 @@ struct Client {
     name: String,
     title: String,
     exit: bool,
+    perf: perf::Perf,
+    /// 벤치마크: 남은 시간 (초)
+    bench: Option<f64>,
+    /// 이번 프레임 장면 만들기에 든 시간 (ms)
+    scene_ms: f32,
 }
 
 /// 실행 옵션:
 ///   terrive_client [--server 주소:포트] [--name 이름] [--profile 계정이름] [--offline] [--screenshot 폴더]
 ///                  [--lag 왕복ms] [--jitter ms] [--loss %]   ← 지연 시뮬레이터 (시험용)
+///                  [--bench 초]   ← 수직 동기화를 끄고 성능을 재어 찍은 뒤 끝낸다
+///                                   (TERRIVE_BENCH_VSYNC=1이면 수직 동기화를 켠 채로 잰다)
 struct Options {
     server: String,
     name: String,
@@ -98,6 +106,7 @@ struct Options {
     conditions: Conditions,
     /// 지정하면 창을 띄우지 않고 이 폴더에 스크린샷만 저장하고 끝낸다
     screenshot: Option<String>,
+    bench: Option<f64>,
 }
 
 impl Options {
@@ -119,6 +128,7 @@ impl Options {
                 value("--loss").and_then(|v| v.parse().ok()).unwrap_or(0.0),
             ),
             screenshot: value("--screenshot"),
+            bench: value("--bench").and_then(|v| v.parse().ok()),
         }
     }
 }
@@ -194,6 +204,9 @@ impl Client {
             },
             title: String::new(),
             exit: false,
+            perf: perf::Perf::new(options.bench.is_some()),
+            bench: options.bench,
+            scene_ms: 0.0,
         }
     }
 
@@ -220,6 +233,7 @@ impl Client {
         let Some((w, h)) = self.renderer.as_ref().map(|r| r.size()) else {
             return Ok(());
         };
+        let started = std::time::Instant::now();
         let zone = systems::current_zone(&self.world);
         let night = environment::night_factor(self.world.resource::<WorldClock>().hour());
         systems::collect_draws(&self.world, zone, night, &mut self.draws);
@@ -295,6 +309,8 @@ impl Client {
             self.world.resource::<net::WalletView>(),
             &mut self.overlay,
         );
+        self.perf.draw(&mut self.overlay, h as f32);
+        self.scene_ms = started.elapsed().as_secs_f32() * 1000.0;
         let scene = Scene {
             camera,
             lighting,
@@ -422,6 +438,9 @@ impl App for Client {
                 return;
             }
         };
+        if self.bench.is_some() && std::env::var_os("TERRIVE_BENCH_VSYNC").is_none() {
+            renderer.set_vsync(false);
+        }
         if let Err(e) = renderer.set_font(FONT) {
             eprintln!("글꼴을 읽지 못했습니다 (글자 없이 실행): {e}");
         }
@@ -467,6 +486,13 @@ impl App for Client {
                 return;
             }
             Event::Key {
+                key: Key::F3,
+                pressed: true,
+            } => {
+                self.perf.show = !self.perf.show;
+                return;
+            }
+            Event::Key {
                 key: Key::Enter,
                 pressed: true,
             } => {
@@ -487,7 +513,9 @@ impl App for Client {
         if self.exit {
             return self.quit();
         }
+        let frame_ms = (dt * 1000.0) as f32;
         let dt = dt.min(0.1); // 창을 끌거나 멈췄다 돌아와도 순간이동하지 않게
+        let started = std::time::Instant::now();
         // 온라인이면 시각은 서버가 정한다
         let time_scale = if !self.online() && self.world.resource::<Input>().held(Key::T) {
             FAST_TIME
@@ -501,10 +529,36 @@ impl App for Client {
         self.schedule.run(&mut self.world, dt as f32);
         self.world.resource_mut::<Input>().end_frame();
         self.update_title();
+        let update_ms = started.elapsed().as_secs_f32() * 1000.0;
 
         if let Err(e) = self.render() {
             eprintln!("렌더링 오류: {e}");
             return self.quit();
+        }
+        let stats = self
+            .renderer
+            .as_ref()
+            .map(|r| r.stats())
+            .unwrap_or_default();
+        let sample = perf::Sample {
+            frame: frame_ms,
+            update: update_ms,
+            scene: self.scene_ms,
+            acquire: stats.acquire_ms,
+            encode: stats.encode_ms,
+        };
+        let summary = self.perf.record(sample, stats);
+        if let Some(left) = &mut self.bench {
+            if let Some(s) = summary {
+                println!("[bench] {}", s.line());
+            }
+            *left -= dt;
+            if *left <= 0.0 {
+                if let Some(report) = self.perf.report() {
+                    println!("[bench] 평균: {report}");
+                }
+                return self.quit();
+            }
         }
         Flow::Continue
     }

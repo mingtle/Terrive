@@ -1,6 +1,7 @@
 //! 렌더링. wgpu는 이 크레이트 밖으로 노출하지 않는다.
 //! 창 쪽은 표준 인터페이스(raw-window-handle)만 요구하므로 특정 창 라이브러리에 묶이지 않는다.
 
+mod batch;
 mod mesh;
 pub mod model;
 pub mod png;
@@ -201,8 +202,27 @@ pub struct Renderer {
     instances: wgpu::Buffer,
     instance_capacity: usize,
     meshes: Vec<GpuMesh>,
+    bounds: Vec<batch::Bounds>,
+    /// 이번 프레임에 그릴 순서 (draws 번호): 카메라에 보이는 것, 이어서 그림자를 드리우는 것
+    order: Vec<u32>,
+    camera_batches: Vec<batch::Batch>,
+    shadow_batches: Vec<batch::Batch>,
     ui: UiResources,
     glyphs: Option<text::GlyphCache>,
+    stats: FrameStats,
+}
+
+/// 지난 프레임을 그리는 데 든 비용 (성능 표시용)
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameStats {
+    /// 화면 버퍼를 받을 때까지 기다린 시간 (수직 동기화 대기 포함)
+    pub acquire_ms: f32,
+    /// 명령을 만들고 보내는 데 든 CPU 시간
+    pub encode_ms: f32,
+    /// 그리기 호출 수 (그림자, 본 그림, 외곽선 합)
+    pub draw_calls: u32,
+    /// 그릴 물체 수
+    pub draws: u32,
 }
 
 struct UiResources {
@@ -221,15 +241,37 @@ const UI_FLOATS: usize = 8;
 impl Renderer {
     pub fn new<W>(target: W, width: u32, height: u32) -> Result<Self>
     where
-        W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+        W: HasWindowHandle + HasDisplayHandle + Send + Sync + Clone + 'static,
     {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let surface = instance.create_surface(target)?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))?;
+        let mut found = None;
+        let mut last_error: Box<dyn Error> = "그래픽 장치를 찾지 못했습니다".into();
+        for backends in backend_choices() {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends,
+                ..wgpu::InstanceDescriptor::from_env_or_default()
+            });
+            let surface = match instance.create_surface(target.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    last_error = e.into();
+                    continue;
+                }
+            };
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            })) {
+                Ok(adapter) => {
+                    found = Some((surface, adapter));
+                    break;
+                }
+                Err(e) => last_error = e.into(),
+            }
+        }
+        let Some((surface, adapter)) = found else {
+            return Err(last_error);
+        };
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
         let config = surface
@@ -251,7 +293,7 @@ impl Renderer {
     /// 창 없이 메모리 속 그림에 그리는 렌더러 (스크린샷, 자동 검사용).
     /// 그래픽 카드가 없으면 소프트웨어 렌더러라도 쓴다.
     pub fn headless(width: u32, height: u32) -> Result<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
@@ -541,6 +583,11 @@ impl Renderer {
             meshes: Vec::new(),
             ui,
             glyphs: None,
+            stats: FrameStats::default(),
+            bounds: Vec::new(),
+            order: Vec::new(),
+            camera_batches: Vec::new(),
+            shadow_batches: Vec::new(),
         })
     }
 
@@ -570,6 +617,7 @@ impl Renderer {
             indices,
             index_count: data.indices.len() as u32,
         });
+        self.bounds.push(batch::Bounds::of(data));
         MeshId(self.meshes.len() - 1)
     }
 
@@ -604,7 +652,24 @@ impl Renderer {
         self.width as f32 / self.height.max(1) as f32
     }
 
+    pub fn stats(&self) -> FrameStats {
+        self.stats
+    }
+
+    /// 수직 동기화 켜기/끄기 (끄면 화면 주사율보다 빨리 그린다: 성능 측정용)
+    pub fn set_vsync(&mut self, on: bool) {
+        if let Output::Window { surface, config } = &mut self.output {
+            config.present_mode = if on {
+                wgpu::PresentMode::AutoVsync
+            } else {
+                wgpu::PresentMode::AutoNoVsync
+            };
+            surface.configure(&self.device, config);
+        }
+    }
+
     pub fn render(&mut self, scene: &Scene) -> Result<()> {
+        let started = std::time::Instant::now();
         let frame = match &self.output {
             Output::Window { surface, config } => match surface.get_current_texture() {
                 Ok(f) => Some(f),
@@ -622,11 +687,14 @@ impl Renderer {
             (None, Output::Image { texture }) => texture.clone(),
             (None, Output::Window { .. }) => unreachable!(),
         };
+        let acquired = std::time::Instant::now();
         let encoder = self.encode(scene, &target);
         self.queue.submit([encoder.finish()]);
         if let Some(f) = frame {
             f.present();
         }
+        self.stats.acquire_ms = (acquired - started).as_secs_f32() * 1000.0;
+        self.stats.encode_ms = acquired.elapsed().as_secs_f32() * 1000.0;
         Ok(())
     }
 
@@ -697,6 +765,7 @@ impl Renderer {
 
     fn encode(&mut self, scene: &Scene, target: &wgpu::Texture) -> wgpu::CommandEncoder {
         self.write_globals(scene);
+        self.prepare_batches(scene);
         self.write_instances(scene.draws);
         self.write_overlay(scene);
 
@@ -711,6 +780,7 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
+        let mut calls = 0u32;
         {
             // 해 쪽에서 본 깊이 (빛나는 것·입자는 그림자를 드리우지 않는다)
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -731,16 +801,12 @@ impl Renderer {
                 pass.set_bind_group(0, &self.globals_bind, &[]);
                 pass.set_pipeline(&self.shadow_pipeline);
                 pass.set_vertex_buffer(1, self.instances.slice(..));
-                for (i, d) in scene
-                    .draws
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, d)| d.glow <= 0.0)
-                {
-                    let m = &self.meshes[d.mesh.0];
+                for b in &self.shadow_batches {
+                    let m = &self.meshes[b.mesh];
                     pass.set_vertex_buffer(0, m.vertices.slice(..));
                     pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..m.index_count, 0, i as u32..i as u32 + 1);
+                    pass.draw_indexed(0..m.index_count, 0, b.first..b.first + b.count);
+                    calls += 1;
                 }
             }
         }
@@ -774,19 +840,21 @@ impl Renderer {
 
             pass.set_vertex_buffer(1, self.instances.slice(..));
             pass.set_pipeline(&self.main_pipeline);
-            for (i, d) in scene.draws.iter().enumerate() {
-                let m = &self.meshes[d.mesh.0];
+            for b in &self.camera_batches {
+                let m = &self.meshes[b.mesh];
                 pass.set_vertex_buffer(0, m.vertices.slice(..));
                 pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..m.index_count, 0, i as u32..i as u32 + 1);
+                pass.draw_indexed(0..m.index_count, 0, b.first..b.first + b.count);
+                calls += 1;
             }
 
             pass.set_pipeline(&self.outline_pipeline);
-            for (i, d) in scene.draws.iter().enumerate().filter(|(_, d)| d.outline) {
-                let m = &self.meshes[d.mesh.0];
+            for b in self.camera_batches.iter().filter(|b| b.outline) {
+                let m = &self.meshes[b.mesh];
                 pass.set_vertex_buffer(0, m.vertices.slice(..));
                 pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..m.index_count, 0, i as u32..i as u32 + 1);
+                pass.draw_indexed(0..m.index_count, 0, b.first..b.first + b.count);
+                calls += 1;
             }
 
             if self.ui.vertex_count > 0 {
@@ -796,6 +864,8 @@ impl Renderer {
                 pass.draw(0..self.ui.vertex_count, 0..1);
             }
         }
+        self.stats.draw_calls = calls;
+        self.stats.draws = scene.draws.len() as u32;
         encoder
     }
 
@@ -941,13 +1011,44 @@ impl Renderer {
         self.queue.write_buffer(&self.globals, 0, f32_bytes(&g));
     }
 
+    /// 카메라에 보이는 것과 그림자를 드리우는 것을 골라 같은 메시끼리 묶는다
+    fn prepare_batches(&mut self, scene: &Scene) {
+        self.order.clear();
+        self.camera_batches.clear();
+        self.shadow_batches.clear();
+        let cam = &scene.camera;
+        let view = batch::Frustum::from_view_proj(&self.view_proj(cam));
+        batch::build(
+            scene.draws,
+            &self.bounds,
+            &view,
+            |_| true,
+            &mut self.order,
+            &mut self.camera_batches,
+        );
+        if scene.lighting.shadow_strength > 0.0 {
+            let sun = scene.lighting.sun_dir.normalize();
+            let light = batch::Frustum::from_view_proj(&light_view_proj(cam, sun));
+            // 빛나는 것·입자는 그림자를 드리우지 않는다
+            batch::build(
+                scene.draws,
+                &self.bounds,
+                &light,
+                |d| d.glow <= 0.0,
+                &mut self.order,
+                &mut self.shadow_batches,
+            );
+        }
+    }
+
     fn write_instances(&mut self, draws: &[Draw]) {
-        if draws.len() > self.instance_capacity {
-            self.instance_capacity = draws.len().next_power_of_two();
+        let count = self.order.len();
+        if count > self.instance_capacity {
+            self.instance_capacity = count.next_power_of_two();
             self.instances = create_instance_buffer(&self.device, self.instance_capacity);
         }
-        let mut data = Vec::with_capacity(draws.len() * INSTANCE_FLOATS);
-        for d in draws {
+        let mut data = Vec::with_capacity(count * INSTANCE_FLOATS);
+        for d in self.order.iter().map(|&i| &draws[i as usize]) {
             data.extend_from_slice(&d.transform.to_flat());
             data.extend_from_slice(&[d.color[0], d.color[1], d.color[2], d.glow]);
         }
@@ -955,6 +1056,20 @@ impl Renderer {
             self.queue
                 .write_buffer(&self.instances, 0, f32_bytes(&data));
         }
+    }
+}
+
+/// 창에 그릴 때 시도할 그래픽 백엔드 순서. WGPU_BACKEND 환경 변수가 있으면 그것만 쓴다.
+/// Windows에서는 DX12를 먼저 쓴다: 노트북(내장+외장 그래픽)에서 Vulkan은 화면 갱신이
+/// 몇 프레임씩 밀려 끊겨 보이는 일이 있었다.
+fn backend_choices() -> Vec<wgpu::Backends> {
+    if std::env::var_os("WGPU_BACKEND").is_some() {
+        return vec![wgpu::InstanceDescriptor::from_env_or_default().backends];
+    }
+    if cfg!(windows) {
+        vec![wgpu::Backends::DX12, wgpu::Backends::all()]
+    } else {
+        vec![wgpu::Backends::all()]
     }
 }
 

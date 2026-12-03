@@ -88,6 +88,7 @@ pub enum Key {
     Escape,
     Enter,
     Backspace,
+    F3,
     Other,
 }
 
@@ -247,16 +248,19 @@ impl<A: App> ApplicationHandler for Runner<A> {
                 let now = Instant::now();
                 let dt = now.duration_since(self.last_frame).as_secs_f64();
                 self.last_frame = now;
-                match self.app.frame(dt) {
-                    Flow::Continue => {
-                        if let Some(w) = &self.window {
-                            w.0.request_redraw();
-                        }
-                    }
-                    Flow::Exit => event_loop.exit(),
+                if let Flow::Exit = self.app.frame(dt) {
+                    event_loop.exit();
                 }
             }
             _ => {}
+        }
+    }
+
+    /// 이벤트를 다 처리한 뒤 다음 프레임을 요청한다.
+    /// (그리는 중에 바로 요청하면 Windows가 화면 갱신 신호에 맞춰 늦게 보내 주어 프레임이 끊긴다)
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(w) = &self.window {
+            w.0.request_redraw();
         }
     }
 
@@ -296,6 +300,7 @@ fn map_key(code: WKey) -> Key {
         WKey::KeyI => Key::I,
         WKey::Enter | WKey::NumpadEnter => Key::Enter,
         WKey::Backspace => Key::Backspace,
+        WKey::F3 => Key::F3,
         WKey::Space => Key::Space,
         WKey::ShiftLeft | WKey::ShiftRight => Key::Shift,
         WKey::Escape => Key::Escape,

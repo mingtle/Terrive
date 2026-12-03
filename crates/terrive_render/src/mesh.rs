@@ -100,6 +100,10 @@ impl MeshData {
         self.indices.extend(other.indices.iter().map(|i| i + base));
     }
 
+    pub(crate) fn positions(&self) -> &[Vec3] {
+        &self.positions
+    }
+
     pub fn vertex_count(&self) -> usize {
         self.positions.len()
     }

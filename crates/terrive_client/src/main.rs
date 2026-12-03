@@ -172,7 +172,7 @@ impl Client {
     fn spawn_local_player(&mut self) {
         let map = self.world.resource::<SharedMap>().clone();
         self.world.insert_resource(LocalSim::new(Vec3::ZERO, map));
-        self.world.spawn_with((
+        let player = self.world.spawn_with((
             Transform::at(Vec3::ZERO),
             Mover::default(),
             MoveInput::default(),
@@ -184,8 +184,8 @@ impl Client {
             CharacterLook::from_index(0),
             LocalPlayer,
             InZone(OUTDOOR),
-            DisplayName(self.name.clone()),
         ));
+        self.world.insert(player, DisplayName(self.name.clone()));
     }
 
     fn render(&mut self) -> Result<(), Box<dyn std::error::Error>> {

@@ -3,9 +3,11 @@
 use terrive_core::ecs::World;
 use terrive_math::Vec3;
 use terrive_render::{Anchor, Overlay, Panel, Rgba, Text};
+use terrive_shared::components::Pose;
 use terrive_shared::components::{InZone, Transform};
 use terrive_shared::items::{self, format_coins};
-use terrive_shared::map::{SharedMap, ZoneId};
+use terrive_shared::map::{OUTDOOR, SeatKind, SharedMap, ZoneId, horizontal_distance};
+use terrive_shared::work::{self, WorkDay, format_clock, format_duration};
 
 use crate::actions::{ActionState, Window};
 use crate::chat::{ChatState, LINE_FADE_SECS};
@@ -27,7 +29,48 @@ pub struct Status<'a> {
     pub place: &'a str,
     pub day: u64,
     pub hour: f64,
+    /// 근무 상태 (오프라인이면 None)
+    pub work: Option<String>,
     pub network: &'a str,
+}
+
+/// 서버가 알려 준 오늘 근무 기록
+#[derive(Default)]
+pub struct WorkView {
+    pub today: WorkDay,
+    pub working: bool,
+    pub known: bool,
+}
+
+/// 간판이 보이는 거리 (m)
+const SIGN_DISTANCE: f32 = 60.0;
+
+/// 왼쪽 위에 보여 줄 근무 상태 한 줄
+pub fn work_line(view: &WorkView, hour: f64) -> Option<String> {
+    if !view.known {
+        return None;
+    }
+    let w = &view.today;
+    let summary = format!(
+        "오늘 {} · +{}코인",
+        format_duration(w.worked_seconds),
+        format_coins(w.earned)
+    );
+    Some(match (w.clock_in, w.clock_out) {
+        _ if view.working => format!("근무 중 · {summary}"),
+        (None, _) if hour < work::WORK_END_HOUR => format!(
+            "출근 전 · 근무 {}:00~{}:00",
+            work::WORK_START_HOUR as u32,
+            work::WORK_END_HOUR as u32
+        ),
+        (None, _) => "오늘은 쉬는 날".to_string(),
+        (Some(_), Some(out)) => format!("퇴근 {} · {summary}", format_clock(out)),
+        (Some(t), None) => format!(
+            "출근 {}{} · {summary}",
+            format_clock(t),
+            if w.late() { " (지각)" } else { "" }
+        ),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -44,6 +87,39 @@ pub fn build(
 ) {
     out.clear();
     let here = |e| world.get::<InZone>(e).copied().unwrap_or_default().0 == zone;
+
+    // 건물 간판 (바깥에서, 가까운 것만)
+    let map = world.resource::<SharedMap>();
+    let me = world
+        .query2::<LocalPlayer, Transform>()
+        .map(|(_, _, t)| t.position)
+        .next()
+        .unwrap_or(Vec3::ZERO);
+    if zone == OUTDOOR {
+        for b in &map.buildings {
+            let Some(sign) = b.sign else { continue };
+            let at = Vec3::new(
+                b.door_x,
+                (b.height - 1.0).min(3.4),
+                b.door_z() + b.door_side * 0.2,
+            );
+            if horizontal_distance(at, me) > SIGN_DISTANCE {
+                continue;
+            }
+            let mut t = Text::new(
+                sign,
+                Anchor::World {
+                    position: at,
+                    lift: 0.0,
+                },
+                19.0,
+                [1.0, 0.95, 0.82, 1.0],
+            );
+            t.background = Some([0.36, 0.22, 0.13, 0.92]);
+            t.pivot = (0.5, 0.5);
+            out.texts.push(t);
+        }
+    }
 
     for (e, t, name) in world.query2::<Transform, DisplayName>() {
         if !here(e) || name.0.is_empty() {
@@ -92,7 +168,7 @@ pub fn build(
 
     // 왼쪽 위: 장소, 시각, 접속 상태
     let minutes = ((status.hour.fract()) * 60.0) as u32;
-    let line = format!(
+    let mut line = format!(
         "{}  ·  {}일차 {:02}:{:02}\n{}",
         status.place,
         status.day + 1,
@@ -100,11 +176,21 @@ pub fn build(
         minutes,
         status.network
     );
+    let mut lines = 2.0;
+    if let Some(work) = &status.work {
+        line.push('\n');
+        line.push_str(work);
+        lines += 1.0;
+    }
+    if let Some(n) = meeting_size(world) {
+        line.push_str(&format!("\n회의 중 · {n}명"));
+        lines += 1.0;
+    }
     out.panels.push(Panel {
         x: 12.0,
         y: 12.0,
-        width: 260.0,
-        height: 58.0,
+        width: 340.0,
+        height: 10.0 + lines * 24.0,
         color: PANEL,
     });
     out.texts.push(Text::new(
@@ -293,6 +379,37 @@ pub fn build(
     help.outline = Some([0.0, 0.0, 0.0, 0.6]);
     help.pivot = (0.5, 1.0);
     out.texts.push(help);
+}
+
+/// 내가 회의 자리에 앉아 있으면, 회의 자리에 앉은 사람 수
+fn meeting_size(world: &World) -> Option<usize> {
+    let map = world.resource::<SharedMap>();
+    let meeting_seat_at = |p: Vec3, zone: ZoneId| {
+        map.seats.iter().any(|s| {
+            s.kind == SeatKind::Meeting
+                && s.zone == zone
+                && horizontal_distance(s.position, p) < 0.3
+        })
+    };
+    let seated_at_meeting = |e| {
+        world.get::<Pose>(e).copied() == Some(Pose::Sit)
+            && world.get::<Transform>(e).is_some_and(|t| {
+                meeting_seat_at(
+                    t.position,
+                    world.get::<InZone>(e).copied().unwrap_or_default().0,
+                )
+            })
+    };
+    let me = world.query::<LocalPlayer>().map(|(e, _)| e).next()?;
+    if !seated_at_meeting(me) {
+        return None;
+    }
+    Some(
+        world
+            .query::<Transform>()
+            .filter(|(e, _)| seated_at_meeting(*e))
+            .count(),
+    )
 }
 
 /// 말풍선 시간이 다 되면 지운다

@@ -19,8 +19,11 @@ use terrive_shared::protocol::{
     self, ClientMsg, EntityState, InputFrame, MAX_CHAT_CHARS, MAX_NAME_CHARS, MAX_PLAYERS,
     MAX_WHOIS, ServerMsg, TIMEOUT_SECS, clean_text,
 };
+use terrive_shared::work::{self, WorkDay, format_clock, format_duration};
 use terrive_shared::{PROTOCOL_VERSION, SNAPSHOT_EVERY, TICK_RATE, worldgen};
-use terrive_store::{Account, CharacterRecord, Job, Store, StoreWorker, WalletRecord, WorldRecord};
+use terrive_store::{
+    Account, CharacterRecord, Job, Store, StoreWorker, WalletRecord, WorkDayRecord, WorldRecord,
+};
 
 /// 클라이언트별로 쌓아 두는 입력 최대 수 (0.5초). 넘치면 오래된 것부터 버린다.
 const MAX_QUEUED_INPUTS: usize = 30;
@@ -67,6 +70,12 @@ struct Client {
     wallet: Inventory,
     /// 처리한 사기·쓰기 요청 중 가장 최근 번호 (중복 제거용)
     last_request: u32,
+    /// 오늘 근무 기록
+    work: WorkDay,
+    /// 지난 틱에 회사 안에 있었는지 (들어오고 나가는 순간을 알기 위해)
+    in_office: bool,
+    /// 지금 일하는 중인지
+    working: bool,
 }
 
 /// 한 번 더 보낼 말
@@ -545,6 +554,18 @@ impl Server {
             ),
             None => (Inventory::starting(), true),
         };
+        // 오늘 근무 기록이 있으면 이어서
+        let today = self.clock().day();
+        let work = match account.last_work_day {
+            Some(w) if w.day == today => WorkDay {
+                day: w.day,
+                clock_in: w.clock_in,
+                clock_out: w.clock_out,
+                worked_seconds: w.worked_seconds,
+                earned: w.earned,
+            },
+            _ => WorkDay::new(today),
+        };
         let name = clean_text(&account.name, MAX_NAME_CHARS);
         let name = if name.is_empty() {
             format!("손님{id}")
@@ -569,6 +590,9 @@ impl Server {
             last_chat_tick: None,
             wallet,
             last_request: 0,
+            work,
+            in_office: false,
+            working: false,
         };
         let welcome = welcome(&client);
         self.clients.insert(addr, client);
@@ -577,6 +601,9 @@ impl Server {
             self.wallet_changed(addr);
         } else if let Some(c) = self.clients.get(&addr) {
             self.send(addr, &wallet_msg(c));
+        }
+        if let Some(c) = self.clients.get(&addr) {
+            self.send(addr, &work_msg(c));
         }
     }
 
@@ -647,6 +674,7 @@ impl Server {
         if self.tick.is_multiple_of(WALLET_RESEND_TICKS) {
             for (addr, c) in &self.clients {
                 self.send(*addr, &wallet_msg(c));
+                self.send(*addr, &work_msg(c));
             }
         }
 
@@ -711,6 +739,106 @@ impl Server {
 
         self.world.resource_mut::<WorldClock>().advance(dt as f64);
         movement_system(&mut self.world, dt);
+        self.update_work(dt);
+    }
+
+    /// 출근·퇴근 기록과 근무 시간, 시급 지급
+    fn update_work(&mut self, dt: f32) {
+        let clock = self.clock();
+        let (day, hour) = (clock.day(), clock.hour());
+        let minute = (clock.time_of_day() / 60.0) as u16;
+        let game_seconds = dt as f64 * terrive_shared::TIME_SCALE;
+        let map = self.world.resource::<SharedMap>().clone();
+        let addrs: Vec<SocketAddr> = self.clients.keys().copied().collect();
+        for addr in addrs {
+            let Some(c) = self.clients.get_mut(&addr) else {
+                continue;
+            };
+            let entity = c.entity;
+            let mut notices: Vec<String> = Vec::new();
+            let mut changed = false;
+            let mut paid = 0;
+
+            if c.work.day != day {
+                c.work = WorkDay::new(day);
+                changed = true;
+            }
+            let in_office = self
+                .world
+                .get::<InZone>(entity)
+                .copied()
+                .unwrap_or_default()
+                .0
+                == terrive_shared::map::OFFICE;
+            if in_office && c.work.clock_in.is_none() && hour >= work::CLOCK_IN_FROM_HOUR {
+                c.work.clock_in = Some(minute);
+                changed = true;
+                notices.push(if c.work.late() {
+                    format!("출근했어요 ({}) · 지각이에요!", format_clock(minute))
+                } else {
+                    format!("출근했어요 ({})", format_clock(minute))
+                });
+            } else if in_office && !c.in_office && c.work.clock_out.take().is_some() {
+                changed = true;
+                notices.push("다시 회사에 들어왔어요".into());
+            }
+            if !in_office && c.in_office && c.work.clock_in.is_some() {
+                c.work.clock_out = Some(minute);
+                changed = true;
+                notices.push(format!(
+                    "퇴근했어요 ({}) · 오늘 {} 일하고 {}코인 받았어요",
+                    format_clock(minute),
+                    format_duration(c.work.worked_seconds),
+                    format_coins(c.work.earned)
+                ));
+            }
+            c.in_office = in_office;
+
+            // 근무 시간에 일하는 자리(책상·회의)에 앉아 있으면 일한다
+            let seat = self
+                .world
+                .get::<Motion>(entity)
+                .and_then(|m| match m.action {
+                    Action::Sit(i) => map.seat(i),
+                    _ => None,
+                });
+            let working =
+                in_office && work::is_work_hour(hour) && seat.is_some_and(|s| s.kind.is_work());
+            if working {
+                let hours_before = c.work.worked_seconds / 3600;
+                paid = c.work.add_work(game_seconds);
+                if paid > 0 {
+                    c.wallet.earn(paid);
+                    changed = true;
+                }
+                let hours = c.work.worked_seconds / 3600;
+                if hours > hours_before {
+                    notices.push(format!(
+                        "오늘 {hours}시간 일했어요 · 오늘 번 돈 {}코인",
+                        format_coins(c.work.earned)
+                    ));
+                }
+            }
+            if working != c.working {
+                c.working = working;
+                changed = true;
+            }
+
+            if changed {
+                self.store.submit(Job::SaveWorkDay {
+                    account: c.id,
+                    work: work_record(&c.work),
+                });
+                let msg = work_msg(c);
+                self.send(addr, &msg);
+            }
+            if paid > 0 {
+                self.wallet_changed(addr);
+            }
+            for text in notices {
+                self.send(addr, &ServerMsg::Notice { text });
+            }
+        }
     }
 
     /// 스냅샷을 보낼 틱인지
@@ -769,6 +897,23 @@ impl Server {
 
     fn send(&self, to: SocketAddr, msg: &ServerMsg) {
         self.endpoint.send(to, &msg.encode());
+    }
+}
+
+fn work_msg(c: &Client) -> ServerMsg {
+    ServerMsg::Work {
+        today: c.work,
+        working: c.working,
+    }
+}
+
+fn work_record(w: &WorkDay) -> WorkDayRecord {
+    WorkDayRecord {
+        day: w.day,
+        clock_in: w.clock_in,
+        clock_out: w.clock_out,
+        worked_seconds: w.worked_seconds,
+        earned: w.earned,
     }
 }
 
@@ -1359,6 +1504,102 @@ mod tests {
         let wallet = saved.wallet.unwrap();
         assert_eq!(wallet.coins, items::START_COINS - price);
         assert!(wallet.items.contains(&(item, 1)));
+    }
+
+    fn notices(msgs: &[ServerMsg]) -> Vec<String> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerMsg::Notice { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn set_time(server: &mut Server, hour: f64) {
+        server
+            .world
+            .resource_mut::<WorldClock>()
+            .set(0, hour * 3600.0);
+    }
+
+    #[test]
+    fn a_working_day_clock_in_desk_pay_and_clock_out() {
+        use terrive_shared::map::{OFFICE, SeatKind};
+        let store = MemoryStore::new();
+        let (mut server, server_addr) = new_server(&store);
+        let mut client = Endpoint::bind("127.0.0.1:0").unwrap();
+        let (me, _) = join(&mut server, server_addr, &mut client, 6);
+        let map = server.world.resource::<SharedMap>().clone();
+        let desk = map
+            .seats
+            .iter()
+            .position(|s| s.kind == SeatKind::Desk)
+            .unwrap();
+
+        // 8시 50분에 회사에 들어오면 출근 (지각 아님)
+        set_time(&mut server, 8.0 + 50.0 / 60.0);
+        server.world.insert(me, InZone(OFFICE));
+        server
+            .world
+            .insert(me, Transform::at(map.seats[desk].position));
+        server.tick(TICK_DT);
+        let said = notices(&drain(&mut client));
+        assert!(
+            said.iter()
+                .any(|t| t.contains("출근") && !t.contains("지각")),
+            "{said:?}"
+        );
+
+        // 근무 시간 전에는 앉아 있어도 돈이 없다
+        client.send(
+            server_addr,
+            &ClientMsg::Input {
+                frames: vec![InputFrame {
+                    action: Action::Sit(desk as u16),
+                    ..frame(1, 0.0, 0.0)
+                }],
+            }
+            .encode(),
+        );
+        deliver(&mut server);
+        for _ in 0..120 {
+            server.tick(TICK_DT);
+        }
+        assert_eq!(
+            server.clients.values().next().unwrap().work.worked_seconds,
+            0
+        );
+
+        // 10시: 책상에 앉아 게임 시간 21분 남짓 → 10분마다 10코인씩 두 번
+        set_time(&mut server, 10.0);
+        drain(&mut client);
+        for _ in 0..1300 {
+            server.tick(TICK_DT);
+        }
+        let c = server.clients.values().next().unwrap();
+        assert!(c.working);
+        assert_eq!(c.work.earned, 20);
+        assert_eq!(c.wallet.coins, items::START_COINS + 20);
+        let msgs = drain(&mut client);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, ServerMsg::Work { working: true, .. }))
+        );
+
+        // 회사를 나가면 퇴근
+        server.world.insert(me, InZone(OUTDOOR));
+        server.tick(TICK_DT);
+        let said = notices(&drain(&mut client));
+        assert!(said.iter().any(|t| t.contains("퇴근")), "{said:?}");
+
+        // 근무 기록과 번 돈이 저장된다
+        drop(server);
+        let saved = store.clone().login(&sha256(&[6; TOKEN_LEN]), "").unwrap();
+        let day = saved.last_work_day.unwrap();
+        assert_eq!(day.clock_in, Some(8 * 60 + 50));
+        assert!(day.clock_out.is_some());
+        assert_eq!(day.earned, 20);
+        assert_eq!(saved.wallet.unwrap().coins, items::START_COINS + 20);
     }
 
     #[test]

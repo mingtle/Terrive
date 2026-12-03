@@ -30,6 +30,20 @@ pub struct Account {
     pub character: Option<CharacterRecord>,
     /// 저장된 지갑과 가방. 새 계정이면 None.
     pub wallet: Option<WalletRecord>,
+    /// 가장 최근 근무 기록 (없으면 None)
+    pub last_work_day: Option<WorkDayRecord>,
+}
+
+/// 하루 근무 기록
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WorkDayRecord {
+    pub day: u64,
+    /// 출근·퇴근 시각 (자정부터 분)
+    pub clock_in: Option<u16>,
+    pub clock_out: Option<u16>,
+    /// 일한 게임 시간 (초)
+    pub worked_seconds: u32,
+    pub earned: i64,
 }
 
 /// 돈과 물건. 물건 번호의 뜻은 게임(terrive_shared::items)이 정한다.
@@ -62,6 +76,8 @@ pub trait Store: Send {
     fn save_character(&mut self, account: u64, character: &CharacterRecord) -> Result<()>;
     /// 지갑과 가방 전체를 한 번에 (원자적으로) 바꾼다
     fn save_wallet(&mut self, account: u64, wallet: &WalletRecord) -> Result<()>;
+    /// 그날의 근무 기록을 저장한다 (같은 날이면 덮어쓴다)
+    fn save_work_day(&mut self, account: u64, work: &WorkDayRecord) -> Result<()>;
     fn load_world(&mut self) -> Result<Option<WorldRecord>>;
     fn save_world(&mut self, world: &WorldRecord) -> Result<()>;
     /// 로그에 보여줄 이름
@@ -139,6 +155,34 @@ pub(crate) fn check_store_contract(store: &mut dyn Store) {
         store.login(&other, "").unwrap().wallet,
         None,
         "다른 계정과 섞이지 않는다"
+    );
+
+    assert_eq!(store.login(&token, "").unwrap().last_work_day, None);
+    let monday = WorkDayRecord {
+        day: 7,
+        clock_in: Some(530),
+        clock_out: None,
+        worked_seconds: 600,
+        earned: 10,
+    };
+    store.save_work_day(a.id, &monday).unwrap();
+    let later = WorkDayRecord {
+        clock_out: Some(1090),
+        worked_seconds: 3600,
+        earned: 60,
+        ..monday
+    };
+    store.save_work_day(a.id, &later).unwrap();
+    assert_eq!(store.login(&token, "").unwrap().last_work_day, Some(later));
+    let tuesday = WorkDayRecord {
+        day: 8,
+        ..Default::default()
+    };
+    store.save_work_day(a.id, &tuesday).unwrap();
+    assert_eq!(
+        store.login(&token, "").unwrap().last_work_day,
+        Some(tuesday),
+        "가장 최근 날"
     );
 
     let w = WorldRecord {

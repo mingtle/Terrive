@@ -112,6 +112,11 @@ impl Inventory {
         true
     }
 
+    /// 돈을 받는다
+    pub fn earn(&mut self, amount: i64) {
+        self.coins = self.coins.saturating_add(amount.max(0));
+    }
+
     /// 돈을 낸다. 모자라면 아무것도 바뀌지 않는다.
     pub fn pay(&mut self, price: i64) -> bool {
         if price < 0 || self.coins < price {

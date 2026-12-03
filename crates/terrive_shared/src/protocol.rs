@@ -22,6 +22,7 @@ use terrive_net::{MAX_PACKET, Reader, Writer};
 
 use crate::components::{Action, MoveInput, Pose};
 use crate::items::{ItemId, MAX_SLOTS};
+use crate::work::WorkDay;
 
 pub const MAGIC: u32 = 0x5452_5631; // "TRV1"
 pub const DEFAULT_PORT: u16 = 7777;
@@ -166,7 +167,15 @@ pub enum ServerMsg {
     Notice {
         text: String,
     },
+    /// 오늘 내 근무 기록과 지금 일하는 중인지
+    Work {
+        today: WorkDay,
+        working: bool,
+    },
 }
+
+/// 없는 시각(None)은 이 값으로 보낸다
+const NO_TIME: u16 = u16::MAX;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
@@ -422,6 +431,16 @@ impl ServerMsg {
                 w.text(text);
                 w
             }
+            ServerMsg::Work { today, working } => {
+                let mut w = header(8);
+                w.u64(today.day)
+                    .u16(today.clock_in.unwrap_or(NO_TIME))
+                    .u16(today.clock_out.unwrap_or(NO_TIME))
+                    .u32(today.worked_seconds)
+                    .u64(today.earned as u64)
+                    .bool(*working);
+                w
+            }
         };
         w.into_bytes()
     }
@@ -498,6 +517,19 @@ impl ServerMsg {
                 ServerMsg::Wallet { coins, items }
             }
             7 => ServerMsg::Notice { text: r.text()? },
+            8 => {
+                let time = |t: u16| (t != NO_TIME).then_some(t);
+                ServerMsg::Work {
+                    today: WorkDay {
+                        day: r.u64()?,
+                        clock_in: time(r.u16()?),
+                        clock_out: time(r.u16()?),
+                        worked_seconds: r.u32()?,
+                        earned: r.u64()? as i64,
+                    },
+                    working: r.bool()?,
+                }
+            }
             _ => return None,
         };
         r.is_empty().then_some(msg)
@@ -633,6 +665,16 @@ mod tests {
             },
             ServerMsg::Notice {
                 text: "커피를 샀어요".into(),
+            },
+            ServerMsg::Work {
+                today: WorkDay {
+                    day: 4,
+                    clock_in: Some(545),
+                    clock_out: None,
+                    worked_seconds: 7200,
+                    earned: 120,
+                },
+                working: true,
             },
         ] {
             assert_eq!(ServerMsg::decode(&m.encode()), Some(m));

@@ -201,6 +201,7 @@ mod tests {
             furniture: Vec::new(),
             seats: vec![crate::map::Seat {
                 zone: OUTDOOR,
+                kind: crate::map::SeatKind::Lounge,
                 position: Vec3::new(3.0, 0.0, 0.0),
                 yaw: 1.5,
             }],

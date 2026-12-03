@@ -36,7 +36,7 @@ struct Shot {
     distance: f32,
 }
 
-const SHOTS: [Shot; 8] = [
+const SHOTS: [Shot; 9] = [
     Shot {
         name: "1_morning_town",
         zone: OUTDOOR,
@@ -101,6 +101,15 @@ const SHOTS: [Shot; 8] = [
         distance: 9.0,
     },
     Shot {
+        name: "9_meeting",
+        zone: OFFICE,
+        hour: 14.0,
+        focus: (0.0, -6.2),
+        yaw: 2.6,
+        pitch: 0.55,
+        distance: 7.0,
+    },
+    Shot {
         name: "8_emotes",
         zone: OUTDOOR,
         hour: 15.0,
@@ -124,9 +133,9 @@ const POSES: [(Pose, Option<u16>); 14] = [
     (Pose::Sit, Some(4)),
     (Pose::Sit, Some(6)),
     (Pose::Sit, Some(11)),
-    (Pose::Stand, None),
-    (Pose::Clap, None),
-    (Pose::Stand, None),
+    (Pose::Sit, Some(14)),
+    (Pose::Sit, Some(12)),
+    (Pose::Sit, Some(13)),
 ];
 
 /// 이름표에 쓸 이름 (PEOPLE 순서)
@@ -228,6 +237,17 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         notice: Some(("커피를 샀어요 (-150코인)".into(), 2.0)),
         ..Default::default()
     };
+    let work = hud::WorkView {
+        today: terrive_shared::work::WorkDay {
+            day: 0,
+            clock_in: Some(8 * 60 + 52),
+            clock_out: None,
+            worked_seconds: 70 * 60,
+            earned: 70,
+        },
+        working: true,
+        known: true,
+    };
     let wallet = WalletView {
         coins: 850,
         items: vec![(terrive_shared::items::COFFEE, 2)],
@@ -247,6 +267,16 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut draws: Vec<Draw> = Vec::new();
     let mut overlay = Overlay::default();
     for shot in &SHOTS {
+        // 화면 정보의 "나": 바깥에서는 민트, 사무실에서는 회의 자리의 보리
+        let me = if shot.zone == OUTDOOR {
+            people[0]
+        } else {
+            people[12]
+        };
+        for &p in &people {
+            world.remove::<LocalPlayer>(p);
+        }
+        world.insert(me, LocalPlayer);
         systems::collect_draws(&world, shot.zone, &mut draws);
         let mut clock = WorldClock::new(shot.hour, 0.0);
         clock.set(0, shot.hour * 3600.0);
@@ -265,6 +295,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             place: map.zone(shot.zone).map_or("", |z| z.name),
             day: 0,
             hour: shot.hour,
+            work: hud::work_line(&work, shot.hour),
             network: "온라인 14명 · 핑 32ms",
         };
         hud::build(

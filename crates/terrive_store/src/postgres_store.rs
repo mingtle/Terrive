@@ -6,7 +6,9 @@
 use postgres::{Client, NoTls};
 use terrive_math::Vec3;
 
-use crate::{Account, CharacterRecord, Result, Store, TokenHash, WalletRecord, WorldRecord};
+use crate::{
+    Account, CharacterRecord, Result, Store, TokenHash, WalletRecord, WorkDayRecord, WorldRecord,
+};
 
 /// 순서대로 한 번씩 적용되는 스키마 변경. 이미 배포된 항목은 고치지 말고 뒤에 추가한다.
 const MIGRATIONS: &[&str] = &[
@@ -45,6 +47,16 @@ const MIGRATIONS: &[&str] = &[
         item        INT NOT NULL,
         count       INT NOT NULL CHECK (count > 0),
         PRIMARY KEY (account_id, item)
+    );",
+    // 4: 하루 근무 기록 (출근·퇴근 시각은 자정부터 분)
+    "CREATE TABLE work_days (
+        account_id      BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        day             BIGINT NOT NULL,
+        clock_in        INT,
+        clock_out       INT,
+        worked_seconds  INT NOT NULL DEFAULT 0,
+        earned          BIGINT NOT NULL DEFAULT 0,
+        PRIMARY KEY (account_id, day)
     );",
 ];
 
@@ -171,11 +183,27 @@ impl Store for PostgresStore {
                 })
             }
         };
+        let minute = |v: Option<i32>| v.map(|m| m.clamp(0, 24 * 60) as u16);
+        let last_work_day = self
+            .client
+            .query_opt(
+                "SELECT day, clock_in, clock_out, worked_seconds, earned FROM work_days
+                 WHERE account_id = $1 ORDER BY day DESC LIMIT 1",
+                &[&id],
+            )?
+            .map(|r| WorkDayRecord {
+                day: r.get::<_, i64>(0).max(0) as u64,
+                clock_in: minute(r.get(1)),
+                clock_out: minute(r.get(2)),
+                worked_seconds: r.get::<_, i32>(3).max(0) as u32,
+                earned: r.get(4),
+            });
         Ok(Account {
             id: id as u64,
             name,
             character,
             wallet,
+            last_work_day,
         })
     }
 
@@ -218,6 +246,24 @@ impl Store for PostgresStore {
             )?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    fn save_work_day(&mut self, account: u64, w: &WorkDayRecord) -> Result<()> {
+        self.client.execute(
+            "INSERT INTO work_days (account_id, day, clock_in, clock_out, worked_seconds, earned)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (account_id, day) DO UPDATE
+               SET clock_in = $3, clock_out = $4, worked_seconds = $5, earned = $6",
+            &[
+                &(account as i64),
+                &(w.day as i64),
+                &w.clock_in.map(i32::from),
+                &w.clock_out.map(i32::from),
+                &(w.worked_seconds.min(i32::MAX as u32) as i32),
+                &w.earned,
+            ],
+        )?;
         Ok(())
     }
 

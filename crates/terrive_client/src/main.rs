@@ -126,6 +126,7 @@ impl Client {
         world.insert_resource(chat::ChatState::default());
         world.insert_resource(actions::ActionState::default());
         world.insert_resource(net::WalletView::default());
+        world.insert_resource(hud::WorkView::default());
         world.insert_resource(OrbitCamera::new());
 
         if options.offline {
@@ -215,6 +216,11 @@ impl Client {
                 .map_or("", |z| z.name),
             day: clock.day(),
             hour: clock.hour(),
+            work: if self.online() {
+                hud::work_line(self.world.resource::<hud::WorkView>(), clock.hour())
+            } else {
+                None
+            },
             network: &network,
         };
         hud::build(

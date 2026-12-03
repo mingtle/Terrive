@@ -244,6 +244,12 @@ pub fn net_receive(world: &mut World, dt: f32) {
                     view.items = items;
                     view.known = true;
                 }
+                ServerMsg::Work { today, working } => {
+                    let view = world.resource_mut::<crate::hud::WorkView>();
+                    view.today = today;
+                    view.working = working;
+                    view.known = true;
+                }
                 ServerMsg::Notice { text } => {
                     if let Some(actions) = world.try_resource_mut::<ActionState>() {
                         actions.notify(text);

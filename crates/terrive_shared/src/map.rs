@@ -142,6 +142,8 @@ pub struct Building {
     pub color: u8,
     /// 들어갈 수 있는 실내 구역
     pub interior: Option<ZoneId>,
+    /// 문 위 간판
+    pub sign: Option<&'static str>,
 }
 
 impl Building {
@@ -182,10 +184,26 @@ impl Furniture {
     }
 }
 
+/// 자리 종류: 일하는 자리인지 쉬는 자리인지
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatKind {
+    Desk,
+    Meeting,
+    Lounge,
+}
+
+impl SeatKind {
+    /// 근무 시간에 앉아 있으면 일한 것으로 치는 자리
+    pub fn is_work(self) -> bool {
+        matches!(self, SeatKind::Desk | SeatKind::Meeting)
+    }
+}
+
 /// 앉을 수 있는 자리 (의자, 소파)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Seat {
     pub zone: ZoneId,
+    pub kind: SeatKind,
     /// 앉았을 때 발 위치 (바닥 높이)
     pub position: Vec3,
     /// 앉아서 바라보는 방향
@@ -262,15 +280,25 @@ fn shops_of(buildings: &[Building], furniture: &[Furniture]) -> Vec<Shop> {
 
 fn seats_of(furniture: &[Furniture]) -> Vec<Seat> {
     let mut seats = Vec::new();
+    // 회의 탁자 가까이 있는 의자는 회의 자리
+    let near_meeting_table = |f: &Furniture| {
+        furniture.iter().any(|t| {
+            t.kind == FurnitureKind::MeetingTable
+                && t.zone == f.zone
+                && horizontal_distance(t.position, f.position) < 2.5
+        })
+    };
     for f in furniture {
-        let locals: &[(f32, f32)] = match f.kind {
-            FurnitureKind::Chair => &[(0.0, 0.0)],
-            FurnitureKind::Sofa => &[(-0.8, 0.1), (0.8, 0.1)],
-            _ => &[],
+        let (kind, locals): (SeatKind, &[(f32, f32)]) = match f.kind {
+            FurnitureKind::Chair if near_meeting_table(f) => (SeatKind::Meeting, &[(0.0, 0.0)]),
+            FurnitureKind::Chair => (SeatKind::Desk, &[(0.0, 0.0)]),
+            FurnitureKind::Sofa => (SeatKind::Lounge, &[(-0.8, 0.1), (0.8, 0.1)]),
+            _ => continue,
         };
         for &(x, z) in locals {
             seats.push(Seat {
                 zone: f.zone,
+                kind,
                 position: rotate_local(f.position, f.yaw, x, z),
                 yaw: f.yaw,
             });
@@ -341,6 +369,7 @@ impl WorldMap {
                 door_x: 0.0,
                 color: 0,
                 interior: Some(OFFICE),
+                sign: Some("테리브 오피스"),
             },
             Building {
                 kind: BuildingKind::House,
@@ -350,6 +379,7 @@ impl WorldMap {
                 door_x: -19.0,
                 color: 1,
                 interior: None,
+                sign: None,
             },
             Building {
                 kind: BuildingKind::House,
@@ -359,6 +389,7 @@ impl WorldMap {
                 door_x: 19.0,
                 color: 2,
                 interior: None,
+                sign: None,
             },
             Building {
                 kind: BuildingKind::Shop,
@@ -368,6 +399,7 @@ impl WorldMap {
                 door_x: -19.0,
                 color: 3,
                 interior: None,
+                sign: Some("꽃집"),
             },
             Building {
                 kind: BuildingKind::House,
@@ -377,6 +409,7 @@ impl WorldMap {
                 door_x: 19.0,
                 color: 4,
                 interior: None,
+                sign: None,
             },
         ];
 
@@ -526,6 +559,15 @@ mod tests {
         assert!((first.yaw - std::f32::consts::PI).abs() < 1e-6);
         let sofa = &map.seats[15..];
         assert!(sofa.iter().all(|s| (s.position.z - 6.5).abs() < 1e-4));
+        let count = |k| map.seats.iter().filter(|s| s.kind == k).count();
+        assert_eq!(
+            (
+                count(SeatKind::Desk),
+                count(SeatKind::Meeting),
+                count(SeatKind::Lounge)
+            ),
+            (12, 3, 2)
+        );
         assert_eq!(map.nearest_seat(OUTDOOR, first.position), None);
         assert_eq!(map.nearest_seat(OFFICE, first.position), Some(0));
         assert_eq!(

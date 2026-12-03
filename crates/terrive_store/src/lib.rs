@@ -32,6 +32,8 @@ pub struct Account {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CharacterRecord {
+    /// 있던 구역 (바깥 0, 건물 실내 등)
+    pub zone: u16,
     pub position: Vec3,
     pub yaw: f32,
     pub look: u8,
@@ -84,6 +86,7 @@ pub(crate) fn check_store_contract(store: &mut dyn Store) {
     assert_ne!(store.login(&other, "").unwrap().id, a.id);
 
     let c = CharacterRecord {
+        zone: 1,
         position: Vec3::new(1.5, 0.0, -3.25),
         yaw: 0.75,
         look: 5,

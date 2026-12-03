@@ -3,7 +3,8 @@
 use terrive_core::ecs::World;
 use terrive_platform::Key;
 use terrive_render::Draw;
-use terrive_shared::components::{Motion, MoveInput, Transform};
+use terrive_shared::components::{InZone, Motion, MoveInput, Transform};
+use terrive_shared::map::{OUTDOOR, ZoneId};
 
 use crate::Meshes;
 use crate::camera::OrbitCamera;
@@ -74,10 +75,23 @@ pub fn camera_follow(world: &mut World, dt: f32) {
     }
 }
 
-/// 월드 → 렌더러에 넘길 그리기 목록
-pub fn collect_draws(world: &World, out: &mut Vec<Draw>) {
+/// 내 캐릭터가 있는 구역 (없으면 바깥)
+pub fn current_zone(world: &World) -> ZoneId {
+    world
+        .query2::<LocalPlayer, InZone>()
+        .map(|(_, _, z)| z.0)
+        .next()
+        .unwrap_or(OUTDOOR)
+}
+
+/// 월드 → 렌더러에 넘길 그리기 목록. `zone` 구역에 있는 것만 그린다.
+pub fn collect_draws(world: &World, zone: ZoneId, out: &mut Vec<Draw>) {
     out.clear();
-    for (_, t, model) in world.query2::<Transform, Model>() {
+    let here = |e| world.get::<InZone>(e).copied().unwrap_or_default().0 == zone;
+    for (e, t, model) in world.query2::<Transform, Model>() {
+        if !here(e) {
+            continue;
+        }
         let base = t.matrix();
         out.extend(model.parts.iter().map(|p| Draw {
             mesh: p.mesh,
@@ -88,6 +102,9 @@ pub fn collect_draws(world: &World, out: &mut Vec<Draw>) {
     }
     let meshes = world.resource::<Meshes>();
     for (e, t, look) in world.query2::<Transform, CharacterLook>() {
+        if !here(e) {
+            continue;
+        }
         let anim = world.get::<WalkAnim>(e).copied().unwrap_or_default();
         let motion = world.get::<Motion>(e).copied().unwrap_or(Motion {
             on_ground: true,

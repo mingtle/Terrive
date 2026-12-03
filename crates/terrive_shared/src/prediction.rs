@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use terrive_math::Vec3;
 
 use crate::components::{Motion, MoveInput, Mover, Transform};
+use crate::map::{OUTDOOR, WorldMap, ZoneId};
 use crate::movement;
 use crate::protocol::InputFrame;
 
@@ -21,6 +22,7 @@ const HISTORY: usize = 120;
 pub struct Body {
     pub transform: Transform,
     pub motion: Motion,
+    pub zone: ZoneId,
 }
 
 impl Body {
@@ -31,6 +33,7 @@ impl Body {
                 on_ground: true,
                 ..Default::default()
             },
+            zone: OUTDOOR,
         }
     }
 }
@@ -55,26 +58,20 @@ impl Predictor {
     }
 
     /// 입력 하나를 기록하고 바로 한 틱 움직인다. 서버로 보낼 입력을 돌려준다.
-    pub fn predict(&mut self, input: MoveInput, obstacles: &[(Vec3, f32)], dt: f32) -> InputFrame {
+    pub fn predict(&mut self, input: MoveInput, map: &WorldMap, dt: f32) -> InputFrame {
         let frame = InputFrame::from_input(self.next_seq, &input);
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
         if self.history.len() == HISTORY {
             self.history.pop_front();
         }
         self.history.push_back(frame);
-        self.apply(&frame, obstacles, dt);
+        self.apply(&frame, map, dt);
         frame
     }
 
     /// 서버가 `ack`번 입력까지 처리한 결과가 `server`일 때, 아직 처리 안 된 입력을 다시 적용한다.
     /// 예측 위치가 얼마나 바뀌었는지(새 위치 - 이전 위치)를 돌려준다.
-    pub fn reconcile(
-        &mut self,
-        ack: u32,
-        server: Body,
-        obstacles: &[(Vec3, f32)],
-        dt: f32,
-    ) -> Vec3 {
+    pub fn reconcile(&mut self, ack: u32, server: Body, map: &WorldMap, dt: f32) -> Vec3 {
         if ack < self.last_ack {
             return Vec3::ZERO; // 순서가 뒤바뀌어 늦게 온 옛 스냅샷
         }
@@ -86,7 +83,7 @@ impl Predictor {
         self.body = server;
         let pending: Vec<InputFrame> = self.history.iter().copied().collect();
         for frame in &pending {
-            self.apply(frame, obstacles, dt);
+            self.apply(frame, map, dt);
         }
         self.body.transform.position - before
     }
@@ -102,13 +99,14 @@ impl Predictor {
         self.history.len()
     }
 
-    fn apply(&mut self, frame: &InputFrame, obstacles: &[(Vec3, f32)], dt: f32) {
+    fn apply(&mut self, frame: &InputFrame, map: &WorldMap, dt: f32) {
         movement::step(
             &mut self.body.transform,
             &mut self.body.motion,
+            &mut self.body.zone,
             &self.mover,
             &frame.to_input(),
-            obstacles,
+            map,
             dt,
         );
     }
@@ -118,6 +116,19 @@ impl Predictor {
 mod tests {
     use super::*;
     use crate::TICK_DT;
+    use crate::map::{ZoneDef, ZoneKind};
+
+    fn field(circles: Vec<(Vec3, f32)>) -> WorldMap {
+        let mut zone = ZoneDef::empty(OUTDOOR, ZoneKind::Outdoor, 100.0, 100.0);
+        zone.circles = circles;
+        WorldMap {
+            zones: vec![zone],
+            props: Vec::new(),
+            buildings: Vec::new(),
+            roads: Vec::new(),
+            furniture: Vec::new(),
+        }
+    }
 
     fn walk(x: f32, z: f32) -> MoveInput {
         MoveInput {
@@ -134,13 +145,14 @@ mod tests {
     }
 
     impl FakeServer {
-        fn process(&mut self, f: &InputFrame, obstacles: &[(Vec3, f32)]) {
+        fn process(&mut self, f: &InputFrame, map: &WorldMap) {
             movement::step(
                 &mut self.body.transform,
                 &mut self.body.motion,
+                &mut self.body.zone,
                 &self.mover,
                 &f.to_input(),
-                obstacles,
+                map,
                 TICK_DT,
             );
             self.ack = f.seq;
@@ -149,7 +161,7 @@ mod tests {
 
     #[test]
     fn matching_server_needs_no_correction() {
-        let obstacles = [(Vec3::new(2.0, 0.0, 4.0), 1.0)];
+        let obstacles = field(vec![(Vec3::new(2.0, 0.0, 4.0), 1.0)]);
         let start = Body::at(Vec3::ZERO);
         let mut client = Predictor::new(start);
         let mut server = FakeServer {
@@ -184,12 +196,12 @@ mod tests {
     fn server_disagreement_is_corrected() {
         let mut client = Predictor::new(Body::at(Vec3::ZERO));
         for _ in 0..30 {
-            client.predict(walk(0.0, 1.0), &[], TICK_DT);
+            client.predict(walk(0.0, 1.0), &field(vec![]), TICK_DT);
         }
         // 서버에서는 20번 입력까지 처리했는데 무언가에 밀려 x로 1m 옆에 있다
         let mut server_body = Body::at(Vec3::new(1.0, 0.0, 20.0 * TICK_DT * 5.0));
         server_body.motion.ground_speed = 5.0;
-        let fix = client.reconcile(20, server_body, &[], TICK_DT);
+        let fix = client.reconcile(20, server_body, &field(vec![]), TICK_DT);
         assert!((fix.x - 1.0).abs() < 1e-4, "{fix:?}");
         assert!(fix.z.abs() < 1e-3);
         let expect_z = 30.0 * TICK_DT * 5.0;
@@ -202,11 +214,11 @@ mod tests {
     fn old_snapshot_is_ignored() {
         let mut client = Predictor::new(Body::at(Vec3::ZERO));
         for _ in 0..10 {
-            client.predict(walk(1.0, 0.0), &[], TICK_DT);
+            client.predict(walk(1.0, 0.0), &field(vec![]), TICK_DT);
         }
         let here = client.body;
-        client.reconcile(10, here, &[], TICK_DT);
-        let fix = client.reconcile(3, Body::at(Vec3::ZERO), &[], TICK_DT);
+        client.reconcile(10, here, &field(vec![]), TICK_DT);
+        let fix = client.reconcile(3, Body::at(Vec3::ZERO), &field(vec![]), TICK_DT);
         assert_eq!(fix, Vec3::ZERO);
         assert_eq!(client.body, here);
     }

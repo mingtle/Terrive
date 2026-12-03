@@ -7,7 +7,8 @@
 use terrive_core::FixedTimestep;
 use terrive_core::ecs::World;
 use terrive_math::{Vec3, lerp_angle};
-use terrive_shared::components::{Collider, Motion, MoveInput, Transform};
+use terrive_shared::components::{InZone, Motion, MoveInput};
+use terrive_shared::map::SharedMap;
 use terrive_shared::prediction::{Body, Predictor};
 use terrive_shared::protocol::{ClientMsg, MAX_INPUTS_PER_PACKET};
 use terrive_shared::{TICK_DT, TICK_RATE};
@@ -31,11 +32,11 @@ pub struct LocalSim {
     visual_offset: Vec3,
     /// 다음 틱에 쓸 점프 (프레임 사이에 눌렀다 뗀 것도 놓치지 않게)
     jump_pending: bool,
-    obstacles: Option<Vec<(Vec3, f32)>>,
+    map: SharedMap,
 }
 
 impl LocalSim {
-    pub fn new(start: Vec3) -> Self {
+    pub fn new(start: Vec3, map: SharedMap) -> Self {
         let body = Body::at(start);
         Self {
             predictor: Predictor::new(body),
@@ -43,26 +44,16 @@ impl LocalSim {
             previous: body,
             visual_offset: Vec3::ZERO,
             jump_pending: false,
-            obstacles: None,
+            map,
         }
     }
 
-    pub fn obstacles(&mut self, world: &World) -> &[(Vec3, f32)] {
-        // 풍경은 움직이지 않으므로 한 번만 모은다
-        self.obstacles.get_or_insert_with(|| {
-            world
-                .query2::<Transform, Collider>()
-                .map(|(_, t, c)| (t.position, c.radius))
-                .collect()
-        })
-    }
-
     /// 서버 결과로 예측을 고친다
-    pub fn reconcile(&mut self, world: &World, ack: u32, server: Body) {
-        self.obstacles(world);
-        let obstacles = self.obstacles.as_deref().unwrap_or(&[]);
-        let fix = self.predictor.reconcile(ack, server, obstacles, TICK_DT);
-        if fix.length() > SNAP_DISTANCE {
+    pub fn reconcile(&mut self, ack: u32, server: Body) {
+        let zone_before = self.predictor.body.zone;
+        let fix = self.predictor.reconcile(ack, server, &self.map, TICK_DT);
+        // 다른 구역으로 옮겨졌거나 크게 어긋나면 메우지 않고 바로 옮긴다
+        if fix.length() > SNAP_DISTANCE || self.predictor.body.zone != zone_before {
             self.visual_offset = Vec3::ZERO;
             self.previous = self.predictor.body;
         } else {
@@ -85,8 +76,7 @@ pub fn local_simulation(world: &mut World, dt: f32) {
     world.resource_scope(|world, sim: &mut LocalSim| {
         sim.jump_pending |= input.jump;
         let ticks = sim.timestep.accumulate(dt as f64).min(MAX_TICKS_PER_FRAME);
-        sim.obstacles(world);
-        let obstacles = sim.obstacles.take().unwrap_or_default();
+        let map = sim.map.clone();
         for _ in 0..ticks {
             sim.previous = sim.predictor.body;
             let tick_input = MoveInput {
@@ -94,7 +84,13 @@ pub fn local_simulation(world: &mut World, dt: f32) {
                 ..input
             };
             sim.jump_pending = false;
-            sim.predictor.predict(tick_input, &obstacles, TICK_DT);
+            let zone_before = sim.predictor.body.zone;
+            sim.predictor.predict(tick_input, &map, TICK_DT);
+            if sim.predictor.body.zone != zone_before {
+                // 문을 지나 다른 구역으로: 이전 위치와 이어 그리지 않는다
+                sim.previous = sim.predictor.body;
+                sim.visual_offset = Vec3::ZERO;
+            }
 
             if let Some(net) = world.try_resource_mut::<NetClient>() {
                 if matches!(net.state, NetState::Connected { .. }) {
@@ -106,7 +102,6 @@ pub fn local_simulation(world: &mut World, dt: f32) {
                 }
             }
         }
-        sim.obstacles = Some(obstacles);
 
         // 화면 표시: 직전 틱과 현재 틱 사이를 이어서 + 보정값
         sim.visual_offset = sim.visual_offset * (-CORRECTION_DECAY * dt).exp();
@@ -119,5 +114,6 @@ pub fn local_simulation(world: &mut World, dt: f32) {
         let motion: Motion = b.motion;
         world.insert(player, shown);
         world.insert(player, motion);
+        world.insert(player, InZone(b.zone));
     });
 }

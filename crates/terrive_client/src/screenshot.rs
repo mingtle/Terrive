@@ -9,128 +9,164 @@ use std::path::Path;
 use terrive_core::WorldClock;
 use terrive_core::ecs::World;
 use terrive_math::Vec3;
-use terrive_render::{Draw, MeshData, Renderer, Scene};
-use terrive_shared::components::{Motion, Transform};
+use terrive_render::{Draw, Renderer, Scene};
+use terrive_shared::components::{InZone, Motion, Transform};
+use terrive_shared::map::{OFFICE, OUTDOOR, WorldMap, ZoneId};
 
 use crate::camera::OrbitCamera;
-use crate::components::{CharacterLook, LocalPlayer, WalkAnim};
-use crate::{Meshes, environment, scenery, systems};
+use crate::components::{CharacterLook, WalkAnim};
+use crate::{Meshes, environment, is_indoor, scenery, systems};
 
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 720;
 
 struct Shot {
     name: &'static str,
+    zone: ZoneId,
     hour: f64,
+    focus: (f32, f32),
     yaw: f32,
     pitch: f32,
     distance: f32,
 }
 
-const SHOTS: [Shot; 5] = [
+const SHOTS: [Shot; 7] = [
     Shot {
-        name: "1_morning",
+        name: "1_morning_town",
+        zone: OUTDOOR,
         hour: 8.5,
+        focus: (0.0, -10.0),
         yaw: 0.35,
-        pitch: 0.30,
-        distance: 9.0,
+        pitch: 0.28,
+        distance: 24.0,
     },
     Shot {
-        name: "2_noon",
+        name: "2_noon_plaza",
+        zone: OUTDOOR,
         hour: 13.0,
+        focus: (0.0, 0.0),
         yaw: -0.6,
         pitch: 0.42,
-        distance: 12.0,
+        distance: 13.0,
     },
     Shot {
-        name: "3_sunset",
+        name: "3_sunset_street",
+        zone: OUTDOOR,
         hour: 17.6,
-        yaw: 2.6,
+        focus: (-8.0, 2.0),
+        yaw: -1.9,
         pitch: 0.22,
-        distance: 10.0,
+        distance: 16.0,
     },
     Shot {
-        name: "4_night",
+        name: "4_night_town",
+        zone: OUTDOOR,
         hour: 22.5,
-        yaw: 0.9,
-        pitch: 0.35,
-        distance: 10.0,
+        focus: (0.0, -12.0),
+        yaw: 0.6,
+        pitch: 0.4,
+        distance: 26.0,
     },
     Shot {
-        name: "5_overview",
+        name: "5_town_overview",
+        zone: OUTDOOR,
         hour: 11.0,
-        yaw: 0.2,
-        pitch: 0.95,
-        distance: 25.0,
+        focus: (0.0, -8.0),
+        yaw: 0.3,
+        pitch: 1.05,
+        distance: 62.0,
+    },
+    Shot {
+        name: "6_office",
+        zone: OFFICE,
+        hour: 10.0,
+        focus: (0.0, -0.5),
+        yaw: 0.0,
+        pitch: 0.9,
+        distance: 21.0,
+    },
+    Shot {
+        name: "7_office_desks",
+        zone: OFFICE,
+        hour: 10.0,
+        focus: (-5.5, 0.5),
+        yaw: 0.55,
+        pitch: 0.48,
+        distance: 9.0,
     },
 ];
 
-/// 장면 속 인물: (위치, 바라보는 방향, 생김새 번호, 걷는 중인지, 공중 높이)
-const PEOPLE: [(f32, f32, f32, u8, bool, f32); 7] = [
-    (0.0, 0.0, 0.2, 0, false, 0.0),
-    (-2.2, -1.0, 0.6, 1, false, 0.0),
-    (2.0, -1.6, -0.7, 2, true, 0.0),
-    (-1.0, -3.6, 0.1, 3, true, 0.0),
-    (3.4, 1.2, -1.4, 4, false, 0.9),
-    (-3.8, 1.8, 1.2, 5, true, 0.0),
-    (1.2, -5.0, 3.0, 6, false, 0.0),
+/// 장면 속 인물: (구역, x, z, 바라보는 방향, 생김새 번호, 걷는 중인지)
+const PEOPLE: [(ZoneId, f32, f32, f32, u8, bool); 14] = [
+    (OUTDOOR, 0.0, 0.0, 0.2, 0, false),
+    (OUTDOOR, -2.2, -1.0, 0.6, 1, false),
+    (OUTDOOR, 1.4, -6.0, 3.1, 2, true),
+    (OUTDOOR, -1.0, -14.0, 3.1, 3, true),
+    (OUTDOOR, 0.8, -21.0, 3.1, 4, true),
+    (OUTDOOR, -10.0, 0.8, -1.6, 5, true),
+    (OUTDOOR, 9.0, -1.0, 1.6, 6, false),
+    // 사무실: 책상 앞, 통로, 회의 탁자
+    (OFFICE, -8.0, -2.3, 3.14, 1, false),
+    (OFFICE, -4.5, 0.7, 3.14, 2, false),
+    (OFFICE, 4.5, -2.3, 3.14, 3, false),
+    (OFFICE, 8.0, 3.7, 3.14, 5, false),
+    (OFFICE, 0.0, 2.0, 3.14, 0, true),
+    (OFFICE, -1.3, -4.4, 3.14, 6, false),
+    (OFFICE, 1.3, -4.4, 3.14, 7, false),
 ];
 
 pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir)?;
     let mut renderer = Renderer::headless(WIDTH, HEIGHT)?;
-    let meshes = Meshes {
-        plane: renderer.upload_mesh(&MeshData::plane(terrive_shared::WORLD_HALF * 2.0, 20)),
-        cube: renderer.upload_mesh(&MeshData::cube()),
-        sphere: renderer.upload_mesh(&MeshData::sphere(20, 14)),
-        cone: renderer.upload_mesh(&MeshData::cone(10)),
-    };
+    let meshes = Meshes::upload(&mut renderer);
+    let map = WorldMap::shared();
 
     let mut world = World::new();
     world.insert_resource(meshes);
     world.insert_resource(terrive_shared::new_world_clock());
-    scenery::spawn(&mut world, terrive_shared::worldgen::WORLD_SEED, &meshes);
+    scenery::spawn(&mut world, &map, &meshes);
 
-    for (i, &(x, z, yaw, look, walking, air)) in PEOPLE.iter().enumerate() {
-        let e = world.spawn_with((
-            Transform::at(Vec3::new(x, air, z)).with_yaw(yaw),
+    for (i, &(zone, x, z, yaw, look, walking)) in PEOPLE.iter().enumerate() {
+        world.spawn_with((
+            Transform::at(Vec3::new(x, 0.0, z)).with_yaw(yaw),
             Motion {
-                on_ground: air == 0.0,
+                on_ground: true,
                 ground_speed: if walking { 5.0 } else { 0.0 },
-                vertical_speed: if air > 0.0 { 2.0 } else { 0.0 },
+                vertical_speed: 0.0,
             },
             WalkAnim {
                 phase: if walking { 1.1 + i as f32 } else { 0.0 },
             },
             CharacterLook::from_index(look),
+            InZone(zone),
         ));
-        if i == 0 {
-            world.insert(e, LocalPlayer);
-        }
     }
 
     let mut draws: Vec<Draw> = Vec::new();
-    systems::collect_draws(&world, &mut draws);
-    println!("[screenshot] 그리기 {}개, {WIDTH}x{HEIGHT}", draws.len());
-
     for shot in &SHOTS {
+        systems::collect_draws(&world, shot.zone, &mut draws);
         let mut clock = WorldClock::new(shot.hour, 0.0);
         clock.set(0, shot.hour * 3600.0);
         let mut camera = OrbitCamera::new();
         camera.yaw = shot.yaw;
         camera.pitch = shot.pitch;
         camera.distance = shot.distance;
-        camera.follow(Vec3::ZERO, 100.0);
+        camera.follow(Vec3::new(shot.focus.0, 0.0, shot.focus.1), 100.0);
 
+        let lighting = if is_indoor(&map, shot.zone) {
+            environment::indoor_lighting()
+        } else {
+            environment::lighting(&clock)
+        };
         let scene = Scene {
             camera: camera.camera(),
-            lighting: environment::lighting(&clock),
+            lighting,
             draws: &draws,
         };
         let image = renderer.capture(&scene)?;
         let path = dir.join(format!("{}.png", shot.name));
         image.save_png(&path)?;
-        println!("[screenshot] {}", path.display());
+        println!("[screenshot] {} (그리기 {}개)", path.display(), draws.len());
     }
     Ok(())
 }

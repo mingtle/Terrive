@@ -32,6 +32,8 @@ const MIGRATIONS: &[&str] = &[
         day          BIGINT NOT NULL,
         time_of_day  DOUBLE PRECISION NOT NULL
     );",
+    // 2: 캐릭터가 있던 구역 (건물 실내 등)
+    "ALTER TABLE characters ADD COLUMN zone INT NOT NULL DEFAULT 0;",
 ];
 
 pub struct PostgresStore {
@@ -121,13 +123,14 @@ impl Store for PostgresStore {
         let character = self
             .client
             .query_opt(
-                "SELECT x, y, z, yaw, look FROM characters WHERE account_id = $1",
+                "SELECT x, y, z, yaw, look, zone FROM characters WHERE account_id = $1",
                 &[&id],
             )?
             .map(|r| CharacterRecord {
                 position: Vec3::new(r.get(0), r.get(1), r.get(2)),
                 yaw: r.get(3),
                 look: r.get::<_, i16>(4).clamp(0, 255) as u8,
+                zone: r.get::<_, i32>(5).clamp(0, u16::MAX as i32) as u16,
             });
         Ok(Account {
             id: id as u64,
@@ -138,9 +141,10 @@ impl Store for PostgresStore {
 
     fn save_character(&mut self, account: u64, c: &CharacterRecord) -> Result<()> {
         self.client.execute(
-            "INSERT INTO characters (account_id, x, y, z, yaw, look) VALUES ($1, $2, $3, $4, $5, $6)
+            "INSERT INTO characters (account_id, x, y, z, yaw, look, zone)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (account_id) DO UPDATE
-               SET x = $2, y = $3, z = $4, yaw = $5, look = $6, updated_at = now()",
+               SET x = $2, y = $3, z = $4, yaw = $5, look = $6, zone = $7, updated_at = now()",
             &[
                 &(account as i64),
                 &c.position.x,
@@ -148,6 +152,7 @@ impl Store for PostgresStore {
                 &c.position.z,
                 &c.yaw,
                 &(c.look as i16),
+                &(c.zone as i32),
             ],
         )?;
         Ok(())

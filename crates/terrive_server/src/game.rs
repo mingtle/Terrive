@@ -9,7 +9,8 @@ use terrive_core::ecs::{Entity, World};
 use terrive_core::sha256::sha256;
 use terrive_math::Vec3;
 use terrive_net::Endpoint;
-use terrive_shared::components::{Collider, Motion, MoveInput, Mover, Transform};
+use terrive_shared::components::{InZone, Motion, MoveInput, Mover, Transform};
+use terrive_shared::map::{OUTDOOR, SharedMap, WorldMap, ZoneKind};
 use terrive_shared::movement::movement_system;
 use terrive_shared::protocol::{
     self, ClientMsg, EntityState, InputFrame, MAX_PLAYERS, ServerMsg, TIMEOUT_SECS,
@@ -24,6 +25,8 @@ const MAX_QUEUED_INPUTS: usize = 30;
 const STARVE_TICKS: u32 = 15;
 /// 접속 중인 캐릭터와 월드 시각을 이 틱마다 저장한다 (10초). 서버가 갑자기 꺼져도 잃는 건 최대 10초.
 const AUTOSAVE_TICKS: u32 = TICK_RATE * 10;
+/// 바깥에서는 이 거리 안의 존재만 알려준다 (실내는 같은 방이면 모두)
+const INTEREST_RADIUS: f32 = 70.0;
 
 /// 서버 쪽 플레이어 정보
 #[derive(Debug, Clone, Copy)]
@@ -81,18 +84,17 @@ impl Server {
         }
         world.insert_resource(clock);
 
-        let props = worldgen::generate(worldgen::WORLD_SEED);
-        let mut colliders = 0;
-        for p in &props {
-            if let Some(radius) = p.collider_radius() {
-                world.spawn_with((Transform::at(p.position), Collider { radius }));
-                colliders += 1;
-            }
+        let map = WorldMap::shared();
+        for z in &map.zones {
+            println!(
+                "[server] 구역 {} {}: 장애물 {}개, 문 {}개",
+                z.id,
+                z.name,
+                z.circles.len() + z.boxes.len(),
+                z.doors.len()
+            );
         }
-        println!(
-            "[server] 월드 생성: 시드 {}, 충돌체 {colliders}개",
-            worldgen::WORLD_SEED
-        );
+        world.insert_resource::<SharedMap>(map);
 
         Self {
             endpoint,
@@ -245,7 +247,17 @@ impl Server {
         }
 
         let id = account.id;
+        let map = self.world.resource::<SharedMap>().clone();
         let (record, is_new) = match account.character {
+            // 지도가 바뀌어 없어진 구역이면 바깥 시작 지점으로
+            Some(c) if map.zone(c.zone).is_none() => (
+                CharacterRecord {
+                    zone: OUTDOOR,
+                    position: Vec3::ZERO,
+                    ..c
+                },
+                false,
+            ),
             Some(c) => (c, false),
             None => {
                 // 새 캐릭터: 시작 지점 근처에 겹치지 않게 둥글게 배치
@@ -253,6 +265,7 @@ impl Server {
                 let spawn = Vec3::new(angle.cos(), 0.0, angle.sin()) * (1.5 + (id % 4) as f32);
                 (
                     CharacterRecord {
+                        zone: OUTDOOR,
                         position: spawn,
                         yaw: 0.0,
                         look: (id % 8) as u8,
@@ -275,6 +288,7 @@ impl Server {
                 ..Default::default()
             },
             PlayerLook(record.look),
+            InZone(record.zone),
         ));
         let name = if account.name.is_empty() {
             format!("손님{id}")
@@ -303,7 +317,13 @@ impl Server {
     fn character_record(&self, c: &Client) -> Option<CharacterRecord> {
         let t = self.world.get::<Transform>(c.entity)?;
         let look = self.world.get::<PlayerLook>(c.entity)?;
+        let zone = self
+            .world
+            .get::<InZone>(c.entity)
+            .copied()
+            .unwrap_or_default();
         Some(CharacterRecord {
+            zone: zone.0,
             // 공중에서 나가면 땅에서 다시 시작
             position: Vec3::new(t.position.x, 0.0, t.position.z),
             yaw: t.yaw,
@@ -393,8 +413,10 @@ impl Server {
             .query2::<Transform, Motion>()
             .filter_map(|(e, t, m)| {
                 let look = self.world.get::<PlayerLook>(e)?;
+                let zone = self.world.get::<InZone>(e).copied().unwrap_or_default();
                 Some(EntityState {
                     id: e.to_bits(),
+                    zone: zone.0,
                     position: t.position,
                     yaw: t.yaw,
                     vertical_speed: m.vertical_speed,
@@ -404,15 +426,28 @@ impl Server {
                 })
             })
             .collect();
+        let map = self.world.resource::<SharedMap>();
         let clock = self.clock();
         for (addr, c) in &self.clients {
-            // 3단계: 모두에게 모두를 보낸다. (6단계에서 주변만 보내도록 바꾼다)
+            let Some(me) = states.iter().find(|s| s.id == c.entity.to_bits()) else {
+                continue;
+            };
+            let indoor = map
+                .zone(me.zone)
+                .is_some_and(|z| z.kind == ZoneKind::Indoor);
+            // 관심 영역: 같은 구역이면서 (실내거나) 가까운 존재만. 내 캐릭터는 항상 맨 앞에.
+            let mut visible = vec![*me];
+            visible.extend(states.iter().filter(|s| {
+                s.id != me.id
+                    && s.zone == me.zone
+                    && (indoor || (s.position - me.position).length() <= INTEREST_RADIUS)
+            }));
             for packet in protocol::split_snapshot(
                 self.tick,
                 clock.day(),
                 clock.time_of_day(),
                 c.ack,
-                &states,
+                &visible,
             ) {
                 self.endpoint.send(*addr, &packet);
             }
@@ -692,6 +727,97 @@ mod tests {
         );
     }
 
+    /// 스냅샷에 담긴 다른 존재들 (내 캐릭터 제외)
+    fn others_seen(server: &mut Server, client: &mut Endpoint, me: Entity) -> Vec<EntityState> {
+        server.broadcast();
+        let msgs = pump(server, client);
+        snapshot(&msgs)
+            .expect("스냅샷을 못 받음")
+            .entities
+            .iter()
+            .filter(|e| e.id != me.to_bits())
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn only_nearby_people_in_same_zone_are_sent() {
+        let (mut server, server_addr) = new_server(&MemoryStore::new());
+        let mut a = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut b = Endpoint::bind("127.0.0.1:0").unwrap();
+        let (me, _) = join(&mut server, server_addr, &mut a, 1);
+        let (other, _) = join(&mut server, server_addr, &mut b, 2);
+        assert_eq!(
+            others_seen(&mut server, &mut a, me).len(),
+            1,
+            "가까우면 보인다"
+        );
+
+        // 멀리 떨어지면 안 보인다
+        server
+            .world
+            .insert(other, Transform::at(Vec3::new(90.0, 0.0, 90.0)));
+        assert!(others_seen(&mut server, &mut a, me).is_empty());
+
+        // 같은 자리라도 다른 구역(실내)이면 안 보인다
+        server.world.insert(other, Transform::at(Vec3::ZERO));
+        server
+            .world
+            .insert(other, InZone(terrive_shared::map::OFFICE));
+        assert!(others_seen(&mut server, &mut a, me).is_empty());
+
+        // 나도 같은 실내로 가면 멀어도 보인다
+        server.world.insert(me, InZone(terrive_shared::map::OFFICE));
+        server
+            .world
+            .insert(other, Transform::at(Vec3::new(10.0, 0.0, -6.0)));
+        let seen = others_seen(&mut server, &mut a, me);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].zone, terrive_shared::map::OFFICE);
+    }
+
+    #[test]
+    fn walking_into_the_office_door_enters_and_is_saved() {
+        let store = MemoryStore::new();
+        let (mut server, server_addr) = new_server(&store);
+        let mut client = Endpoint::bind("127.0.0.1:0").unwrap();
+        let (me, _) = join(&mut server, server_addr, &mut client, 5);
+        // 회사 정문 앞에 세워 두고 북쪽(-z)으로 걷기
+        server
+            .world
+            .insert(me, Transform::at(Vec3::new(0.0, 0.0, -20.0)));
+        let frames: Vec<_> = (1..=120).map(|seq| frame(seq, 0.0, -1.0)).collect();
+        for chunk in frames.chunks(MAX_INPUTS_PER_PACKET) {
+            client.send(
+                server_addr,
+                &ClientMsg::Input {
+                    frames: chunk.to_vec(),
+                }
+                .encode(),
+            );
+        }
+        deliver(&mut server);
+        for _ in 0..120 {
+            server.tick(TICK_DT);
+        }
+        assert_eq!(
+            server.world.get::<InZone>(me).unwrap().0,
+            terrive_shared::map::OFFICE,
+            "문으로 들어가 사무실 안에 있어야 함"
+        );
+        client.send(server_addr, &ClientMsg::Bye.encode());
+        deliver(&mut server);
+        drop(server);
+
+        // 다시 접속하면 사무실 안에서 시작
+        let (mut server, server_addr) = new_server(&store);
+        let (me, _) = join(&mut server, server_addr, &mut client, 5);
+        assert_eq!(
+            server.world.get::<InZone>(me).unwrap().0,
+            terrive_shared::map::OFFICE
+        );
+    }
+
     #[test]
     fn rejects_wrong_version() {
         let (mut server, server_addr) = new_server(&MemoryStore::new());
@@ -715,11 +841,7 @@ mod tests {
     fn prediction_matches_server_under_lag() {
         let (mut server, server_addr, mut client, me) = connected();
         client.simulate(Conditions::from_round_trip(60, 20, 10.0));
-        let obstacles: Vec<(Vec3, f32)> = server
-            .world
-            .query2::<Transform, Collider>()
-            .map(|(_, t, c)| (t.position, c.radius))
-            .collect();
+        let obstacles = server.world.resource::<SharedMap>().clone();
         let mut predictor = Predictor::new(Body::at(position(&server, me)));
 
         let mut last_seq = 0;
@@ -769,6 +891,7 @@ mod tests {
                         ground_speed: st.ground_speed,
                         on_ground: st.on_ground,
                     },
+                    zone: st.zone,
                 };
                 let fix = predictor.reconcile(s.ack_input, body, &obstacles, TICK_DT);
                 worst_fix = worst_fix.max(fix.length());

@@ -1,0 +1,440 @@
+//! 월드 지도: 구역(바깥 마을, 건물 실내), 건물, 길, 가구, 문.
+//! 서버와 클라이언트가 똑같이 만들어서 서버는 충돌·문 판정에, 클라이언트는 예측과 화면에 쓴다.
+//!
+//! 구역마다 좌표 공간이 따로 있다. 실내는 바깥과 좌표가 겹쳐도 서로 보이지 않고 부딪히지 않는다.
+//! 문(트리거 영역)에 들어가면 연결된 구역의 정해진 자리로 옮겨진다.
+
+use std::sync::Arc;
+
+use terrive_math::Vec3;
+
+use crate::WORLD_HALF;
+use crate::worldgen::{self, Prop};
+
+pub type ZoneId = u16;
+pub const OUTDOOR: ZoneId = 0;
+pub const OFFICE: ZoneId = 1;
+
+/// 서버·클라이언트가 공유하는 지도 (변하지 않으므로 Arc로 나눠 쓴다)
+pub type SharedMap = Arc<WorldMap>;
+
+/// 수평면의 축 정렬 사각형 (x, z)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub min_x: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_z: f32,
+}
+
+impl Rect {
+    pub const fn new(min_x: f32, min_z: f32, max_x: f32, max_z: f32) -> Self {
+        Self {
+            min_x,
+            min_z,
+            max_x,
+            max_z,
+        }
+    }
+
+    /// 중심과 가로·세로 크기로
+    pub fn centered(x: f32, z: f32, width: f32, depth: f32) -> Self {
+        Self::new(
+            x - width / 2.0,
+            z - depth / 2.0,
+            x + width / 2.0,
+            z + depth / 2.0,
+        )
+    }
+
+    pub fn contains(&self, x: f32, z: f32) -> bool {
+        x >= self.min_x && x <= self.max_x && z >= self.min_z && z <= self.max_z
+    }
+
+    pub fn grow(&self, m: f32) -> Self {
+        Self::new(
+            self.min_x - m,
+            self.min_z - m,
+            self.max_x + m,
+            self.max_z + m,
+        )
+    }
+
+    pub fn center(&self) -> Vec3 {
+        Vec3::new(
+            (self.min_x + self.max_x) / 2.0,
+            0.0,
+            (self.min_z + self.max_z) / 2.0,
+        )
+    }
+
+    pub fn width(&self) -> f32 {
+        self.max_x - self.min_x
+    }
+
+    pub fn depth(&self) -> f32 {
+        self.max_z - self.min_z
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ZoneKind {
+    Outdoor,
+    Indoor,
+}
+
+/// 문: 트리거 영역에 들어가면 다른 구역으로 옮겨진다
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Door {
+    pub trigger: Rect,
+    pub to_zone: ZoneId,
+    pub to_position: Vec3,
+    pub to_yaw: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ZoneDef {
+    pub id: ZoneId,
+    pub name: &'static str,
+    pub kind: ZoneKind,
+    /// 움직일 수 있는 범위 (원점 기준 ±x, ±z)
+    pub half_x: f32,
+    pub half_z: f32,
+    /// 원기둥 장애물 (중심, 반지름)
+    pub circles: Vec<(Vec3, f32)>,
+    /// 상자 장애물
+    pub boxes: Vec<Rect>,
+    pub doors: Vec<Door>,
+}
+
+impl ZoneDef {
+    pub fn empty(id: ZoneId, kind: ZoneKind, half_x: f32, half_z: f32) -> Self {
+        Self {
+            id,
+            name: "",
+            kind,
+            half_x,
+            half_z,
+            circles: Vec::new(),
+            boxes: Vec::new(),
+            doors: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BuildingKind {
+    Office,
+    House,
+    Shop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Building {
+    pub kind: BuildingKind,
+    pub footprint: Rect,
+    pub height: f32,
+    /// 문이 있는 면: +1이면 남쪽(+z) 벽, -1이면 북쪽(-z) 벽
+    pub door_side: f32,
+    /// 문의 x 위치
+    pub door_x: f32,
+    /// 색 번호 (클라이언트 팔레트)
+    pub color: u8,
+    /// 들어갈 수 있는 실내 구역
+    pub interior: Option<ZoneId>,
+}
+
+impl Building {
+    /// 문이 있는 벽의 z
+    pub fn door_z(&self) -> f32 {
+        if self.door_side > 0.0 {
+            self.footprint.max_z
+        } else {
+            self.footprint.min_z
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FurnitureKind {
+    Desk,
+    Chair,
+    Plant,
+    MeetingTable,
+    Counter,
+    Sofa,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Furniture {
+    pub zone: ZoneId,
+    pub kind: FurnitureKind,
+    pub position: Vec3,
+    pub yaw: f32,
+    /// 바닥 크기 (가로 x, 세로 z). 장애물 판정에도 쓴다.
+    pub width: f32,
+    pub depth: f32,
+}
+
+impl Furniture {
+    fn blocks(&self) -> bool {
+        !matches!(self.kind, FurnitureKind::Chair)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorldMap {
+    pub zones: Vec<ZoneDef>,
+    pub props: Vec<Prop>,
+    pub buildings: Vec<Building>,
+    pub roads: Vec<Rect>,
+    pub furniture: Vec<Furniture>,
+}
+
+/// 실내 벽 높이 (위에서 내려다보기 좋게 낮게 자른 벽)
+pub const INTERIOR_WALL_HEIGHT: f32 = 1.1;
+/// 문 트리거의 폭과 깊이
+const DOOR_WIDTH: f32 = 2.4;
+const DOOR_DEPTH: f32 = 0.8;
+/// 문을 나왔을 때 서는 거리 (트리거에 다시 걸리지 않을 만큼)
+const DOOR_EXIT_DISTANCE: f32 = 2.5;
+
+impl WorldMap {
+    pub fn zone(&self, id: ZoneId) -> Option<&ZoneDef> {
+        self.zones.iter().find(|z| z.id == id)
+    }
+
+    /// 실제 게임 지도
+    pub fn build() -> Self {
+        let roads = vec![
+            // 남북 큰길: 시작 광장에서 회사 정문까지
+            Rect::new(-3.0, -24.0, 3.0, 40.0),
+            // 동서 길
+            Rect::new(-46.0, -2.5, 46.0, 2.5),
+        ];
+        let buildings = vec![
+            Building {
+                kind: BuildingKind::Office,
+                footprint: Rect::new(-11.0, -38.0, 11.0, -24.0),
+                height: 10.0,
+                door_side: 1.0,
+                door_x: 0.0,
+                color: 0,
+                interior: Some(OFFICE),
+            },
+            Building {
+                kind: BuildingKind::House,
+                footprint: Rect::centered(-19.0, -10.0, 9.0, 7.0),
+                height: 4.0,
+                door_side: 1.0,
+                door_x: -19.0,
+                color: 1,
+                interior: None,
+            },
+            Building {
+                kind: BuildingKind::House,
+                footprint: Rect::centered(19.0, -10.0, 8.0, 7.0),
+                height: 4.5,
+                door_side: 1.0,
+                door_x: 19.0,
+                color: 2,
+                interior: None,
+            },
+            Building {
+                kind: BuildingKind::Shop,
+                footprint: Rect::centered(-19.0, 10.0, 10.0, 7.0),
+                height: 4.0,
+                door_side: -1.0,
+                door_x: -19.0,
+                color: 3,
+                interior: None,
+            },
+            Building {
+                kind: BuildingKind::House,
+                footprint: Rect::centered(19.0, 10.0, 8.0, 7.0),
+                height: 4.0,
+                door_side: -1.0,
+                door_x: 19.0,
+                color: 4,
+                interior: None,
+            },
+        ];
+
+        // 나무·바위는 건물과 길을 피해 놓는다
+        let keep_out: Vec<Rect> = buildings
+            .iter()
+            .map(|b| b.footprint.grow(3.0))
+            .chain(roads.iter().map(|r| r.grow(1.5)))
+            .collect();
+        let props: Vec<Prop> = worldgen::generate(worldgen::WORLD_SEED)
+            .into_iter()
+            .filter(|p| {
+                !keep_out
+                    .iter()
+                    .any(|r| r.contains(p.position.x, p.position.z))
+            })
+            .collect();
+
+        let mut outdoor = ZoneDef::empty(OUTDOOR, ZoneKind::Outdoor, WORLD_HALF, WORLD_HALF);
+        outdoor.name = "마을";
+        outdoor.circles = props
+            .iter()
+            .filter_map(|p| Some((p.position, p.collider_radius()?)))
+            .collect();
+        outdoor.boxes = buildings.iter().map(|b| b.footprint).collect();
+
+        let (mut office, furniture) = office_interior();
+        office.name = "회사";
+        for b in &buildings {
+            let Some(inside) = b.interior else { continue };
+            let interior = if inside == OFFICE {
+                &mut office
+            } else {
+                continue;
+            };
+            let wall = b.door_z();
+            let s = b.door_side;
+            // 바깥 → 안
+            outdoor.doors.push(Door {
+                trigger: Rect::new(
+                    b.door_x - DOOR_WIDTH / 2.0,
+                    wall.min(wall + s * DOOR_DEPTH),
+                    b.door_x + DOOR_WIDTH / 2.0,
+                    wall.max(wall + s * DOOR_DEPTH),
+                ),
+                to_zone: inside,
+                to_position: Vec3::new(0.0, 0.0, interior.half_z - DOOR_EXIT_DISTANCE - 0.5),
+                to_yaw: std::f32::consts::PI,
+            });
+            // 안 → 바깥 (실내 문은 남쪽 벽 가운데)
+            let hz = interior.half_z;
+            interior.doors.push(Door {
+                trigger: Rect::new(
+                    -DOOR_WIDTH / 2.0,
+                    hz - DOOR_DEPTH - 0.4,
+                    DOOR_WIDTH / 2.0,
+                    hz,
+                ),
+                to_zone: OUTDOOR,
+                to_position: Vec3::new(b.door_x, 0.0, wall + s * DOOR_EXIT_DISTANCE),
+                to_yaw: if s > 0.0 { 0.0 } else { std::f32::consts::PI },
+            });
+        }
+
+        Self {
+            zones: vec![outdoor, office],
+            props,
+            buildings,
+            roads,
+            furniture,
+        }
+    }
+
+    pub fn shared() -> SharedMap {
+        Arc::new(Self::build())
+    }
+}
+
+/// 회사 사무실: 책상 12개, 회의 탁자, 안내 데스크, 소파, 화분
+fn office_interior() -> (ZoneDef, Vec<Furniture>) {
+    let mut zone = ZoneDef::empty(OFFICE, ZoneKind::Indoor, 12.0, 8.0);
+    let mut furniture = Vec::new();
+    let mut add = |kind, x: f32, z: f32, yaw: f32, width: f32, depth: f32| {
+        furniture.push(Furniture {
+            zone: OFFICE,
+            kind,
+            position: Vec3::new(x, 0.0, z),
+            yaw,
+            width,
+            depth,
+        });
+    };
+    // 가운데 통로를 두고 양쪽에 책상 줄 (의자는 책상 남쪽, 북쪽을 바라봄)
+    for x in [-8.0, -4.5, 4.5, 8.0] {
+        for z in [-3.5, -0.5, 2.5] {
+            add(FurnitureKind::Desk, x, z, 0.0, 1.8, 0.9);
+            add(
+                FurnitureKind::Chair,
+                x,
+                z + 0.9,
+                std::f32::consts::PI,
+                0.6,
+                0.6,
+            );
+        }
+    }
+    add(FurnitureKind::MeetingTable, 0.0, -5.8, 0.0, 4.0, 1.6);
+    for x in [-1.2, 0.0, 1.2] {
+        add(FurnitureKind::Chair, x, -7.0, 0.0, 0.6, 0.6);
+    }
+    add(FurnitureKind::Counter, -8.5, 6.2, 0.0, 3.0, 0.8);
+    add(
+        FurnitureKind::Sofa,
+        8.5,
+        6.6,
+        std::f32::consts::PI,
+        3.0,
+        0.9,
+    );
+    for (x, z) in [(-11.2, -7.2), (11.2, -7.2), (-11.2, 4.5), (11.2, 4.5)] {
+        add(FurnitureKind::Plant, x, z, 0.0, 0.7, 0.7);
+    }
+    zone.boxes = furniture
+        .iter()
+        .filter(|f| f.blocks())
+        .map(|f| Rect::centered(f.position.x, f.position.z, f.width, f.depth))
+        .collect();
+    (zone, furniture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic() {
+        assert_eq!(WorldMap::build(), WorldMap::build());
+    }
+
+    #[test]
+    fn nothing_grows_on_roads_or_buildings() {
+        let map = WorldMap::build();
+        for p in &map.props {
+            for b in &map.buildings {
+                assert!(!b.footprint.contains(p.position.x, p.position.z));
+            }
+            for r in &map.roads {
+                assert!(!r.contains(p.position.x, p.position.z));
+            }
+        }
+    }
+
+    #[test]
+    fn doors_lead_to_existing_zones_outside_their_triggers() {
+        let map = WorldMap::build();
+        for zone in &map.zones {
+            for d in &zone.doors {
+                let target = map.zone(d.to_zone).expect("문이 없는 구역으로 이어짐");
+                assert!(d.to_position.x.abs() < target.half_x);
+                assert!(d.to_position.z.abs() < target.half_z);
+                for back in &target.doors {
+                    assert!(
+                        !back.trigger.contains(d.to_position.x, d.to_position.z),
+                        "도착하자마자 다시 문에 걸림"
+                    );
+                }
+            }
+        }
+        assert!(!map.zone(OUTDOOR).unwrap().doors.is_empty());
+        assert!(!map.zone(OFFICE).unwrap().doors.is_empty());
+    }
+
+    #[test]
+    fn spawn_plaza_is_walkable() {
+        let map = WorldMap::build();
+        let outdoor = map.zone(OUTDOOR).unwrap();
+        for b in &outdoor.boxes {
+            assert!(!b.grow(1.0).contains(0.0, 0.0));
+        }
+    }
+}

@@ -16,7 +16,8 @@ use terrive_math::Vec3;
 use terrive_net::Conditions;
 use terrive_platform::{App, Event, Flow, Key, Window, WindowConfig};
 use terrive_render::{Draw, MeshData, MeshId, Renderer, Scene};
-use terrive_shared::components::{Motion, MoveInput, Mover, Transform};
+use terrive_shared::components::{InZone, Motion, MoveInput, Mover, Transform};
+use terrive_shared::map::{OUTDOOR, SharedMap, WorldMap, ZoneId, ZoneKind};
 
 use camera::OrbitCamera;
 use components::{CharacterLook, LocalPlayer, WalkAnim};
@@ -32,10 +33,33 @@ const CONTROLS: &str =
 /// 공용 도형 (한 번만 GPU에 올린다). 월드 리소스로 들어간다.
 #[derive(Debug, Clone, Copy)]
 pub struct Meshes {
+    /// 바깥 땅 전체
     pub plane: MeshId,
+    /// 한 변 1인 바닥 사각형 (길, 실내 바닥, 매트)
+    pub quad: MeshId,
     pub cube: MeshId,
     pub sphere: MeshId,
     pub cone: MeshId,
+    /// 네모뿔 (지붕)
+    pub pyramid: MeshId,
+}
+
+impl Meshes {
+    pub fn upload(renderer: &mut Renderer) -> Self {
+        Self {
+            plane: renderer.upload_mesh(&MeshData::plane(terrive_shared::WORLD_HALF * 2.0, 20)),
+            quad: renderer.upload_mesh(&MeshData::plane(1.0, 1)),
+            cube: renderer.upload_mesh(&MeshData::cube()),
+            sphere: renderer.upload_mesh(&MeshData::sphere(20, 14)),
+            cone: renderer.upload_mesh(&MeshData::cone(10)),
+            pyramid: renderer.upload_mesh(&MeshData::cone(4)),
+        }
+    }
+}
+
+/// 실내 구역인지
+pub fn is_indoor(map: &WorldMap, zone: ZoneId) -> bool {
+    map.zone(zone).is_some_and(|z| z.kind == ZoneKind::Indoor)
 }
 
 struct Client {
@@ -89,6 +113,7 @@ impl Client {
     fn new(options: Options) -> Self {
         let mut world = World::new();
         world.insert_resource(terrive_shared::new_world_clock());
+        world.insert_resource::<SharedMap>(WorldMap::shared());
         world.insert_resource(Input::default());
         world.insert_resource(OrbitCamera::new());
 
@@ -131,7 +156,8 @@ impl Client {
     }
 
     fn spawn_local_player(&mut self) {
-        self.world.insert_resource(LocalSim::new(Vec3::ZERO));
+        let map = self.world.resource::<SharedMap>().clone();
+        self.world.insert_resource(LocalSim::new(Vec3::ZERO, map));
         self.world.spawn_with((
             Transform::at(Vec3::ZERO),
             Mover::default(),
@@ -143,6 +169,7 @@ impl Client {
             WalkAnim::default(),
             CharacterLook::from_index(0),
             LocalPlayer,
+            InZone(OUTDOOR),
         ));
     }
 
@@ -150,10 +177,16 @@ impl Client {
         let Some(renderer) = &mut self.renderer else {
             return Ok(());
         };
-        systems::collect_draws(&self.world, &mut self.draws);
+        let zone = systems::current_zone(&self.world);
+        systems::collect_draws(&self.world, zone, &mut self.draws);
+        let lighting = if is_indoor(self.world.resource::<SharedMap>(), zone) {
+            environment::indoor_lighting()
+        } else {
+            environment::lighting(self.world.resource::<WorldClock>())
+        };
         let scene = Scene {
             camera: self.world.resource::<OrbitCamera>().camera(),
-            lighting: environment::lighting(self.world.resource::<WorldClock>()),
+            lighting,
             draws: &self.draws,
         };
         renderer.render(&scene)
@@ -179,8 +212,13 @@ impl Client {
             }
             Some(NetState::Rejected(reason)) => format!("접속 거부: {reason}"),
         };
+        let place = self
+            .world
+            .resource::<SharedMap>()
+            .zone(systems::current_zone(&self.world))
+            .map_or("", |z| z.name);
         let title = format!(
-            "Terrive — {}일차 {:02}시 · {status}   [{CONTROLS}]",
+            "Terrive — {place} · {}일차 {:02}시 · {status}   [{CONTROLS}]",
             clock.day() + 1,
             clock.hour() as u32
         );
@@ -211,18 +249,10 @@ impl App for Client {
                 return;
             }
         };
-        let meshes = Meshes {
-            plane: renderer.upload_mesh(&MeshData::plane(terrive_shared::WORLD_HALF * 2.0, 20)),
-            cube: renderer.upload_mesh(&MeshData::cube()),
-            sphere: renderer.upload_mesh(&MeshData::sphere(20, 14)),
-            cone: renderer.upload_mesh(&MeshData::cone(10)),
-        };
+        let meshes = Meshes::upload(&mut renderer);
         self.world.insert_resource(meshes);
-        scenery::spawn(
-            &mut self.world,
-            terrive_shared::worldgen::WORLD_SEED,
-            &meshes,
-        );
+        let map = self.world.resource::<SharedMap>().clone();
+        scenery::spawn(&mut self.world, &map, &meshes);
         self.spawn_local_player();
         println!(
             "[client] 엔티티 {}개, 시스템: {}",

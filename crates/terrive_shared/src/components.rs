@@ -39,11 +39,9 @@ impl Transform {
     }
 }
 
-/// 움직이지 않는 원기둥 충돌체 (나무 줄기, 바위, 기둥)
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Collider {
-    pub radius: f32,
-}
+/// 이 존재가 있는 구역 (바깥 마을, 건물 실내 등). 없으면 바깥으로 본다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InZone(pub crate::map::ZoneId);
 
 /// 걸어다니는 존재 (플레이어, 나중에는 NPC)
 #[derive(Debug, Clone, Copy, PartialEq)]

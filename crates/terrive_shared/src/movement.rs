@@ -4,19 +4,15 @@
 use terrive_core::ecs::World;
 use terrive_math::{Vec3, lerp_angle};
 
-use crate::WORLD_HALF;
-use crate::components::{Collider, Motion, MoveInput, Mover, Transform};
+use crate::components::{InZone, Motion, MoveInput, Mover, Transform};
+use crate::map::{Rect, SharedMap, WorldMap, ZoneDef, ZoneId, ZoneKind};
 
 pub const GRAVITY: f32 = 20.0;
 const TURN_RATE: f32 = 12.0;
 
-/// MoveInput을 가진 모든 Mover를 한 스텝 움직인다.
+/// MoveInput을 가진 모든 Mover를 한 스텝 움직인다. 지도(SharedMap) 리소스가 필요하다.
 pub fn movement_system(world: &mut World, dt: f32) {
-    let obstacles: Vec<(Vec3, f32)> = world
-        .query2::<Transform, Collider>()
-        .map(|(_, t, c)| (t.position, c.radius))
-        .collect();
-
+    let map: SharedMap = world.resource::<SharedMap>().clone();
     let movers: Vec<_> = world
         .query2::<Mover, MoveInput>()
         .map(|(e, m, i)| (e, *m, *i))
@@ -27,9 +23,11 @@ pub fn movement_system(world: &mut World, dt: f32) {
             continue;
         };
         let mut motion = world.get::<Motion>(e).copied().unwrap_or_default();
-        step(&mut t, &mut motion, &mover, &input, &obstacles, dt);
+        let mut zone = world.get::<InZone>(e).copied().unwrap_or_default().0;
+        step(&mut t, &mut motion, &mut zone, &mover, &input, &map, dt);
         world.insert(e, t);
         world.insert(e, motion);
+        world.insert(e, InZone(zone));
     }
 }
 
@@ -37,11 +35,19 @@ pub fn movement_system(world: &mut World, dt: f32) {
 pub fn step(
     t: &mut Transform,
     motion: &mut Motion,
+    zone: &mut ZoneId,
     mover: &Mover,
     input: &MoveInput,
-    obstacles: &[(Vec3, f32)],
+    map: &WorldMap,
     dt: f32,
 ) {
+    let Some(def) = map.zone(*zone) else {
+        // 없는 구역: 바깥 시작 지점으로 되돌린다
+        *zone = crate::map::OUTDOOR;
+        t.position = Vec3::ZERO;
+        return;
+    };
+
     let dir = Vec3::new(input.direction.x, 0.0, input.direction.z);
     let dir = if dir.length() > 1.0 {
         dir.normalize()
@@ -75,11 +81,28 @@ pub fn step(
     }
     motion.on_ground = t.position.y <= 0.0;
 
+    collide(t, mover.body_radius, def);
+
+    // 문: 트리거 영역에 들어가면 연결된 구역으로
+    if let Some(door) = def
+        .doors
+        .iter()
+        .find(|d| d.trigger.contains(t.position.x, t.position.z))
+    {
+        *zone = door.to_zone;
+        t.position = door.to_position;
+        t.yaw = door.to_yaw;
+        motion.vertical_speed = 0.0;
+        motion.on_ground = true;
+    }
+}
+
+fn collide(t: &mut Transform, radius: f32, zone: &ZoneDef) {
     // 원기둥 장애물에서 밀어내기
-    for (center, radius) in obstacles {
+    for (center, r) in &zone.circles {
         let dx = t.position.x - center.x;
         let dz = t.position.z - center.z;
-        let min = radius + mover.body_radius;
+        let min = r + radius;
         let dist_sq = dx * dx + dz * dz;
         if dist_sq < min * min && dist_sq > 1e-8 {
             let dist = dist_sq.sqrt();
@@ -88,30 +111,91 @@ pub fn step(
             t.position.z += dz * push;
         }
     }
+    for b in &zone.boxes {
+        push_out_of_box(t, radius, b);
+    }
 
-    let limit = WORLD_HALF - 1.0;
-    t.position.x = t.position.x.clamp(-limit, limit);
-    t.position.z = t.position.z.clamp(-limit, limit);
+    // 바깥은 세상 끝에서 1m, 실내는 벽에 몸이 닿는 곳까지
+    let margin = match zone.kind {
+        ZoneKind::Outdoor => 1.0,
+        ZoneKind::Indoor => radius,
+    };
+    let lx = zone.half_x - margin;
+    let lz = zone.half_z - margin;
+    t.position.x = t.position.x.clamp(-lx, lx);
+    t.position.z = t.position.z.clamp(-lz, lz);
+}
+
+/// 원(몸)을 상자 밖으로 밀어낸다
+fn push_out_of_box(t: &mut Transform, radius: f32, b: &Rect) {
+    let (x, z) = (t.position.x, t.position.z);
+    let cx = x.clamp(b.min_x, b.max_x);
+    let cz = z.clamp(b.min_z, b.max_z);
+    let (dx, dz) = (x - cx, z - cz);
+    let dist_sq = dx * dx + dz * dz;
+    if dist_sq > 1e-10 {
+        if dist_sq < radius * radius {
+            let dist = dist_sq.sqrt();
+            let push = (radius - dist) / dist;
+            t.position.x += dx * push;
+            t.position.z += dz * push;
+        }
+        return;
+    }
+    // 중심이 상자 안: 가장 가까운 면으로 내보낸다
+    let exits = [
+        (x - b.min_x, -1.0, 0.0),
+        (b.max_x - x, 1.0, 0.0),
+        (z - b.min_z, 0.0, -1.0),
+        (b.max_z - z, 0.0, 1.0),
+    ];
+    let (depth, sx, sz) = exits
+        .into_iter()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap_or((0.0, 0.0, 0.0));
+    t.position.x += sx * (depth + radius);
+    t.position.z += sz * (depth + radius);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::map::{Door, OUTDOOR};
+    use std::sync::Arc;
 
-    fn walker(world: &mut World, input: MoveInput) -> terrive_core::ecs::Entity {
-        world.spawn_with((Transform::default(), Mover::default(), input))
+    fn map_with(zone: ZoneDef, extra: Vec<ZoneDef>) -> SharedMap {
+        let mut zones = vec![zone];
+        zones.extend(extra);
+        Arc::new(WorldMap {
+            zones,
+            props: Vec::new(),
+            buildings: Vec::new(),
+            roads: Vec::new(),
+            furniture: Vec::new(),
+        })
+    }
+
+    fn open_field() -> ZoneDef {
+        ZoneDef::empty(OUTDOOR, ZoneKind::Outdoor, 100.0, 100.0)
+    }
+
+    fn world_with(map: SharedMap, input: MoveInput) -> (World, terrive_core::ecs::Entity) {
+        let mut w = World::new();
+        w.insert_resource(map);
+        let e = w.spawn_with((Transform::default(), Mover::default(), input));
+        (w, e)
+    }
+
+    fn walk(x: f32, z: f32) -> MoveInput {
+        MoveInput {
+            direction: Vec3::new(x, 0.0, z),
+            ..Default::default()
+        }
     }
 
     #[test]
     fn walks_forward() {
-        let mut w = World::new();
-        let e = walker(
-            &mut w,
-            MoveInput {
-                direction: Vec3::Z,
-                ..Default::default()
-            },
-        );
+        let (mut w, e) = world_with(map_with(open_field(), vec![]), walk(0.0, 1.0));
         for _ in 0..20 {
             movement_system(&mut w, 0.05);
         }
@@ -121,19 +205,10 @@ mod tests {
     }
 
     #[test]
-    fn blocked_by_collider() {
-        let mut w = World::new();
-        w.spawn_with((
-            Transform::at(Vec3::new(0.0, 0.0, 3.0)),
-            Collider { radius: 1.0 },
-        ));
-        let e = walker(
-            &mut w,
-            MoveInput {
-                direction: Vec3::Z,
-                ..Default::default()
-            },
-        );
+    fn blocked_by_circle() {
+        let mut zone = open_field();
+        zone.circles.push((Vec3::new(0.0, 0.0, 3.0), 1.0));
+        let (mut w, e) = world_with(map_with(zone, vec![]), walk(0.0, 1.0));
         for _ in 0..40 {
             movement_system(&mut w, 0.05);
         }
@@ -142,10 +217,51 @@ mod tests {
     }
 
     #[test]
+    fn blocked_by_box_and_slides_along_it() {
+        let mut zone = open_field();
+        zone.boxes.push(Rect::new(-5.0, 3.0, 5.0, 4.0));
+        // 비스듬히 벽에 부딪히면 벽을 따라 미끄러진다
+        let (mut w, e) = world_with(map_with(zone, vec![]), walk(0.6, 0.8));
+        for _ in 0..20 {
+            movement_system(&mut w, 0.05);
+        }
+        let p = w.get::<Transform>(e).unwrap().position;
+        assert!(p.z <= 3.0 - 0.4 + 1e-3, "벽을 뚫음: {p:?}");
+        assert!(p.x > 2.5, "벽을 따라 옆으로 가야 함: {p:?}");
+    }
+
+    #[test]
+    fn box_pushes_out_when_inside() {
+        let mut t = Transform::at(Vec3::new(0.0, 0.0, 0.4));
+        push_out_of_box(&mut t, 0.4, &Rect::new(-1.0, -1.0, 1.0, 0.5));
+        assert!((t.position.z - 0.9).abs() < 1e-5, "{:?}", t.position);
+    }
+
+    #[test]
+    fn door_moves_to_other_zone() {
+        let mut outside = open_field();
+        outside.boxes.push(Rect::new(-5.0, -10.0, 5.0, -4.0));
+        outside.doors.push(Door {
+            trigger: Rect::new(-1.0, -4.0, 1.0, -3.2),
+            to_zone: 7,
+            to_position: Vec3::new(0.0, 0.0, 2.0),
+            to_yaw: 1.0,
+        });
+        let inside = ZoneDef::empty(7, ZoneKind::Indoor, 5.0, 5.0);
+        let (mut w, e) = world_with(map_with(outside, vec![inside]), walk(0.0, -1.0));
+        for _ in 0..40 {
+            movement_system(&mut w, 0.05);
+        }
+        assert_eq!(w.get::<InZone>(e).unwrap().0, 7, "문으로 들어감");
+        // 실내 벽 안에 머문다
+        let p = w.get::<Transform>(e).unwrap().position;
+        assert!(p.z.abs() <= 5.0 && p.x.abs() <= 5.0);
+    }
+
+    #[test]
     fn jump_lands_again() {
-        let mut w = World::new();
-        let e = walker(
-            &mut w,
+        let (mut w, e) = world_with(
+            map_with(open_field(), vec![]),
             MoveInput {
                 jump: true,
                 ..Default::default()
@@ -162,9 +278,8 @@ mod tests {
 
     #[test]
     fn stays_inside_world() {
-        let mut w = World::new();
-        let e = walker(
-            &mut w,
+        let (mut w, e) = world_with(
+            map_with(open_field(), vec![]),
             MoveInput {
                 direction: Vec3::X,
                 run: true,
@@ -174,6 +289,6 @@ mod tests {
         for _ in 0..400 {
             movement_system(&mut w, 0.05);
         }
-        assert!(w.get::<Transform>(e).unwrap().position.x <= WORLD_HALF - 1.0);
+        assert!(w.get::<Transform>(e).unwrap().position.x <= 99.0);
     }
 }

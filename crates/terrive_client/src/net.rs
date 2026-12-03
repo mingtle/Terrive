@@ -11,7 +11,7 @@ use terrive_core::WorldClock;
 use terrive_core::ecs::{Entity, World};
 use terrive_net::{Conditions, Endpoint};
 use terrive_shared::PROTOCOL_VERSION;
-use terrive_shared::components::{Motion, Transform};
+use terrive_shared::components::{InZone, Motion, Transform};
 use terrive_shared::interpolation::{Sample, ServerClock};
 use terrive_shared::prediction::{Body, Predictor};
 use terrive_shared::protocol::{
@@ -249,6 +249,7 @@ fn body_of(state: &EntityState) -> Body {
             ground_speed: state.ground_speed,
             on_ground: state.on_ground,
         },
+        zone: state.zone,
     }
 }
 
@@ -258,12 +259,9 @@ fn reconcile_local(world: &mut World, ack: u32, state: &EntityState) {
     if let Some(e) = player {
         world.insert(e, CharacterLook::from_index(state.look));
     }
-    if world.try_resource::<LocalSim>().is_none() {
-        return;
+    if let Some(sim) = world.try_resource_mut::<LocalSim>() {
+        sim.reconcile(ack, body_of(state));
     }
-    world.resource_scope(|world, sim: &mut LocalSim| {
-        sim.reconcile(world, ack, body_of(state));
-    });
 }
 
 /// 다른 플레이어: 처음 보면 만들고, 이미 있으면 보간 버퍼에 추가
@@ -281,6 +279,7 @@ fn update_remote(world: &mut World, net: &mut NetClient, tick: u32, state: &Enti
                 interp.age = 0.0;
             }
             world.insert(e, motion);
+            world.insert(e, InZone(state.zone));
             world.insert(e, CharacterLook::from_index(state.look));
             return;
         }
@@ -294,6 +293,7 @@ fn update_remote(world: &mut World, net: &mut NetClient, tick: u32, state: &Enti
         WalkAnim::default(),
         CharacterLook::from_index(state.look),
         Remote { id: state.id },
+        InZone(state.zone),
     ));
     net.remotes.insert(state.id, e);
 }

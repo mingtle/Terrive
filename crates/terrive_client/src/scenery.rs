@@ -1,16 +1,23 @@
-//! 풍경: 공용 월드 생성 규칙(terrive_shared::worldgen)의 결과에 모양과 색을 입힌다.
-//! 서버도 같은 시드로 같은 배치를 만들어 충돌을 판정한다.
+//! 풍경: 공용 지도(terrive_shared::map)에 모양과 색을 입힌다.
+//! 바깥 마을(나무, 길, 건물)과 건물 실내(바닥, 벽, 가구)를 만든다. 모든 엔티티에 구역 표시가 붙는다.
+
+use std::f32::consts::FRAC_PI_4;
 
 use terrive_core::ecs::World;
 use terrive_math::{Mat4, Vec3};
 use terrive_render::{MeshId, Rgb};
-use terrive_shared::components::{Collider, Transform};
-use terrive_shared::worldgen::{self, Prop, PropKind};
+use terrive_shared::components::{InZone, Transform};
+use terrive_shared::map::{
+    Building, BuildingKind, Furniture, FurnitureKind, INTERIOR_WALL_HEIGHT, OUTDOOR, WorldMap,
+    ZoneKind,
+};
+use terrive_shared::worldgen::{Prop, PropKind};
 
 use crate::Meshes;
 use crate::components::{Model, Part};
 
 const GRASS: Rgb = [0.36, 0.66, 0.24];
+const ROAD: Rgb = [0.86, 0.80, 0.66];
 const LEAF_GREENS: [Rgb; 4] = [
     [0.22, 0.58, 0.20],
     [0.35, 0.70, 0.22],
@@ -27,6 +34,36 @@ const FLOWERS: [Rgb; 4] = [
 const TRUNK: Rgb = [0.45, 0.28, 0.16];
 const ROCK: Rgb = [0.58, 0.58, 0.66];
 
+const WALLS: [Rgb; 5] = [
+    [0.93, 0.92, 0.86],
+    [1.00, 0.86, 0.70],
+    [0.72, 0.90, 0.80],
+    [0.98, 0.80, 0.82],
+    [0.80, 0.84, 1.00],
+];
+const ROOFS: [Rgb; 5] = [
+    [0.35, 0.42, 0.55],
+    [0.85, 0.40, 0.30],
+    [0.25, 0.55, 0.55],
+    [0.95, 0.60, 0.25],
+    [0.45, 0.40, 0.75],
+];
+const WINDOW: Rgb = [0.55, 0.80, 1.00];
+const DOOR: Rgb = [0.50, 0.32, 0.20];
+const MAT: Rgb = [0.75, 0.25, 0.25];
+
+const FLOOR: Rgb = [0.88, 0.74, 0.55];
+const CARPET: Rgb = [0.55, 0.68, 0.85];
+const INNER_WALL: Rgb = [0.97, 0.95, 0.90];
+const DESK: Rgb = [0.95, 0.88, 0.75];
+const DESK_LEG: Rgb = [0.40, 0.40, 0.45];
+const MONITOR: Rgb = [0.16, 0.17, 0.22];
+const SCREEN: Rgb = [0.55, 0.85, 1.00];
+const CHAIRS: [Rgb; 3] = [[0.30, 0.55, 0.90], [0.95, 0.55, 0.35], [0.40, 0.75, 0.50]];
+const POT: Rgb = [0.80, 0.45, 0.30];
+const SOFA: Rgb = [0.55, 0.45, 0.80];
+const COUNTER: Rgb = [0.60, 0.42, 0.30];
+
 fn part(mesh: MeshId, pos: Vec3, scale: Vec3, color: Rgb, outline: bool) -> Part {
     Part {
         mesh,
@@ -36,27 +73,63 @@ fn part(mesh: MeshId, pos: Vec3, scale: Vec3, color: Rgb, outline: bool) -> Part
     }
 }
 
-pub fn spawn(world: &mut World, seed: u64, meshes: &Meshes) {
-    world.spawn_with((
-        Transform::default(),
-        Model {
-            parts: vec![part(meshes.plane, Vec3::ZERO, Vec3::ONE, GRASS, false)],
-        },
-    ));
+fn spawn_model(world: &mut World, zone: u16, transform: Transform, parts: Vec<Part>) {
+    world.spawn_with((transform, Model { parts }, InZone(zone)));
+}
 
-    for prop in worldgen::generate(seed) {
-        let model = Model {
-            parts: parts(&prop, meshes),
-        };
+pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
+    // 바깥: 잔디, 길, 나무, 건물
+    spawn_model(
+        world,
+        OUTDOOR,
+        Transform::default(),
+        vec![part(meshes.plane, Vec3::ZERO, Vec3::ONE, GRASS, false)],
+    );
+    for (i, r) in map.roads.iter().enumerate() {
+        // 겹치는 길이 깜빡이지 않도록 높이를 조금씩 다르게
+        let y = 0.02 + i as f32 * 0.005;
+        spawn_model(
+            world,
+            OUTDOOR,
+            Transform::at(r.center()),
+            vec![part(
+                meshes.quad,
+                Vec3::Y * y,
+                Vec3::new(r.width(), 1.0, r.depth()),
+                ROAD,
+                false,
+            )],
+        );
+    }
+    for prop in &map.props {
         let transform = Transform::at(prop.position).with_yaw(prop.yaw);
-        match prop.collider_radius() {
-            Some(radius) => world.spawn_with((transform, model, Collider { radius })),
-            None => world.spawn_with((transform, model)),
-        };
+        spawn_model(world, OUTDOOR, transform, prop_parts(prop, meshes));
+    }
+    for b in &map.buildings {
+        spawn_model(
+            world,
+            OUTDOOR,
+            Transform::at(b.footprint.center()),
+            building_parts(b, meshes),
+        );
+    }
+
+    // 실내: 바닥, 낮은 벽, 가구
+    for zone in map.zones.iter().filter(|z| z.kind == ZoneKind::Indoor) {
+        spawn_model(
+            world,
+            zone.id,
+            Transform::default(),
+            room_parts(zone.half_x, zone.half_z, meshes),
+        );
+    }
+    for f in &map.furniture {
+        let transform = Transform::at(f.position).with_yaw(f.yaw);
+        spawn_model(world, f.zone, transform, furniture_parts(f, meshes));
     }
 }
 
-fn parts(prop: &Prop, meshes: &Meshes) -> Vec<Part> {
+fn prop_parts(prop: &Prop, meshes: &Meshes) -> Vec<Part> {
     let s = prop.size;
     match &prop.kind {
         PropKind::RoundTree { leaf, blossom } => {
@@ -125,5 +198,240 @@ fn parts(prop: &Prop, meshes: &Meshes) -> Vec<Part> {
                 .map(|o| part(meshes.sphere, *o, Vec3::splat(0.22), color, false))
                 .collect()
         }
+    }
+}
+
+/// 건물 겉모습. 좌표는 건물 바닥 중심 기준.
+fn building_parts(b: &Building, meshes: &Meshes) -> Vec<Part> {
+    let (w, d, h) = (b.footprint.width(), b.footprint.depth(), b.height);
+    let wall = WALLS[b.color as usize % WALLS.len()];
+    let roof = ROOFS[b.color as usize % ROOFS.len()];
+    let center = b.footprint.center();
+    let mut parts = vec![part(
+        meshes.cube,
+        Vec3::Y * (h / 2.0),
+        Vec3::new(w, h, d),
+        wall,
+        true,
+    )];
+
+    // 지붕: 회사는 평평한 옥상, 집과 가게는 네모뿔 지붕
+    match b.kind {
+        BuildingKind::Office => {
+            parts.push(part(
+                meshes.cube,
+                Vec3::Y * (h + 0.25),
+                Vec3::new(w + 0.6, 0.5, d + 0.6),
+                roof,
+                true,
+            ));
+        }
+        BuildingKind::House | BuildingKind::Shop => {
+            // 4각 원뿔을 45° 돌리면 밑면이 정사각형 (반변 0.3536)
+            let k = 1.0 / std::f32::consts::FRAC_1_SQRT_2;
+            parts.push(Part {
+                mesh: meshes.pyramid,
+                local: Mat4::from_translation(Vec3::Y * h)
+                    * Mat4::from_scale(Vec3::new((w + 1.0) * k, h * 0.6, (d + 1.0) * k))
+                    * Mat4::from_rotation_y(FRAC_PI_4),
+                color: roof,
+                outline: true,
+            });
+        }
+    }
+
+    // 문과 창문 (문은 door_side 쪽 벽에)
+    let s = b.door_side;
+    let face = s * (d / 2.0);
+    let door_x = b.door_x - center.x;
+    parts.push(part(
+        meshes.cube,
+        Vec3::new(door_x, 1.1, face + s * 0.06),
+        Vec3::new(1.5, 2.2, 0.12),
+        DOOR,
+        true,
+    ));
+    if b.interior.is_some() {
+        // 들어갈 수 있는 문 앞에는 매트
+        parts.push(part(
+            meshes.quad,
+            Vec3::new(door_x, 0.05, face + s * 0.9),
+            Vec3::new(2.4, 1.0, 1.4),
+            MAT,
+            false,
+        ));
+    }
+    let floors = (h / 3.2).floor().max(1.0) as i32;
+    let columns = ((w - 2.0) / 2.6).floor().max(1.0) as i32;
+    for f in 0..floors {
+        let y = 1.6 + f as f32 * 3.2 + if f == 0 { 0.2 } else { 0.0 };
+        for c in 0..columns {
+            let x = -w / 2.0 + 1.3 + (c as f32 + 0.5) * (w - 2.6) / columns as f32;
+            for side in [-1.0f32, 1.0] {
+                // 1층 문 자리는 비운다
+                if f == 0 && side == s && (x - door_x).abs() < 1.6 {
+                    continue;
+                }
+                parts.push(part(
+                    meshes.cube,
+                    Vec3::new(x, y, side * (d / 2.0 + 0.04)),
+                    Vec3::new(1.2, 1.2, 0.08),
+                    WINDOW,
+                    true,
+                ));
+            }
+        }
+    }
+    parts
+}
+
+/// 실내 바닥과 위에서 들여다볼 수 있게 낮게 자른 벽. 남쪽 벽 가운데에 출입문 자리.
+fn room_parts(hx: f32, hz: f32, meshes: &Meshes) -> Vec<Part> {
+    let t = 0.3;
+    let wh = INTERIOR_WALL_HEIGHT;
+    let gap = 1.3;
+    let mut parts = vec![
+        part(
+            meshes.quad,
+            Vec3::Y * 0.01,
+            Vec3::new(hx * 2.0, 1.0, hz * 2.0),
+            FLOOR,
+            false,
+        ),
+        // 책상 구역 카펫
+        part(
+            meshes.quad,
+            Vec3::new(-6.25, 0.02, -0.5),
+            Vec3::new(6.5, 1.0, 8.5),
+            CARPET,
+            false,
+        ),
+        part(
+            meshes.quad,
+            Vec3::new(6.25, 0.02, -0.5),
+            Vec3::new(6.5, 1.0, 8.5),
+            CARPET,
+            false,
+        ),
+    ];
+    let mut wall = |pos: Vec3, size: Vec3| {
+        parts.push(part(meshes.cube, pos, size, INNER_WALL, true));
+    };
+    wall(
+        Vec3::new(0.0, wh / 2.0, -hz - t / 2.0),
+        Vec3::new(hx * 2.0 + t * 2.0, wh, t),
+    );
+    wall(
+        Vec3::new(-hx - t / 2.0, wh / 2.0, 0.0),
+        Vec3::new(t, wh, hz * 2.0),
+    );
+    wall(
+        Vec3::new(hx + t / 2.0, wh / 2.0, 0.0),
+        Vec3::new(t, wh, hz * 2.0),
+    );
+    let seg = hx - gap;
+    for side in [-1.0f32, 1.0] {
+        wall(
+            Vec3::new(side * (gap + seg / 2.0 + t / 2.0), wh / 2.0, hz + t / 2.0),
+            Vec3::new(seg + t, wh, t),
+        );
+    }
+    // 출입문 매트
+    parts.push(part(
+        meshes.quad,
+        Vec3::new(0.0, 0.03, hz - 0.8),
+        Vec3::new(2.4, 1.0, 1.4),
+        MAT,
+        false,
+    ));
+    parts
+}
+
+/// 가구 모양. 좌표는 가구 중심 기준 (가구의 yaw로 함께 돈다).
+fn furniture_parts(f: &Furniture, meshes: &Meshes) -> Vec<Part> {
+    let (w, d) = (f.width, f.depth);
+    let c = |pos: Vec3, size: Vec3, color: Rgb| part(meshes.cube, pos, size, color, true);
+    let pick = ((f.position.x * 7.0 + f.position.z * 3.0).abs() as usize) % CHAIRS.len();
+    match f.kind {
+        FurnitureKind::Desk => vec![
+            c(Vec3::Y * 0.74, Vec3::new(w, 0.07, d), DESK),
+            c(
+                Vec3::new(-w / 2.0 + 0.05, 0.36, 0.0),
+                Vec3::new(0.06, 0.72, d * 0.9),
+                DESK_LEG,
+            ),
+            c(
+                Vec3::new(w / 2.0 - 0.05, 0.36, 0.0),
+                Vec3::new(0.06, 0.72, d * 0.9),
+                DESK_LEG,
+            ),
+            // 모니터 (책상 북쪽 가장자리, 의자 쪽을 향함)
+            c(
+                Vec3::new(0.0, 1.08, -d * 0.25),
+                Vec3::new(0.7, 0.42, 0.05),
+                MONITOR,
+            ),
+            part(
+                meshes.cube,
+                Vec3::new(0.0, 1.08, -d * 0.25 + 0.03),
+                Vec3::new(0.62, 0.34, 0.01),
+                SCREEN,
+                false,
+            ),
+            c(
+                Vec3::new(0.0, 0.82, -d * 0.25),
+                Vec3::new(0.08, 0.14, 0.08),
+                MONITOR,
+            ),
+        ],
+        FurnitureKind::Chair => {
+            let color = CHAIRS[pick];
+            vec![
+                c(Vec3::Y * 0.45, Vec3::new(0.5, 0.1, 0.5), color),
+                // 등받이는 의자 뒤쪽(-z)
+                c(
+                    Vec3::new(0.0, 0.78, -0.22),
+                    Vec3::new(0.5, 0.55, 0.08),
+                    color,
+                ),
+                c(Vec3::Y * 0.2, Vec3::new(0.08, 0.4, 0.08), DESK_LEG),
+            ]
+        }
+        FurnitureKind::MeetingTable => vec![
+            c(Vec3::Y * 0.74, Vec3::new(w, 0.08, d), DESK),
+            c(Vec3::Y * 0.36, Vec3::new(0.5, 0.72, 0.5), DESK_LEG),
+        ],
+        FurnitureKind::Counter => vec![
+            c(Vec3::Y * 0.5, Vec3::new(w, 1.0, d), COUNTER),
+            c(Vec3::Y * 1.03, Vec3::new(w + 0.1, 0.06, d + 0.1), DESK),
+        ],
+        FurnitureKind::Sofa => vec![
+            c(Vec3::Y * 0.22, Vec3::new(w, 0.44, d), SOFA),
+            c(
+                Vec3::new(0.0, 0.6, -d / 2.0 + 0.12),
+                Vec3::new(w, 0.55, 0.24),
+                SOFA,
+            ),
+            c(
+                Vec3::new(-w / 2.0 + 0.12, 0.4, 0.0),
+                Vec3::new(0.24, 0.4, d),
+                SOFA,
+            ),
+            c(
+                Vec3::new(w / 2.0 - 0.12, 0.4, 0.0),
+                Vec3::new(0.24, 0.4, d),
+                SOFA,
+            ),
+        ],
+        FurnitureKind::Plant => vec![
+            c(Vec3::Y * 0.25, Vec3::new(0.45, 0.5, 0.45), POT),
+            part(
+                meshes.sphere,
+                Vec3::Y * 0.95,
+                Vec3::splat(0.95),
+                LEAF_GREENS[1],
+                true,
+            ),
+        ],
     }
 }

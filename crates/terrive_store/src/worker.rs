@@ -120,6 +120,7 @@ mod tests {
         worker.submit(Job::SaveCharacter {
             account: id,
             character: CharacterRecord {
+                zone: 0,
                 position: Vec3::new(4.0, 0.0, 4.0),
                 yaw: 0.0,
                 look: 1,

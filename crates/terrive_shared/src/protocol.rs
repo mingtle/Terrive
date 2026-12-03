@@ -6,7 +6,7 @@
 //!   클라이언트 → Hello (응답이 올 때까지 0.5초마다 재전송. 계정 토큰 포함)
 //!   서버 → (저장소에서 계정·캐릭터를 불러온 뒤) Welcome (계정 번호, 내 엔티티, 월드 시드)
 //!   클라이언트 → Input (매 틱, 순번 붙은 최근 입력 여러 개를 겹쳐서. 패킷이 사라져도 다음 패킷이 채운다)
-//!   서버 → Snapshot (3틱마다, 주변 존재들의 상태와 "몇 번 입력까지 처리했는지". 여러 패킷으로 나뉠 수 있음)
+//!   서버 → Snapshot (3틱마다, 같은 구역의 가까운 존재들의 상태와 "몇 번 입력까지 처리했는지". 여러 패킷으로 나뉠 수 있음)
 //!   클라이언트 → Bye (종료 시). 5초간 소식이 없으면 서버가 정리한다.
 
 use terrive_math::Vec3;
@@ -26,7 +26,7 @@ pub const TOKEN_LEN: usize = 32;
 
 const HEADER: usize = 5;
 const SNAPSHOT_HEADER: usize = 4 + 8 + 8 + 4 + 2;
-const ENTITY_STATE_SIZE: usize = 8 + 12 + 4 + 4 + 4 + 1 + 1;
+const ENTITY_STATE_SIZE: usize = 8 + 2 + 12 + 4 + 4 + 4 + 1 + 1;
 /// 스냅샷 패킷 하나에 담을 수 있는 엔티티 수
 pub const ENTITIES_PER_SNAPSHOT: usize =
     (MAX_PACKET - HEADER - SNAPSHOT_HEADER) / ENTITY_STATE_SIZE;
@@ -111,6 +111,8 @@ pub struct Snapshot {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EntityState {
     pub id: u64,
+    /// 있는 구역
+    pub zone: u16,
     pub position: Vec3,
     pub yaw: f32,
     pub vertical_speed: f32,
@@ -233,6 +235,7 @@ impl ServerMsg {
                     .u16(s.entities.len() as u16);
                 for e in &s.entities {
                     w.u64(e.id)
+                        .u16(e.zone)
                         .vec3(e.position)
                         .f32(e.yaw)
                         .f32(e.vertical_speed)
@@ -271,6 +274,7 @@ impl ServerMsg {
                 for _ in 0..count {
                     entities.push(EntityState {
                         id: r.u64()?,
+                        zone: r.u16()?,
                         position: r.vec3()?,
                         yaw: r.f32()?,
                         vertical_speed: r.f32()?,
@@ -328,6 +332,7 @@ mod tests {
     fn state(id: u64) -> EntityState {
         EntityState {
             id,
+            zone: 1,
             position: Vec3::new(id as f32, 0.5, -2.0),
             yaw: 1.25,
             vertical_speed: -3.0,

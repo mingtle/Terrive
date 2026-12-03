@@ -46,6 +46,22 @@ fn mix(a: &Palette, b: &Palette, t: f32) -> Palette {
     }
 }
 
+/// 실내: 시간과 상관없이 밝고 따뜻한 조명. 방 밖은 부드러운 단색 배경.
+pub fn indoor_lighting() -> Lighting {
+    Lighting {
+        sun_dir: Vec3::new(0.35, 1.0, 0.55).normalize(),
+        sun_intensity: 1.0,
+        sun_color: [1.00, 0.95, 0.86],
+        shadow_color: [0.55, 0.52, 0.66],
+        sky_top: [0.30, 0.27, 0.36],
+        sky_horizon: [0.52, 0.46, 0.52],
+        ground_ambient: [0.35, 0.30, 0.25],
+        fog_density: 0.0,
+        outline_color: [0.04, 0.04, 0.08],
+        show_sun_disc: false,
+    }
+}
+
 pub fn lighting(clock: &WorldClock) -> Lighting {
     // 6시 동쪽 지평선 → 12시 머리 위 → 18시 서쪽 지평선
     let angle = ((clock.hour() - 6.0) / 24.0 * std::f64::consts::TAU) as f32;

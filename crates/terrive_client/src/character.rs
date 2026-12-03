@@ -69,6 +69,7 @@ pub fn draw(
             color,
             outline,
             glow: 0.0,
+            surface: terrive_render::Surface::Solid,
         })
     };
 

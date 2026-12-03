@@ -1,4 +1,5 @@
-// Terrive 툰 셰이더: 셀 셰이딩 + 림 라이트 + 반구 환경광 + 거리 안개 + 외곽선 + 하늘
+// Terrive 툰 셰이더: 부드러운 셀 셰이딩 + 림 라이트 + 반구 환경광 + 접지 그늘 + 거리 안개
+// + 외곽선 + 구름 하늘. 결과는 HDR(1보다 밝을 수 있음)이고 후처리(post.wgsl)가 화면에 맞춘다.
 
 struct Globals {
     view_proj: mat4x4<f32>,
@@ -13,6 +14,7 @@ struct Globals {
     ground_ambient: vec4<f32>,
     params: vec4<f32>,         // x: 안개 밀도, y: 외곽선 두께, z: 해 원반 보이기(0/1), w: 그림자 진하기
     outline_color: vec4<f32>,
+    extra: vec4<f32>,          // x: 시간(초), y: 구름 양, z: 바람 세기
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -28,6 +30,7 @@ struct VIn {
     @location(5) m2: vec4<f32>,
     @location(6) m3: vec4<f32>,
     @location(7) color: vec4<f32>,
+    @location(8) surface: vec4<f32>,   // x: 바람에 흔들림, y: 물
 };
 
 struct VOut {
@@ -37,12 +40,61 @@ struct VOut {
     @location(2) color: vec3<f32>,
     /// 스스로 빛나는 정도
     @location(3) glow: f32,
+    @location(4) water: f32,
 };
 
 fn apply_fog(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
-    let d = distance(world, g.camera_pos.xyz) * g.params.x;
+    // 가까운 곳(카메라에서 30m 안)은 또렷하게, 그 뒤로 서서히 흐려진다
+    let d = max(distance(world, g.camera_pos.xyz) - 30.0, 0.0) * g.params.x * 1.15;
     let f = 1.0 - exp(-d * d);
     return mix(c, g.sky_horizon.rgb, clamp(f, 0.0, 1.0));
+}
+
+fn hash2(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.547);
+}
+
+fn noise2(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash2(i);
+    let b = hash2(i + vec2<f32>(1.0, 0.0));
+    let c = hash2(i + vec2<f32>(0.0, 1.0));
+    let d = hash2(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn fbm(p0: vec2<f32>) -> f32 {
+    var p = p0;
+    var sum = 0.0;
+    var amp = 0.5;
+    for (var k = 0; k < 5; k++) {
+        sum += noise2(p) * amp;
+        p = p * 2.03 + vec2<f32>(17.3, 9.1);
+        amp *= 0.5;
+    }
+    return sum;
+}
+
+/// 바람: 메시 위쪽일수록 많이, 자리마다 조금씩 다르게 흔든다
+fn sway(world: vec3<f32>, local_y: f32, amount: f32) -> vec3<f32> {
+    if (amount <= 0.0) {
+        return world;
+    }
+    let t = g.extra.x;
+    let wind = 0.25 + g.extra.z;
+    let h = clamp(local_y + 0.5, 0.0, 1.5);
+    let phase = world.x * 0.35 + world.z * 0.27;
+    let gust = 0.65 + 0.35 * sin(t * 0.37 + phase * 0.15);
+    let dx = sin(t * 1.55 + phase) * 0.07 + sin(t * 3.9 + phase * 2.3) * 0.02;
+    let dz = cos(t * 1.25 + phase * 1.3) * 0.05;
+    let dy = sin(t * 4.3 + world.x * 2.1 + world.z * 1.7) * 0.015;
+    return world + vec3<f32>(dx, dy, dz) * h * amount * wind * gust;
+}
+
+fn model_of(v: VIn) -> mat4x4<f32> {
+    return mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
 }
 
 /// 해를 받는 정도 (1 밝음, 0 그림자). 3x3 PCF로 가장자리를 부드럽게.
@@ -55,7 +107,7 @@ fn sun_visibility(world: vec3<f32>, n: vec3<f32>) -> f32 {
     for (var x = -1; x <= 1; x++) {
         for (var y = -1; y <= 1; y++) {
             sum += textureSampleCompareLevel(
-                shadow_map, shadow_sampler, uv + vec2<f32>(f32(x), f32(y)) * texel, ndc.z);
+                shadow_map, shadow_sampler, uv + vec2<f32>(f32(x), f32(y)) * texel * 1.25, ndc.z);
         }
     }
     // 그림자 지도 밖은 그림자 없음 (가장자리로 갈수록 옅게)
@@ -67,46 +119,87 @@ fn sun_visibility(world: vec3<f32>, n: vec3<f32>) -> f32 {
 
 @vertex
 fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
-    let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
-    return g.light_view_proj * model * vec4<f32>(v.pos, 1.0);
+    let world = sway((model_of(v) * vec4<f32>(v.pos, 1.0)).xyz, v.pos.y, v.surface.x);
+    return g.light_view_proj * vec4<f32>(world, 1.0);
 }
 
 @vertex
 fn vs_main(v: VIn) -> VOut {
-    let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
-    let world = model * vec4<f32>(v.pos, 1.0);
+    let model = model_of(v);
+    let world = sway((model * vec4<f32>(v.pos, 1.0)).xyz, v.pos.y, v.surface.x);
     var o: VOut;
-    o.clip = g.view_proj * world;
-    o.world = world.xyz;
+    o.clip = g.view_proj * vec4<f32>(world, 1.0);
+    o.world = world;
     o.normal = normalize((model * vec4<f32>(v.normal, 0.0)).xyz);
     o.color = v.color.rgb;
     o.glow = v.color.a;
+    o.water = v.surface.y;
     return o;
 }
 
 @fragment
 fn fs_main(i: VOut) -> @location(0) vec4<f32> {
-    let n = normalize(i.normal);
+    var n = normalize(i.normal);
     let l = normalize(g.sun_dir.xyz);
+    let view = normalize(g.camera_pos.xyz - i.world);
+    let t = g.extra.x;
 
-    // 셀 셰이딩: 밝은 면/그림자 면 두 단계, 경계만 살짝 부드럽게
+    // 물: 잔물결로 법선을 흔든다
+    if (i.water > 0.0) {
+        let p = i.world.xz;
+        let wx = sin(p.x * 1.9 + t * 1.3) * 0.5 + sin(p.x * 4.3 - p.y * 2.1 + t * 2.2) * 0.3;
+        let wz = cos(p.y * 2.3 - t * 1.1) * 0.5 + cos(p.y * 3.7 + p.x * 1.7 + t * 1.9) * 0.3;
+        n = normalize(n + vec3<f32>(wx, 0.0, wz) * 0.12 * i.water);
+    }
+
+    // 부드러운 셀 셰이딩: 밝은 면/그림자 면 두 단계, 경계는 그림처럼 번지게
     let ndl = dot(n, l);
     let shade = mix(1.0, sun_visibility(i.world, n), g.params.w);
-    let lit = smoothstep(0.0, 0.06, ndl) * g.sun_dir.w * shade;
+    let band = smoothstep(-0.04, 0.22, ndl);
+    let lit = band * g.sun_dir.w * shade;
     var light = mix(g.shadow_color.rgb, g.sun_color.rgb, lit);
+    // 명암 경계에 도는 따뜻한 빛 (피부·천이 살아 보이게)
+    let terminator = band * (1.0 - band) * 4.0 * shade;
+    light += g.sun_color.rgb * vec3<f32>(1.0, 0.55, 0.35) * terminator * 0.12 * g.sun_dir.w;
 
     // 반구 환경광: 위쪽 면은 하늘색, 아래쪽 면은 땅색을 받는다
     let hemi = mix(g.ground_ambient.rgb, g.sky_top.rgb, n.y * 0.5 + 0.5);
-    light += hemi * 0.35;
+    light += hemi * 0.3;
 
-    var c = i.color * light;
+    // 접지 그늘: 벽·줄기·사람 발치가 땅에 닿는 곳을 살짝 어둡게 (바닥면은 그대로)
+    let upright = 1.0 - smoothstep(0.5, 0.85, n.y);
+    let contact = mix(0.68, 1.0, smoothstep(0.0, 0.8, i.world.y));
+    light *= mix(1.0, contact, upright);
+
+    // 땅: 넓은 면이 단색으로 보이지 않게 물감 얼룩 같은 색 변화
+    var base = i.color;
+    if (n.y > 0.8 && i.world.y < 0.08 && i.water <= 0.0) {
+        let q = i.world.xz;
+        let big = fbm(q * 0.045);
+        let small = noise2(q * 0.6);
+        base *= 0.86 + big * 0.26 + small * 0.06;
+        base = mix(base, base * vec3<f32>(1.12, 1.05, 0.7), smoothstep(0.55, 0.75, big) * 0.5);
+    }
+    var c = base * light;
+
+    // 부드러운 하이라이트
+    let h = normalize(l + view);
+    c += g.sun_color.rgb * smoothstep(0.94, 0.99, dot(n, h)) * 0.07 * lit;
 
     // 림 라이트: 가장자리를 밝게 띄워 캐릭터가 배경에서 도드라지게
-    let view = normalize(g.camera_pos.xyz - i.world);
     let rim = 1.0 - max(dot(n, view), 0.0);
-    c += smoothstep(0.62, 0.78, rim) * 0.22 * g.sun_color.rgb * max(lit, 0.35);
-    // 빛나는 물체: 빛과 상관없이 제 색 (가운데가 더 밝게)
-    c = mix(c, i.color * (1.0 + 0.25 * (1.0 - rim)), i.glow);
+    c += smoothstep(0.6, 0.8, rim) * 0.25 * mix(g.sky_horizon.rgb, g.sun_color.rgb, 0.6) * max(lit, 0.35);
+
+    // 물: 하늘이 비치고, 햇빛이 반짝인다
+    if (i.water > 0.0) {
+        let fres = pow(rim, 3.0);
+        c = mix(c, g.sky_horizon.rgb * 1.05, fres * 0.55 * i.water);
+        let spec = pow(max(dot(n, h), 0.0), 220.0);
+        c += g.sun_color.rgb * spec * 3.5 * lit * i.water;
+    }
+
+    // 빛나는 물체: 빛과 상관없이 제 색보다 밝게 (후처리에서 빛이 번진다)
+    c = mix(c, i.color * (1.7 + 0.9 * (1.0 - rim)), i.glow);
 
     return vec4<f32>(apply_fog(c, i.world), 1.0);
 }
@@ -114,8 +207,8 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
 // 외곽선: 앞면을 잘라내고 법선 방향으로 부풀린 메시를 그린다 (inverted hull)
 @vertex
 fn vs_outline(v: VIn) -> VOut {
-    let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
-    var world = model * vec4<f32>(v.pos, 1.0);
+    let model = model_of(v);
+    var world = vec4<f32>(sway((model * vec4<f32>(v.pos, 1.0)).xyz, v.pos.y, v.surface.x), 1.0);
     let n = normalize((model * vec4<f32>(v.smooth_normal, 0.0)).xyz);
     let dist = clamp(distance(world.xyz, g.camera_pos.xyz), 2.0, 60.0);
     world = vec4<f32>(world.xyz + n * g.params.y * dist, 1.0);
@@ -125,6 +218,7 @@ fn vs_outline(v: VIn) -> VOut {
     o.normal = n;
     o.color = v.color.rgb;
     o.glow = v.color.a;
+    o.water = 0.0;
     return o;
 }
 
@@ -155,16 +249,46 @@ fn vs_sky(@builtin(vertex_index) idx: u32) -> SkyOut {
 fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
     let p = g.inv_view_proj * vec4<f32>(i.ndc, 1.0, 1.0);
     let dir = normalize(p.xyz / p.w - g.camera_pos.xyz);
+    let t = g.extra.x;
+    let l = normalize(g.sun_dir.xyz);
 
     let up = clamp(dir.y, 0.0, 1.0);
     var c = mix(g.sky_horizon.rgb, g.sky_top.rgb, pow(up, 0.55));
+
+    // 해(또는 달) 주변 빛번짐과 원반 (원반은 아주 밝아 후처리에서 빛이 번진다)
+    let s = max(dot(dir, l), 0.0);
+    c += g.sun_color.rgb * (pow(s, 48.0) * 0.4 + pow(s, 6.0) * 0.12) * g.sun_dir.w;
+    c = mix(c, g.sun_color.rgb * 4.0, smoothstep(0.9975, 0.9985, s) * g.params.z);
+
+    // 별: 하늘이 어두울 때만
+    let dark = 1.0 - smoothstep(0.02, 0.12, dot(g.sky_top.rgb, vec3<f32>(0.33)));
+    if (dark > 0.0 && dir.y > 0.0) {
+        let cell = floor(dir.xz / (dir.y + 0.35) * 160.0);
+        let star = step(0.9965, hash2(cell)) * (0.6 + 0.4 * sin(t * 2.0 + hash2(cell + 3.1) * 40.0));
+        c += vec3<f32>(0.9, 0.92, 1.0) * star * dark * smoothstep(0.05, 0.3, dir.y) * 1.6;
+    }
+
+    // 뭉게구름: 하늘 높이에 깔린 판에 노이즈를 그리고 천천히 흘려보낸다
+    if (dir.y > 0.0) {
+        let uv = dir.xz / (dir.y + 0.35) * 1.1 + vec2<f32>(t * 0.010, t * 0.004);
+        let dens_raw = fbm(uv);
+        let cover = mix(0.5, 0.92, g.extra.y);
+        var dens = smoothstep(1.0 - cover, 1.0 - cover + 0.22, dens_raw);
+        dens *= smoothstep(0.03, 0.3, dir.y);
+        // 해 쪽이 더 얇으면 밝게: 구름 속 그림자 흉내
+        let toward = fbm(uv + l.xz * 0.06);
+        let bright = clamp(0.55 + (dens_raw - toward) * 6.0, 0.0, 1.0);
+        let shadow = mix(g.shadow_color.rgb, g.sky_top.rgb, 0.35) * 1.1;
+        let sunny = g.sun_color.rgb * (1.05 + 0.25 * g.sun_dir.w);
+        var cloud = mix(shadow, sunny, bright * (0.35 + 0.65 * g.sun_dir.w));
+        // 해 가까운 구름 가장자리가 빛난다
+        cloud += g.sun_color.rgb * pow(s, 12.0) * (1.0 - dens) * 1.5 * g.sun_dir.w;
+        // 흐리면 전체가 회색에 가깝게
+        cloud = mix(cloud, vec3<f32>(dot(cloud, vec3<f32>(0.3333))), g.extra.y * 0.5);
+        c = mix(c, cloud, dens * 0.92);
+    }
+
     // 지평선 아래는 땅 쪽 색으로
     c = mix(c, mix(g.sky_horizon.rgb, g.ground_ambient.rgb, 0.5), 1.0 - smoothstep(-0.25, 0.0, dir.y));
-
-    // 해(또는 달) 원반과 주변 빛번짐
-    let l = normalize(g.sun_dir.xyz);
-    let s = max(dot(dir, l), 0.0);
-    c += g.sun_color.rgb * pow(s, 48.0) * 0.35 * g.sun_dir.w;
-    c = mix(c, g.sun_color.rgb * 1.4, smoothstep(0.9975, 0.9985, s) * g.params.z);
     return vec4<f32>(c, 1.0);
 }

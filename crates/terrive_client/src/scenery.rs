@@ -5,7 +5,7 @@ use std::f32::consts::FRAC_PI_4;
 
 use terrive_core::ecs::World;
 use terrive_math::{Mat4, Vec3};
-use terrive_render::{MeshId, Rgb};
+use terrive_render::{MeshId, Rgb, Surface};
 use terrive_shared::components::{InZone, Transform};
 use terrive_shared::map::{
     Building, BuildingKind, Furniture, FurnitureKind, HOME, INTERIOR_WALL_HEIGHT, OFFICE, OUTDOOR,
@@ -106,6 +106,7 @@ fn part(mesh: MeshId, pos: Vec3, scale: Vec3, color: Rgb, outline: bool) -> Part
         color,
         outline,
         night: NightLight::None,
+        surface: terrive_render::Surface::Solid,
     }
 }
 
@@ -126,14 +127,16 @@ fn pond_parts(meshes: &Meshes) -> Vec<Part> {
             Vec3::new(r * 2.0, 0.12, r * 2.0),
             WATER,
             false,
-        ),
+        )
+        .surface(Surface::Water),
         part(
             meshes.sphere,
             Vec3::Y * 0.01,
             Vec3::new(r * 1.1, 0.12, r * 1.1),
             WATER_DEEP,
             false,
-        ),
+        )
+        .surface(Surface::Water),
     ];
     for i in 0..9 {
         let a = i as f32 * 0.7 + 2.2;
@@ -142,13 +145,16 @@ fn pond_parts(meshes: &Meshes) -> Vec<Part> {
             continue;
         }
         for k in 0..3 {
-            parts.push(part(
-                meshes.cube,
-                at + Vec3::new(k as f32 * 0.15 - 0.15, k as f32 * 0.08, 0.0),
-                Vec3::new(0.06, 0.9 + k as f32 * 0.15, 0.06),
-                REED,
-                true,
-            ));
+            parts.push(
+                part(
+                    meshes.cube,
+                    at + Vec3::new(k as f32 * 0.15 - 0.15, k as f32 * 0.08, 0.0),
+                    Vec3::new(0.06, 0.9 + k as f32 * 0.15, 0.06),
+                    REED,
+                    true,
+                )
+                .surface(Surface::Foliage),
+            );
         }
     }
     parts
@@ -361,6 +367,7 @@ pub fn festival_draws(meshes: &Meshes, time: f32, out: &mut Vec<terrive_render::
             color: POLE,
             outline: true,
             glow: 0.0,
+            surface: terrive_render::Surface::Solid,
         });
         tops.push(at + Vec3::Y * 3.1);
     }
@@ -378,6 +385,7 @@ pub fn festival_draws(meshes: &Meshes, time: f32, out: &mut Vec<terrive_render::
                 color: LANTERNS[(i + k) % LANTERNS.len()],
                 outline: true,
                 glow: 0.9,
+                surface: terrive_render::Surface::Solid,
             });
         }
     }
@@ -573,14 +581,16 @@ fn prop_parts(prop: &Prop, meshes: &Meshes) -> Vec<Part> {
                     Vec3::splat(crown),
                     leaf,
                     true,
-                ),
+                )
+                .surface(Surface::Foliage),
                 part(
                     meshes.sphere,
                     Vec3::new(crown * 0.35, trunk_h + crown * 0.15, 0.0),
                     Vec3::splat(crown * 0.65),
                     leaf,
                     true,
-                ),
+                )
+                .surface(Surface::Foliage),
             ]
         }
         PropKind::Pine { leaf } => {
@@ -593,13 +603,16 @@ fn prop_parts(prop: &Prop, meshes: &Meshes) -> Vec<Part> {
                 true,
             )];
             for (i, (w, h)) in [(2.2, 1.8), (1.7, 1.5), (1.1, 1.3)].into_iter().enumerate() {
-                parts.push(part(
-                    meshes.cone,
-                    Vec3::Y * (s * (0.8 + i as f32 * 0.95)),
-                    Vec3::new(w * s, h * s, w * s),
-                    green,
-                    true,
-                ));
+                parts.push(
+                    part(
+                        meshes.cone,
+                        Vec3::Y * (s * (0.8 + i as f32 * 0.95)),
+                        Vec3::new(w * s, h * s, w * s),
+                        green,
+                        true,
+                    )
+                    .surface(Surface::Foliage),
+                );
             }
             parts
         }
@@ -614,7 +627,10 @@ fn prop_parts(prop: &Prop, meshes: &Meshes) -> Vec<Part> {
             let color = FLOWERS[*color as usize % FLOWERS.len()];
             offsets
                 .iter()
-                .map(|o| part(meshes.sphere, *o, Vec3::splat(0.22), color, false))
+                .map(|o| {
+                    part(meshes.sphere, *o, Vec3::splat(0.22), color, false)
+                        .surface(Surface::Foliage)
+                })
                 .collect()
         }
     }
@@ -656,6 +672,7 @@ fn building_parts(b: &Building, meshes: &Meshes) -> Vec<Part> {
                 color: roof,
                 outline: true,
                 night: NightLight::None,
+                surface: terrive_render::Surface::Solid,
             });
         }
     }

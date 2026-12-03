@@ -141,6 +141,7 @@ pub fn collect_draws(world: &World, zone: ZoneId, night: f32, out: &mut Vec<Draw
                 color,
                 outline: p.outline,
                 glow,
+                surface: p.surface,
             }
         }));
     }

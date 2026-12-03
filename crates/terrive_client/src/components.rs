@@ -1,7 +1,7 @@
 //! 클라이언트 전용 컴포넌트 (화면 표시용). 월드 규칙은 terrive_shared::components에 있다.
 
 use terrive_math::Mat4;
-use terrive_render::{MeshId, Rgb};
+use terrive_render::{MeshId, Rgb, Surface};
 
 /// 고정된 모양: 여러 도형 조각을 엔티티 기준 위치에 붙여 그린다.
 #[derive(Debug, Clone, Default)]
@@ -18,6 +18,8 @@ pub struct Part {
     pub outline: bool,
     /// 밤에 불이 켜지는가
     pub night: NightLight,
+    /// 바람에 흔들리는 잎, 물결치는 물 같은 표면
+    pub surface: Surface,
 }
 
 /// 밤에 켜지는 불
@@ -34,6 +36,11 @@ pub enum NightLight {
 impl Part {
     pub fn lit_at_night(mut self, kind: NightLight) -> Self {
         self.night = kind;
+        self
+    }
+
+    pub fn surface(mut self, surface: Surface) -> Self {
+        self.surface = surface;
         self
     }
 }

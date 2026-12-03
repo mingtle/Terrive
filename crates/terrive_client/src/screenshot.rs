@@ -572,6 +572,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         );
         let scene = Scene {
             camera: camera.camera(),
+            time: 12.0,
             lighting,
             draws: &draws,
             overlay: &overlay,

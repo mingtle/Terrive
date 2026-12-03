@@ -5,6 +5,7 @@ mod batch;
 mod mesh;
 pub mod model;
 pub mod png;
+mod post;
 mod text;
 
 use std::error::Error;
@@ -15,6 +16,7 @@ use wgpu::util::DeviceExt;
 
 pub use mesh::MeshData;
 pub use model::{ModelPart, load_glb};
+pub use post::PostSettings;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -32,6 +34,32 @@ pub struct Draw {
     pub outline: bool,
     /// 스스로 빛나는 정도 (0 보통 그림자 셰이딩 ~ 1 빛과 상관없이 제 색). 등불 같은 것에 쓴다.
     pub glow: f32,
+    pub surface: Surface,
+}
+
+/// 표면의 움직임과 질감
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Surface {
+    #[default]
+    Solid,
+    /// 나뭇잎·풀: 바람에 흔들린다 (메시 위쪽일수록 많이)
+    Foliage,
+    /// 천(차양 등): 바람에 조금 펄럭인다
+    Cloth,
+    /// 물: 잔물결과 반짝임
+    Water,
+}
+
+impl Surface {
+    /// 셰이더에 넘기는 값: (흔들림 세기, 물)
+    fn params(self) -> [f32; 2] {
+        match self {
+            Surface::Solid => [0.0, 0.0],
+            Surface::Foliage => [1.0, 0.0],
+            Surface::Cloth => [0.35, 0.0],
+            Surface::Water => [0.0, 1.0],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -57,10 +85,17 @@ pub struct Lighting {
     pub show_sun_disc: bool,
     /// 해(달)가 드리우는 그림자 진하기 (0 없음 ~ 1)
     pub shadow_strength: f32,
+    /// 하늘의 구름 양 (0 맑음 ~ 1 흐림)
+    pub cloud_cover: f32,
+    /// 바람 세기 (0 고요 ~ 1 강풍)
+    pub wind: f32,
+    pub post: PostSettings,
 }
 
 pub struct Scene<'a> {
     pub camera: Camera,
+    /// 흐르는 시간 (초). 구름, 바람, 물결에 쓴다.
+    pub time: f32,
     pub lighting: Lighting,
     pub draws: &'a [Draw],
     /// 3D 위에 겹쳐 그리는 2D (글자, 사각형)
@@ -135,18 +170,18 @@ impl Text {
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const GLOBALS_FLOATS: usize = 16 * 3 + 4 * 9;
+const GLOBALS_FLOATS: usize = 16 * 3 + 4 * 10;
 /// 해 그림자 지도 한 변 (텍셀)
 const SHADOW_SIZE: u32 = 2048;
-const INSTANCE_FLOATS: usize = 16 + 4;
+const INSTANCE_FLOATS: usize = 16 + 4 + 4;
 const OUTLINE_WIDTH: f32 = 0.0022;
 const NEAR: f32 = 0.1;
 const FAR: f32 = 800.0;
 
 const MESH_ATTRS: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3];
-const INSTANCE_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
-    3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4
+const INSTANCE_ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+    3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4
 ];
 
 struct GpuMesh {
@@ -185,12 +220,11 @@ pub struct Renderer {
     output: Output,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    format: wgpu::TextureFormat,
     width: u32,
     height: u32,
     sample_count: u32,
     depth_view: wgpu::TextureView,
-    msaa_view: Option<wgpu::TextureView>,
+    post: post::Post,
     globals: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
@@ -324,7 +358,7 @@ impl Renderer {
         output: Output,
     ) -> Result<Self> {
         let sample_count = if adapter
-            .get_texture_format_features(format)
+            .get_texture_format_features(post::HDR_FORMAT)
             .flags
             .sample_count_supported(4)
         {
@@ -489,7 +523,7 @@ impl Renderer {
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format,
+                        format: post::HDR_FORMAT,
                         blend: Some(wgpu::BlendState::REPLACE),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -555,21 +589,21 @@ impl Renderer {
             wgpu::CompareFunction::Less,
         );
 
-        let ui = create_ui(&device, format, sample_count);
+        let ui = create_ui(&device, format, 1);
+        let post = post::Post::new(&device, format, width, height, sample_count);
         let instance_capacity = 1024;
         let instances = create_instance_buffer(&device, instance_capacity);
-        let (depth_view, msaa_view) = create_targets(&device, format, width, height, sample_count);
+        let depth_view = create_depth(&device, width, height, sample_count);
 
         Ok(Self {
             output,
             device,
             queue,
-            format,
             width,
             height,
             sample_count,
             depth_view,
-            msaa_view,
+            post,
             globals,
             globals_bind,
             shadow_view,
@@ -637,10 +671,9 @@ impl Renderer {
                 *texture = create_image_texture(&self.device, width, height);
             }
         }
-        let (depth, msaa) =
-            create_targets(&self.device, self.format, width, height, self.sample_count);
-        self.depth_view = depth;
-        self.msaa_view = msaa;
+        self.depth_view = create_depth(&self.device, width, height, self.sample_count);
+        self.post
+            .resize(&self.device, width, height, self.sample_count);
     }
 
     /// 그리는 화면 크기 (px)
@@ -768,11 +801,12 @@ impl Renderer {
         self.prepare_batches(scene);
         self.write_instances(scene.draws);
         self.write_overlay(scene);
+        self.post.write_params(&self.queue, &scene.lighting.post);
 
         let frame_view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        let (color_view, resolve) = match &self.msaa_view {
-            Some(msaa) => (msaa, Some(&frame_view)),
-            None => (&frame_view, None),
+        let (color_view, resolve) = match &self.post.scene_msaa {
+            Some(msaa) => (msaa, Some(&self.post.hdr)),
+            None => (&self.post.hdr, None),
         };
 
         let mut encoder = self
@@ -856,7 +890,26 @@ impl Renderer {
                 pass.draw_indexed(0..m.index_count, 0, b.first..b.first + b.count);
                 calls += 1;
             }
-
+        }
+        calls += self.post.bloom(&mut encoder);
+        {
+            // 톤 커브·색 보정을 거쳐 화면에, 그 위에 글자와 사각형
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("final"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &frame_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            self.post.finish(&mut pass);
+            calls += 1;
             if self.ui.vertex_count > 0 {
                 pass.set_pipeline(&self.ui.pipeline);
                 pass.set_bind_group(0, &self.ui.bind, &[]);
@@ -1007,6 +1060,12 @@ impl Renderer {
             l.shadow_strength.clamp(0.0, 1.0),
         ]);
         g.extend_from_slice(&rgb(l.outline_color));
+        g.extend_from_slice(&[
+            scene.time,
+            l.cloud_cover.clamp(0.0, 1.0),
+            l.wind.max(0.0),
+            0.0,
+        ]);
         debug_assert_eq!(g.len(), GLOBALS_FLOATS);
         self.queue.write_buffer(&self.globals, 0, f32_bytes(&g));
     }
@@ -1051,6 +1110,8 @@ impl Renderer {
         for d in self.order.iter().map(|&i| &draws[i as usize]) {
             data.extend_from_slice(&d.transform.to_flat());
             data.extend_from_slice(&[d.color[0], d.color[1], d.color[2], d.glow]);
+            let [sway, water] = d.surface.params();
+            data.extend_from_slice(&[sway, water, 0.0, 0.0]);
         }
         if !data.is_empty() {
             self.queue
@@ -1228,13 +1289,7 @@ fn create_ui(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u
         },
         primitive: wgpu::PrimitiveState::default(),
         // 3D 패스 안에서 그리므로 깊이 형식은 맞추되, 깊이 검사·기록은 하지 않는다
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: false,
-            depth_compare: wgpu::CompareFunction::Always,
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
+        depth_stencil: None,
         multisample: wgpu::MultisampleState {
             count: sample_count,
             mask: !0,
@@ -1290,13 +1345,12 @@ fn create_image_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu:
     })
 }
 
-fn create_targets(
+fn create_depth(
     device: &wgpu::Device,
-    format: wgpu::TextureFormat,
     width: u32,
     height: u32,
     sample_count: u32,
-) -> (wgpu::TextureView, Option<wgpu::TextureView>) {
+) -> wgpu::TextureView {
     let size = wgpu::Extent3d {
         width,
         height,
@@ -1316,12 +1370,10 @@ fn create_targets(
             })
             .create_view(&wgpu::TextureViewDescriptor::default())
     };
-    let depth = texture("depth", DEPTH_FORMAT);
-    let msaa = (sample_count > 1).then(|| texture("msaa color", format));
-    (depth, msaa)
+    texture("depth", DEPTH_FORMAT)
 }
 
-fn f32_bytes(v: &[f32]) -> &[u8] {
+pub(crate) fn f32_bytes(v: &[f32]) -> &[u8] {
     // f32는 패딩이 없는 4바이트 값이므로 바이트로 보는 것이 안전하다.
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) }
 }

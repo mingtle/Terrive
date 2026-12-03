@@ -8,7 +8,7 @@
 //! 모델 하나가 수십 조각이어도 그리기 호출은 재질 수만큼만 든다.
 
 use terrive_math::{Mat4, Vec3};
-use terrive_render::{MeshData, Renderer, Rgb, load_glb};
+use terrive_render::{MeshData, Renderer, Rgb, Surface, load_glb};
 use terrive_shared::map::FurnitureKind;
 
 use crate::components::{NightLight, Part};
@@ -171,6 +171,7 @@ struct Look {
     outline: bool,
     night: NightLight,
     tint: bool,
+    surface: Surface,
 }
 
 fn look_of(name: &str, color: Rgb) -> Look {
@@ -185,6 +186,15 @@ fn look_of(name: &str, color: Rgb) -> Look {
             NightLight::None
         },
         tint: name.contains("tint"),
+        surface: if name.contains("leaves") || name.contains("sway") {
+            Surface::Foliage
+        } else if name.contains("awning") || name.contains("scallop") || name.contains("cloth") {
+            Surface::Cloth
+        } else if name.contains("water") {
+            Surface::Water
+        } else {
+            Surface::Solid
+        },
     }
 }
 
@@ -219,6 +229,7 @@ fn asset(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Asset {
                     color: look.color,
                     outline: look.outline,
                     night: look.night,
+                    surface: look.surface,
                 });
             }
             asset

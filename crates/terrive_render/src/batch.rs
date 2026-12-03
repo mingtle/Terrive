@@ -139,6 +139,7 @@ mod tests {
             color: [1.0; 3],
             outline,
             glow: 0.0,
+            surface: crate::Surface::Solid,
         }
     }
 

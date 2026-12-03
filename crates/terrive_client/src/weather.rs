@@ -62,6 +62,11 @@ pub fn apply(lighting: &mut Lighting, w: &WeatherNow) {
     if clouds > 0.5 {
         lighting.show_sun_disc = false;
     }
+    lighting.cloud_cover = clouds;
+    lighting.wind = lighting
+        .wind
+        .max(0.35 + w.rain * 0.5 + w.snow * 0.2 + clouds * 0.15);
+    lighting.post.saturation -= clouds * 0.12;
     let wet = w.rain.max(w.snow);
     lighting.fog_density += wet * 0.012 + clouds * 0.003;
     if w.snow > 0.0 {
@@ -90,6 +95,7 @@ pub fn particles(w: &WeatherNow, center: Vec3, seconds: f64, meshes: &Meshes, ou
             color: RAIN,
             outline: false,
             glow: 0.3,
+            surface: terrive_render::Surface::Solid,
         });
     }
     let flakes = (MAX_FLAKES as f32 * w.snow) as u32;
@@ -107,6 +113,7 @@ pub fn particles(w: &WeatherNow, center: Vec3, seconds: f64, meshes: &Meshes, ou
             color: SNOW,
             outline: false,
             glow: 0.5,
+            surface: terrive_render::Surface::Solid,
         });
     }
 }

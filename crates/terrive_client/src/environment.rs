@@ -2,7 +2,7 @@
 
 use terrive_core::WorldClock;
 use terrive_math::{Vec3, smoothstep};
-use terrive_render::{Lighting, Rgb};
+use terrive_render::{Lighting, PostSettings, Rgb};
 
 struct Palette {
     sky_top: Vec3,
@@ -60,6 +60,13 @@ pub fn indoor_lighting() -> Lighting {
         outline_color: [0.04, 0.04, 0.08],
         show_sun_disc: false,
         shadow_strength: 0.55,
+        cloud_cover: 0.0,
+        wind: 0.0,
+        post: PostSettings {
+            bloom_strength: 0.5,
+            vignette: 0.18,
+            ..PostSettings::default()
+        },
     }
 }
 
@@ -107,5 +114,15 @@ pub fn lighting(clock: &WorldClock) -> Lighting {
         outline_color: [0.04, 0.04, 0.08],
         show_sun_disc: true,
         shadow_strength: 0.85,
+        cloud_cover: 0.0,
+        wind: 0.35,
+        post: PostSettings {
+            // 밤에는 불빛이 더 번진다
+            bloom_strength: 0.3 + 0.6 * (1.0 - day),
+            bloom_threshold: 1.6 - 0.8 * (1.0 - day),
+            exposure: 0.84 + 0.16 * (1.0 - day),
+            warmth: 0.4 + 0.4 * golden,
+            ..PostSettings::default()
+        },
     }
 }

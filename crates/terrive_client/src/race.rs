@@ -60,6 +60,7 @@ fn flag(out: &mut Vec<Draw>, meshes: &Meshes, at: Vec3, color: Rgb, glow: f32, w
         color: POLE,
         outline: true,
         glow: 0.0,
+        surface: terrive_render::Surface::Solid,
     });
     out.push(Draw {
         mesh: meshes.cube,
@@ -71,6 +72,7 @@ fn flag(out: &mut Vec<Draw>, meshes: &Meshes, at: Vec3, color: Rgb, glow: f32, w
         color,
         outline: true,
         glow,
+        surface: terrive_render::Surface::Solid,
     });
 }
 
@@ -101,6 +103,7 @@ pub fn draws(view: &RaceView, time: f32, meshes: &Meshes, out: &mut Vec<Draw>) {
         color: START_FLAG[1],
         outline: false,
         glow,
+        surface: terrive_render::Surface::Solid,
     });
 }
 

@@ -90,6 +90,8 @@ struct Client {
     bench: Option<f64>,
     /// 이번 프레임 장면 만들기에 든 시간 (ms)
     scene_ms: f32,
+    /// 프로그램을 켠 때 (구름·바람·물결 시간)
+    born: std::time::Instant,
 }
 
 /// 실행 옵션:
@@ -207,6 +209,7 @@ impl Client {
             perf: perf::Perf::new(options.bench.is_some()),
             bench: options.bench,
             scene_ms: 0.0,
+            born: std::time::Instant::now(),
         }
     }
 
@@ -313,6 +316,7 @@ impl Client {
         self.scene_ms = started.elapsed().as_secs_f32() * 1000.0;
         let scene = Scene {
             camera,
+            time: (self.born.elapsed().as_secs_f64() % 10_000.0) as f32,
             lighting,
             draws: &self.draws,
             overlay: &self.overlay,

@@ -389,6 +389,7 @@ fn material_from_blender(name: &str) -> Material {
         "tint_outfit" | "tint_pants" | "sofa" | "rug" | "bedding" | "pillow" => Material::Cloth,
         "tint_hat" | "pom" | "sock" => Material::Knit,
         "tint_skin" | "cheek" => Material::Skin,
+        "tint_hair" => Material::Hair,
         _ => Material::Plain,
     }
 }

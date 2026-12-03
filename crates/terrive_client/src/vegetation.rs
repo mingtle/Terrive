@@ -202,7 +202,9 @@ mod tests {
         let c = leaf_crown(2);
         let (lo, hi) = c.bounds().unwrap();
         // 지름 1인 구 둘레에서 잎이 조금 삐져나올 뿐
-        let max = [hi.x, hi.y, hi.z, -lo.x, -lo.y, -lo.z].into_iter().fold(0.0f32, f32::max);
+        let max = [hi.x, hi.y, hi.z, -lo.x, -lo.y, -lo.z]
+            .into_iter()
+            .fold(0.0f32, f32::max);
         assert!(max < 0.7, "{lo:?} {hi:?}");
         let f = flower_patch(3);
         assert!(!f.index_list().is_empty());

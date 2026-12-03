@@ -43,6 +43,8 @@ pub enum Material {
     Blades,
     /// 잎 갓 (지름 1 메시): 속으로 갈수록 잎에 가려 어둡다
     Leaves,
+    /// 머리카락: 결을 따라 가는 줄무늬와 띠 모양 윤기
+    Hair,
 }
 
 /// 풀잎을 그리는 거리 (m). 그 밖은 잔디 텍스처만.
@@ -71,6 +73,7 @@ impl Material {
             Material::Skin => 100.0,
             Material::Blades => 101.0,
             Material::Leaves => 102.0,
+            Material::Hair => 103.0,
             m => (Self::TEXTURED.iter().position(|t| *t == m).unwrap() + 1) as f32,
         }
     }
@@ -94,6 +97,7 @@ impl Material {
             Material::Skin => "skin",
             Material::Blades => "blades",
             Material::Leaves => "leaves",
+            Material::Hair => "hair",
         }
     }
 }

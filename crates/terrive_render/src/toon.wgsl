@@ -228,8 +228,8 @@ const MATS = array<vec2<f32>, 13>(
     vec2<f32>(2.0, 2.0),   // 8 바위
     vec2<f32>(2.6, 0.0),   // 9 모래
     vec2<f32>(2.6, 1.0),   // 10 콘크리트
-    vec2<f32>(0.35, 3.0),  // 11 옷감
-    vec2<f32>(0.22, 3.0),  // 12 뜨개
+    vec2<f32>(0.16, 3.0),  // 11 옷감
+    vec2<f32>(0.10, 3.0),  // 12 뜨개
 );
 
 struct Tex {
@@ -328,7 +328,7 @@ fn surface_of(i: VOut, n0: vec3<f32>, gr: Grad) -> Surf {
         let bump = vec3<f32>(0.0, tx_x.tn.y, tx_x.tn.x) * w.x
             + vec3<f32>(tx_y.tn.x, 0.0, tx_y.tn.y) * w.y
             + vec3<f32>(tx_z.tn.x, tx_z.tn.y, 0.0) * w.z;
-        let k = select(1.0, 0.5, mode == 3);
+        let k = select(1.0, 1.3, mode == 3);
         s.n = normalize(n0 + bump * k);
     }
     s.albedo = i.color * tx.albedo;
@@ -406,6 +406,30 @@ fn fs_main(i: VOut) -> FOut {
         s.albedo *= 0.8 + 0.4 * hash2(floor(i.local.xz * 40.0) + floor(i.local.y * 40.0));
         s.rough = 0.65;
     }
+    if (i.material > 11.5 && i.material < 12.5) {
+        // 뜨개: 머리 둘레로 늘어선 V자 코 (세로 줄마다 한 코씩)
+        let u = atan2(i.local.x, i.local.z) * 7.6;
+        let col = fract(u) - 0.5;
+        let row = fract(i.local.y * 42.0 + abs(col) * 1.1);
+        let stitch = smoothstep(0.0, 0.3, row) * (1.0 - smoothstep(0.7, 1.0, row))
+            * (1.0 - smoothstep(0.32, 0.5, abs(col)));
+        s.albedo *= 0.68 + 0.42 * stitch;
+        s.ao *= 0.75 + 0.25 * stitch;
+        s.rough = 0.9;
+    }
+    let hair = i.material > 102.5 && i.material < 103.5;
+    if (hair) {
+        // 결: 머리 둘레를 따라 가는 줄무늬
+        let around = atan2(i.local.x, i.local.z);
+        let strands = noise2(vec2<f32>(around * 70.0, i.local.y * 6.0)) * 0.6
+            + noise2(vec2<f32>(around * 150.0, i.local.y * 9.0)) * 0.4;
+        s.albedo *= 0.75 + 0.5 * strands;
+        s.rough = 0.45;
+    }
+    if (i.material > 99.5 && i.material < 100.5) {
+        // 피부: 볼과 코끝이 살짝 붉다 (빛을 받는 둥근 곳)
+        s.albedo *= vec3<f32>(0.95, 0.88, 0.84);
+    }
     if (blades) {
         // 뿌리 쪽은 잎에 가려 어둡고, 끝은 햇빛에 바랜다
         let up = smoothstep(0.0, 0.32, i.local.y);
@@ -443,6 +467,15 @@ fn fs_main(i: VOut) -> FOut {
     // 잎: 해를 등지면 빛이 비쳐 보인다
     if (foliage) {
         c += s.albedo * vec3<f32>(1.1, 1.2, 0.6) * max(-ndl_raw, 0.0) * sun * 0.3 * shadow;
+    }
+
+    // 머리카락 윤기: 결과 수직인 띠 모양 반사 (Kajiya-Kay 근사)
+    if (hair) {
+        let tdir = normalize(cross(n, vec3<f32>(0.0, 1.0, 0.0)) + vec3<f32>(0.0, 0.001, 0.0));
+        let along = cross(n, tdir);
+        let th = dot(along, h);
+        let band = pow(sqrt(max(1.0 - th * th, 0.0)), 60.0);
+        c += mix(s.albedo, vec3<f32>(1.0), 0.4) * band * 0.35 * sun * shadow * smoothstep(0.0, 0.2, ndl_raw + 0.1);
     }
 
     // 하늘빛: 퍼지는 빛은 법선 방향의 하늘색, 반사는 비친 방향의 하늘색

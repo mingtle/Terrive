@@ -50,7 +50,19 @@ impl PostgresStore {
     }
 }
 
+/// 마이그레이션 잠금 번호 (아무 고정값). 서버 여러 대가 동시에 켜져도 한 대씩 차례로 적용한다.
+const MIGRATION_LOCK: i64 = 0x5452_5631;
+
 fn migrate(client: &mut Client) -> Result<()> {
+    client.execute("SELECT pg_advisory_lock($1)", &[&MIGRATION_LOCK])?;
+    let result = apply_migrations(client);
+    let unlock = client.execute("SELECT pg_advisory_unlock($1)", &[&MIGRATION_LOCK]);
+    result?;
+    unlock?;
+    Ok(())
+}
+
+fn apply_migrations(client: &mut Client) -> Result<()> {
     client.batch_execute(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version     INT PRIMARY KEY,
@@ -59,24 +71,23 @@ fn migrate(client: &mut Client) -> Result<()> {
     )?;
     for (i, sql) in MIGRATIONS.iter().enumerate() {
         let version = i as i32 + 1;
-        let mut tx = client.transaction()?;
-        // 서버 여러 대가 동시에 켜져도 한 번만 적용되도록 잠근다
-        tx.batch_execute("LOCK TABLE schema_migrations IN EXCLUSIVE MODE")?;
-        let done = tx
+        let done = client
             .query_opt(
                 "SELECT 1 FROM schema_migrations WHERE version = $1",
                 &[&version],
             )?
             .is_some();
-        if !done {
-            tx.batch_execute(sql)?;
-            tx.execute(
-                "INSERT INTO schema_migrations (version) VALUES ($1)",
-                &[&version],
-            )?;
-            println!("[store] 마이그레이션 {version} 적용");
+        if done {
+            continue;
         }
+        let mut tx = client.transaction()?;
+        tx.batch_execute(sql)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version) VALUES ($1)",
+            &[&version],
+        )?;
         tx.commit()?;
+        println!("[store] 마이그레이션 {version} 적용");
     }
     Ok(())
 }
@@ -187,9 +198,22 @@ mod tests {
     }
 
     #[test]
-    fn migrations_are_idempotent() {
+    fn migrations_are_idempotent_and_safe_in_parallel() {
         let Some(url) = test_url() else { return };
-        PostgresStore::connect(&url).unwrap();
+        // 서버 여러 대가 동시에 켜지는 상황
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let url = url.clone();
+                std::thread::spawn(move || {
+                    PostgresStore::connect(&url)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
         PostgresStore::connect(&url).unwrap();
     }
 

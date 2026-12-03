@@ -248,7 +248,8 @@ fn body_of(state: &EntityState) -> Body {
 
 /// 내 캐릭터: 서버가 처리한 입력까지의 결과에서 다시 예측한다
 fn reconcile_local(world: &mut World, ack: u32, state: &EntityState) {
-    if let Some((e, _)) = world.query::<LocalPlayer>().next() {
+    let player = world.query::<LocalPlayer>().map(|(e, _)| e).next();
+    if let Some(e) = player {
         world.insert(e, CharacterLook::from_index(state.look));
     }
     if world.try_resource::<LocalSim>().is_none() {

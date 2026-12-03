@@ -126,6 +126,13 @@ fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
     return g.light_view_proj * vec4<f32>(world, 1.0);
 }
 
+// 늘린 모델의 법선: 축마다 늘린 만큼 나눠 준다 (회전·크기 행렬의 역전치와 같다)
+fn model_normal(model: mat4x4<f32>, n: vec3<f32>) -> vec3<f32> {
+    let s = vec3<f32>(dot(model[0].xyz, model[0].xyz), dot(model[1].xyz, model[1].xyz),
+                      dot(model[2].xyz, model[2].xyz));
+    return normalize((model * vec4<f32>(n / max(s, vec3<f32>(1e-8)), 0.0)).xyz);
+}
+
 @vertex
 fn vs_main(v: VIn) -> VOut {
     let model = model_of(v);
@@ -133,7 +140,7 @@ fn vs_main(v: VIn) -> VOut {
     var o: VOut;
     o.clip = g.view_proj * vec4<f32>(world, 1.0);
     o.world = world;
-    o.normal = normalize((model * vec4<f32>(v.normal, 0.0)).xyz);
+    o.normal = model_normal(model, v.normal);
     o.color = v.color.rgb;
     o.glow = v.color.a;
     o.water = v.surface.y;
@@ -212,7 +219,7 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
 fn vs_outline(v: VIn) -> VOut {
     let model = model_of(v);
     var world = vec4<f32>(sway((model * vec4<f32>(v.pos, 1.0)).xyz, v.pos.y, v.surface.x), 1.0);
-    let n = normalize((model * vec4<f32>(v.smooth_normal, 0.0)).xyz);
+    let n = model_normal(model, v.smooth_normal);
     let dist = clamp(distance(world.xyz, g.camera_pos.xyz), 2.0, 60.0);
     world = vec4<f32>(world.xyz + n * g.params.y * dist, 1.0);
     var o: VOut;

@@ -598,8 +598,218 @@ def character():
     return "character.glb"
 
 
+# ---------------------------------------------------------------- 건물 부품
+# 건물은 크기가 제각각이라 통째로 만들지 않고, 부품을 만들어 게임이 벽에 붙인다.
+# 물체 이름은 "부품__설명". 부품의 뒷면(z=0)이 벽 표면에 닿고, 앞은 게임의 +Z.
+# 창문·출입구는 가운데가 원점, 문·굴뚝·실외기는 바닥 가운데가 원점.
+# tint가 붙은 곳(덧창, 차양, 처마 지붕)은 게임이 건물 색에 맞춰 칠한다.
+
+GLASS = (0.55, 0.80, 1.00)
+TRIM = (0.97, 0.95, 0.90)
+BRICK = (0.72, 0.38, 0.30)
+BRICK_DARK = (0.55, 0.28, 0.22)
+STONE = (0.62, 0.60, 0.58)
+GOLD = (0.85, 0.65, 0.25)
+DOOR_WOOD = (0.50, 0.32, 0.20)
+GREY = (0.70, 0.72, 0.76)
+GREY_DARK = (0.30, 0.32, 0.36)
+
+
+def house_window(m):
+    """집 창문 1.0 x 1.1: 창틀과 십자 창살, 창턱, 위 장식, 양쪽 덧창(색은 게임이)"""
+    gbox("house_window__glass_window_noline", (0, 0, 0.02), (1.0, 1.1, 0.03), m["glass"])
+    t = 0.08
+    for (cx, cy, sx, sy) in ((0, 0.59, 1.16, t), (0, -0.59, 1.16, t), (-0.54, 0, t, 1.1),
+                             (0.54, 0, t, 1.1)):
+        gbox("house_window__frame", (cx, cy, 0.05), (sx, sy, 0.1), m["trim"], bevel=0.015)
+    gbox("house_window__frame", (0, 0, 0.045), (0.05, 1.1, 0.06), m["trim"])
+    gbox("house_window__frame", (0, 0.05, 0.045), (1.0, 0.05, 0.06), m["trim"])
+    gbox("house_window__sill", (0, -0.67, 0.11), (1.34, 0.07, 0.22), m["trim"], bevel=0.02)
+    gbox("house_window__lintel", (0, 0.68, 0.07), (1.3, 0.1, 0.14), m["trim"], bevel=0.02)
+    for side in (-1, 1):
+        x = side * 0.8
+        gbox("house_window__shutter_tint", (x, 0, 0.035), (0.4, 1.16, 0.05), m["shutter_tint"],
+             bevel=0.012)
+        for k in range(6):
+            gbox("house_window__slat_noline", (x, -0.45 + k * 0.18, 0.065), (0.32, 0.03, 0.01),
+                 m["slat"])
+
+
+def flower_box(m):
+    """창 아래 꽃 화분"""
+    gbox("flower_box__box", (0, 0, 0.13), (1.12, 0.22, 0.24), m["wood"], bevel=0.02)
+    for i in range(7):
+        x = -0.45 + i * 0.15
+        gball("flower_box__leaves", (x, 0.15, 0.13), 0.09, m["leaf"], segments=10, rings=6)
+        color = m["flower_a"] if i % 2 == 0 else m["flower_b"]
+        gball("flower_box__leaves_flower", (x + 0.03, 0.22, 0.17), 0.05, color, segments=8,
+              rings=6)
+
+
+def office_window(m):
+    """회사 창문 1.6 x 1.4: 가는 회색 틀, 가운데 세로살, 창턱"""
+    gbox("office_window__glass_window_noline", (0, 0, 0.02), (1.6, 1.4, 0.03), m["glass"])
+    t = 0.07
+    for (cx, cy, sx, sy) in ((0, 0.73, 1.74, t), (0, -0.73, 1.74, t), (-0.835, 0, t, 1.4),
+                             (0.835, 0, t, 1.4)):
+        gbox("office_window__frame", (cx, cy, 0.045), (sx, sy, 0.09), m["grey"], bevel=0.01)
+    gbox("office_window__frame", (0, 0, 0.04), (0.05, 1.4, 0.06), m["grey"])
+    gbox("office_window__sill", (0, -0.8, 0.09), (1.86, 0.06, 0.18), m["grey"], bevel=0.015)
+
+
+def house_door(m):
+    """현관문 1.2 x 2.2: 문틀, 판넬 문, 손잡이, 작은 창, 디딤돌, 박공 처마(색은 게임이)"""
+    gbox("house_door__door", (0, 1.1, 0.04), (1.1, 2.15, 0.08), m["door"], bevel=0.015)
+    for y in (0.55, 1.15):
+        gbox("house_door__panel", (0, y, 0.09), (0.75, 0.45, 0.03), m["door_dark"], bevel=0.01)
+    gbox("house_door__glass_window_noline", (0, 1.75, 0.085), (0.6, 0.4, 0.02), m["glass"])
+    gball("house_door__knob", (0.4, 1.05, 0.12), 0.05, m["gold"], segments=10, rings=6)
+    for (cx, cy, sx, sy) in ((-0.62, 1.12, 0.14, 2.3), (0.62, 1.12, 0.14, 2.3),
+                             (0, 2.3, 1.38, 0.14)):
+        gbox("house_door__frame", (cx, cy, 0.07), (sx, sy, 0.14), m["trim"], bevel=0.02)
+    gbox("house_door__step", (0, 0.07, 0.35), (1.6, 0.14, 0.6), m["stone"], bevel=0.03)
+    # 처마: 두 장의 기운 판과 받침
+    for side in (-1, 1):
+        bx = box("house_door__canopy_tint", (0.8, 0.75, 0.07), g(side * 0.35, 2.7, 0.38))
+        bx.rotation_euler = (0, math.radians(28 * side), 0)
+        finish(bx, m["shutter_tint"], bevel=0.015)
+    for x in (-0.72, 0.72):
+        gbox("house_door__bracket", (x, 2.45, 0.32), (0.08, 0.3, 0.6), m["trim"], bevel=0.015)
+
+
+def shop_window(m):
+    """가게 진열창 2.4 x 1.6 (가운데 원점): 굵은 틀, 진열대"""
+    gbox("shop_window__glass_window_noline", (0, 0, 0.02), (2.4, 1.6, 0.03), m["glass"])
+    for (cx, cy, sx, sy) in ((0, 0.86, 2.6, 0.12), (0, -0.86, 2.6, 0.12), (-1.24, 0, 0.12, 1.6),
+                             (1.24, 0, 0.12, 1.6)):
+        gbox("shop_window__frame", (cx, cy, 0.06), (sx, sy, 0.12), m["door"], bevel=0.02)
+    gbox("shop_window__frame", (0, 0, 0.05), (0.06, 1.6, 0.08), m["door"])
+    gbox("shop_window__ledge", (0, -0.98, 0.14), (2.7, 0.1, 0.28), m["door"], bevel=0.02)
+
+
+def awning(m):
+    """가게 차양 3.4 폭: 앞으로 기운 줄무늬 천과 물결 끝 (천은 바람에 살랑)"""
+    n = 8
+    width = 3.4
+    tilt = math.radians(25)
+    length = 1.2
+    for i in range(n):
+        x = -width / 2 + (i + 0.5) * width / n
+        mat = m["shutter_tint"] if i % 2 == 0 else m["trim"]
+        mid_z = math.cos(tilt) * length / 2
+        mid_y = -math.sin(tilt) * length / 2
+        bx = box("awning__awning", (width / n, length, 0.04), g(x, mid_y, mid_z))
+        bx.rotation_euler = (tilt, 0, 0)
+        finish(bx, mat)
+        finish(half_disc("awning__scallop", width / n / 2 - 0.004, 0.04,
+                         g(x, -math.sin(tilt) * length, math.cos(tilt) * length)), mat,
+               smooth_angle=10)
+    gbox("awning__bar", (0, 0.02, 0.05), (width + 0.1, 0.08, 0.1), m["grey_dark"])
+
+
+def office_entrance(m):
+    """회사 출입구 2.4 x 2.5 (바닥 가운데 원점): 유리 두 짝 문, 평평한 차양과 기둥"""
+    gbox("office_entrance__glass_window_noline", (0, 1.25, 0.03), (2.2, 2.4, 0.03), m["glass"])
+    for x in (-1.15, 0, 1.15):
+        gbox("office_entrance__frame", (x, 1.25, 0.06), (0.09, 2.5, 0.1), m["grey_dark"])
+    gbox("office_entrance__frame", (0, 2.5, 0.06), (2.4, 0.1, 0.1), m["grey_dark"])
+    for x in (-0.12, 0.12):
+        gbox("office_entrance__handle", (x, 1.15, 0.12), (0.03, 0.5, 0.04), m["grey"])
+    gbox("office_entrance__canopy", (0, 2.85, 0.9), (3.2, 0.16, 1.8), m["grey"], bevel=0.03)
+    for x in (-1.45, 1.45):
+        gcyl("office_entrance__pillar", x, 0.0, 1.6, 0.07, 2.8, m["grey_dark"], verts=10)
+    gbox("office_entrance__step", (0, 0.06, 0.6), (3.2, 0.12, 1.2), m["stone"], bevel=0.02)
+
+
+def chimney(m):
+    """벽돌 굴뚝 (바닥 가운데 원점): 벽돌 줄과 위 덮개"""
+    gbox("chimney__brick", (0, 0.8, 0), (0.6, 1.6, 0.6), m["brick"], bevel=0.02)
+    for k in range(6):
+        gbox("chimney__mortar_noline", (0, 0.35 + k * 0.22, 0), (0.62, 0.025, 0.62),
+             m["brick_dark"])
+    gbox("chimney__cap", (0, 1.65, 0), (0.75, 0.12, 0.75), m["stone"], bevel=0.02)
+
+
+def ac_unit(m):
+    """옥상 실외기 (바닥 가운데 원점): 상자, 둥근 팬, 받침"""
+    gbox("ac_unit__body", (0, 0.42, 0), (1.0, 0.7, 0.6), m["grey"], bevel=0.04)
+    bx = cylinder("ac_unit__fan_noline", 0.24, 0.02, 0.0, verts=20)
+    bx.location = g(0.12, 0.42, 0.3)
+    bx.rotation_euler = (math.pi / 2, 0, 0)
+    finish(bx, m["grey_dark"])
+    for x in (-0.35, 0.35):
+        gbox("ac_unit__foot", (x, 0.04, 0), (0.12, 0.08, 0.66), m["grey_dark"])
+
+
+def wall_lamp(m):
+    """문 옆 벽 등불 (설치점 원점): 받침, 팔, 등롱 (밤에 켜짐)"""
+    gbox("wall_lamp__plate", (0, 0, 0.02), (0.14, 0.24, 0.04), m["iron"], bevel=0.01)
+    gbox("wall_lamp__arm", (0, 0.05, 0.12), (0.04, 0.04, 0.22), m["iron"])
+    gcyl("wall_lamp__lamp_light", 0, -0.12, 0.24, 0.09, 0.22, m["lamp"], verts=6, top_radius=0.11)
+    gcyl("wall_lamp__roof", 0, 0.1, 0.24, 0.14, 0.1, m["iron"], verts=6, top_radius=0.02)
+
+
+def prism(name, pts, x0, x1):
+    """게임 (z, y) 평면의 다각형을 x0부터 x1까지 민 기둥"""
+    bm = bmesh.new()
+    left = [bm.verts.new((x0, -z, y)) for z, y in pts]
+    right = [bm.verts.new((x1, -z, y)) for z, y in pts]
+    bm.faces.new(left)
+    bm.faces.new(right[::-1])
+    n = len(pts)
+    for i in range(n):
+        j = (i + 1) % n
+        bm.faces.new((left[i], left[j], right[j], right[i]))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+    return obj
+
+
+def gable_roof(m):
+    """박공지붕 (밑면 1 x 1, 높이 1, 게임이 건물 크기로 늘림): 기와 줄, 용마루, 박공벽(벽 색)"""
+    finish(prism("gable_roof__gable_tint_wall", [(-0.5, 0.0), (0.5, 0.0), (0.0, 1.0)], -0.5, 0.5),
+           m["wall_tint"], smooth_angle=1)
+    courses = 5
+    for side in (-1, 1):
+        # 처마 끝(z=±0.56, y=-0.12)에서 용마루(z=0, y=1.0)까지
+        z0, y0 = side * 0.56, -0.12
+        z1, y1 = 0.0, 1.02
+        for k in range(courses):
+            a = k / courses
+            b = (k + 1.25) / courses
+            za, ya = z0 + (z1 - z0) * a, y0 + (y1 - y0) * a
+            zb, yb = z0 + (z1 - z0) * min(b, 1.0), y0 + (y1 - y0) * min(b, 1.0)
+            # 기와 한 줄: 아래 끝이 살짝 들려 계단처럼 보인다
+            lift = 0.035
+            pts = [(za, ya), (zb, yb), (zb + side * 0.0, yb + lift * 0.6), (za + side * 0.0, ya + lift)]
+            if side < 0:
+                pts = pts[::-1]
+            finish(prism("gable_roof__tile_tint_roof", pts, -0.56, 0.56), m["roof_tint"],
+                   smooth_angle=1)
+    finish(prism("gable_roof__ridge", [(-0.05, 0.98), (0.05, 0.98), (0.05, 1.06), (-0.05, 1.06)],
+                 -0.57, 0.57), m["ridge"], smooth_angle=1)
+
+
+def building_kit():
+    clear()
+    m = mats(glass=GLASS, trim=TRIM, shutter_tint=(0.35, 0.6, 0.45), slat=(0.2, 0.3, 0.25),
+             wood=WOOD, leaf=LEAVES[0], flower_a=(1.0, 0.45, 0.55), flower_b=(1.0, 0.85, 0.3),
+             grey=GREY, grey_dark=GREY_DARK, door=DOOR_WOOD, door_dark=(0.4, 0.25, 0.15),
+             gold=GOLD, stone=STONE, brick=BRICK, brick_dark=BRICK_DARK,
+             iron=(0.12, 0.13, 0.17), lamp=(1.0, 0.85, 0.5), wall_tint=(1.0, 0.95, 0.85),
+             roof_tint=(0.8, 0.35, 0.3), ridge=(0.35, 0.3, 0.3))
+    for build in (gable_roof, house_window, flower_box, office_window, house_door, shop_window, awning,
+                  office_entrance, chimney, ac_unit, wall_lamp):
+        build(m)
+    return "building_kit.glb"
+
+
 MODELS = (street_lamp, desk, chair, meeting_table, counter, sofa, table, rug, lamp, bookshelf,
-          bed, plant, fish_stall, seed_stall, character)
+          bed, plant, fish_stall, seed_stall, character, building_kit)
 
 
 def main():

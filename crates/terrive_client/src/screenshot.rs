@@ -56,7 +56,7 @@ const SAMPLE_DECOR: [(u16, f32, f32, f32); 8] = [
     (items::CHAIR, 1.25, 1.0, -PI / 2.0),
 ];
 
-const SHOTS: [Shot; 19] = [
+const SHOTS: [Shot; 21] = [
     Shot {
         name: "1_morning_town",
         zone: OUTDOOR,
@@ -215,6 +215,26 @@ const SHOTS: [Shot; 19] = [
         yaw: 0.9,
         pitch: 0.12,
         distance: 6.5,
+        weather: None,
+    },
+    Shot {
+        name: "21_house",
+        zone: OUTDOOR,
+        hour: 10.5,
+        focus: (18.0, -5.0),
+        yaw: 0.45,
+        pitch: 0.2,
+        distance: 11.0,
+        weather: None,
+    },
+    Shot {
+        name: "22_shop",
+        zone: OUTDOOR,
+        hour: 16.0,
+        focus: (-19.0, 5.0),
+        yaw: PI - 0.4,
+        pitch: 0.2,
+        distance: 12.0,
         weather: None,
     },
     Shot {

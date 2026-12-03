@@ -86,7 +86,9 @@ fn draw_rigged(
     for (bone, part, tint) in &rig.parts {
         let color = match tint {
             Some(Tint::Skin) => look.skin,
-            Some(Tint::Outfit) | Some(Tint::Any) => look.outfit,
+            Some(Tint::Outfit) | Some(Tint::Any) | Some(Tint::Wall) | Some(Tint::Roof) => {
+                look.outfit
+            }
             Some(Tint::Pants) => pants,
             Some(Tint::Hat) => look.hat,
             None => part.color,

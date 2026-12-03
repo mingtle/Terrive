@@ -1,7 +1,7 @@
 //! 풍경: 공용 지도(terrive_shared::map)에 모양과 색을 입힌다.
 //! 바깥 마을(나무, 길, 건물)과 건물 실내(바닥, 벽, 가구)를 만든다. 모든 엔티티에 구역 표시가 붙는다.
 
-use std::f32::consts::FRAC_PI_4;
+use std::f32::consts::{FRAC_PI_4, PI};
 
 use terrive_core::ecs::World;
 use terrive_math::{Mat4, Vec3};
@@ -508,13 +508,16 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
         let transform = Transform::at(prop.position).with_yaw(prop.yaw);
         spawn_model(world, OUTDOOR, transform, prop_parts(prop, meshes));
     }
+    let kit = world
+        .try_resource::<Models>()
+        .map(|m| m.building_kit.clone())
+        .filter(|k| KIT_PIECES.iter().all(|n| k.has(n)));
     for b in &map.buildings {
-        spawn_model(
-            world,
-            OUTDOOR,
-            Transform::at(b.footprint.center()),
-            building_parts(b, meshes),
-        );
+        let parts = match &kit {
+            Some(kit) => kit_building_parts(b, meshes, kit),
+            None => building_parts(b, meshes),
+        };
+        spawn_model(world, OUTDOOR, Transform::at(b.footprint.center()), parts);
     }
 
     spawn_model(
@@ -637,6 +640,217 @@ fn prop_parts(prop: &Prop, meshes: &Meshes) -> Vec<Part> {
 }
 
 /// 건물 겉모습. 좌표는 건물 바닥 중심 기준.
+/// 건물 조립에 쓰는 Blender 부품 (하나라도 없으면 기본 도형 건물)
+pub const KIT_PIECES: [&str; 11] = [
+    "gable_roof",
+    "house_window",
+    "flower_box",
+    "office_window",
+    "house_door",
+    "shop_window",
+    "awning",
+    "office_entrance",
+    "chimney",
+    "ac_unit",
+    "wall_lamp",
+];
+
+const PLINTH: Rgb = [0.60, 0.57, 0.55];
+const TRIM_WHITE: Rgb = [0.97, 0.95, 0.90];
+
+/// 벽 위 한 점에 부품을 놓는 변환. `side`가 +1이면 남쪽(+z) 벽, -1이면 북쪽, `x_side`는 동서 벽.
+fn on_wall(pos: Vec3, yaw: f32) -> Mat4 {
+    Mat4::from_translation(pos) * Mat4::from_rotation_y(yaw)
+}
+
+/// 남쪽(+z) 벽이 0, 북쪽이 π
+fn face_yaw(side: f32) -> f32 {
+    if side > 0.0 { 0.0 } else { PI }
+}
+
+/// Blender 부품으로 조립한 건물: 받침돌, 박공지붕과 굴뚝(집·가게), 창틀 창문과 덧창, 화분,
+/// 처마 달린 현관, 벽 등불, 가게 진열창과 차양, 회사 유리 출입구와 옥상 실외기
+fn kit_building_parts(b: &Building, meshes: &Meshes, kit: &crate::models::Kit) -> Vec<Part> {
+    let (w, d, h) = (b.footprint.width(), b.footprint.depth(), b.height);
+    let wall = WALLS[b.color as usize % WALLS.len()];
+    let roof = ROOFS[b.color as usize % ROOFS.len()];
+    let colors = crate::models::KitColors {
+        wall,
+        roof,
+        accent: roof,
+    };
+    let center = b.footprint.center();
+    let s = b.door_side;
+    let door_x = b.door_x - center.x;
+    let mut parts = vec![
+        part(
+            meshes.cube,
+            Vec3::Y * (h / 2.0),
+            Vec3::new(w, h, d),
+            wall,
+            true,
+        ),
+        // 받침돌: 벽 아래 띠
+        part(
+            meshes.cube,
+            Vec3::Y * 0.2,
+            Vec3::new(w + 0.16, 0.4, d + 0.16),
+            PLINTH,
+            true,
+        ),
+    ];
+    let put = |name: &str, at: Mat4, parts: &mut Vec<Part>| {
+        kit.place(name, at, colors, parts);
+    };
+
+    match b.kind {
+        BuildingKind::Office => {
+            // 옥상: 난간 띠와 실외기
+            parts.push(part(
+                meshes.cube,
+                Vec3::Y * (h + 0.2),
+                Vec3::new(w + 0.4, 0.4, d + 0.4),
+                roof,
+                true,
+            ));
+            parts.push(part(
+                meshes.cube,
+                Vec3::Y * (h + 0.02),
+                Vec3::new(w + 0.1, 0.06, d + 0.1),
+                TRIM_WHITE,
+                false,
+            ));
+            for (x, z) in [
+                (-w * 0.3, -d * 0.15),
+                (-w * 0.3 + 1.3, -d * 0.15),
+                (w * 0.25, d * 0.1),
+            ] {
+                put(
+                    "ac_unit",
+                    on_wall(Vec3::new(x, h + 0.4, z), 0.0),
+                    &mut parts,
+                );
+            }
+            // 층 사이 띠
+            let floors = (h / 3.2).floor().max(1.0) as i32;
+            for f in 1..floors {
+                parts.push(part(
+                    meshes.cube,
+                    Vec3::Y * (f as f32 * 3.2 + 0.1),
+                    Vec3::new(w + 0.08, 0.12, d + 0.08),
+                    TRIM_WHITE,
+                    false,
+                ));
+            }
+            for f in 0..floors {
+                let y = 1.7 + f as f32 * 3.2;
+                let columns = ((w - 2.0) / 3.0).floor().max(1.0) as i32;
+                for c in 0..columns {
+                    let x = -w / 2.0 + 1.5 + (c as f32 + 0.5) * (w - 3.0) / columns as f32;
+                    for side in [-1.0f32, 1.0] {
+                        if f == 0 && side == s && (x - door_x).abs() < 2.4 {
+                            continue;
+                        }
+                        let at = on_wall(Vec3::new(x, y, side * d / 2.0), face_yaw(side));
+                        put("office_window", at, &mut parts);
+                    }
+                }
+            }
+            put(
+                "office_entrance",
+                on_wall(Vec3::new(door_x, 0.0, s * d / 2.0), face_yaw(s)),
+                &mut parts,
+            );
+        }
+        BuildingKind::House | BuildingKind::Shop => {
+            // 박공지붕: 용마루가 동서로, 비탈이 문 쪽과 뒤쪽
+            let rise = (d * 0.36).clamp(2.0, 3.0);
+            put(
+                "gable_roof",
+                Mat4::from_translation(Vec3::Y * h) * Mat4::from_scale(Vec3::new(w, rise, d)),
+                &mut parts,
+            );
+            // 굴뚝: 뒤쪽 비탈에서 솟는다
+            let cz = -s * d * 0.22;
+            let roof_y = h + rise * (1.0 - cz.abs() / (d / 2.0));
+            put(
+                "chimney",
+                on_wall(Vec3::new(w * 0.28, roof_y - 0.5, cz), 0.0),
+                &mut parts,
+            );
+            // 현관
+            put(
+                "house_door",
+                on_wall(Vec3::new(door_x, 0.0, s * d / 2.0), face_yaw(s)),
+                &mut parts,
+            );
+            for dx in [-1.0f32, 1.0] {
+                put(
+                    "wall_lamp",
+                    on_wall(Vec3::new(door_x + dx, 2.05, s * d / 2.0), face_yaw(s)),
+                    &mut parts,
+                );
+            }
+            let y = 1.9;
+            if b.kind == BuildingKind::Shop {
+                // 문 양옆 큰 진열창 위에 차양
+                for side_x in [-1.0f32, 1.0] {
+                    let x = door_x + side_x * 2.95;
+                    if x.abs() + 1.75 > w / 2.0 {
+                        continue;
+                    }
+                    let front = on_wall(Vec3::new(x, 1.5, s * d / 2.0), face_yaw(s));
+                    put("shop_window", front, &mut parts);
+                    let top = on_wall(Vec3::new(x, 2.75, s * d / 2.0), face_yaw(s));
+                    put("awning", top, &mut parts);
+                }
+            }
+            // 앞뒤 창문: 문 쪽은 문을 비켜서
+            let columns = ((w - 1.5) / 2.1).floor().max(1.0) as i32;
+            for c in 0..columns {
+                let x = -w / 2.0 + 0.75 + (c as f32 + 0.5) * (w - 1.5) / columns as f32;
+                for side in [-1.0f32, 1.0] {
+                    if side == s {
+                        let clear = if b.kind == BuildingKind::Shop {
+                            4.0
+                        } else {
+                            1.9
+                        };
+                        if (x - door_x).abs() < clear {
+                            continue;
+                        }
+                    }
+                    let at = on_wall(Vec3::new(x, y, side * d / 2.0), face_yaw(side));
+                    put("house_window", at, &mut parts);
+                    if side == s {
+                        let under = on_wall(Vec3::new(x, y - 0.95, side * d / 2.0), face_yaw(side));
+                        put("flower_box", under, &mut parts);
+                    }
+                }
+            }
+            // 옆벽 창문 하나씩
+            for side_x in [-1.0f32, 1.0] {
+                let at = on_wall(
+                    Vec3::new(side_x * w / 2.0, y, 0.0),
+                    side_x * std::f32::consts::FRAC_PI_2,
+                );
+                put("house_window", at, &mut parts);
+            }
+        }
+    }
+    if b.interior.is_some() {
+        // 들어갈 수 있는 문 앞에는 매트
+        parts.push(part(
+            meshes.quad,
+            Vec3::new(door_x, 0.05, s * (d / 2.0 + 1.1)),
+            Vec3::new(2.0, 1.0, 1.0),
+            MAT,
+            false,
+        ));
+    }
+    parts
+}
+
 fn building_parts(b: &Building, meshes: &Meshes) -> Vec<Part> {
     let (w, d, h) = (b.footprint.width(), b.footprint.depth(), b.height);
     let wall = WALLS[b.color as usize % WALLS.len()];

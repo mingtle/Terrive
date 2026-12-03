@@ -18,6 +18,7 @@ const STREET_LAMP: &[u8] = include_bytes!("../../../assets/models/street_lamp.gl
 const FISH_STALL: &[u8] = include_bytes!("../../../assets/models/fish_stall.glb");
 const SEED_STALL: &[u8] = include_bytes!("../../../assets/models/seed_stall.glb");
 const CHARACTER: &[u8] = include_bytes!("../../../assets/models/character.glb");
+const BUILDING_KIT: &[u8] = include_bytes!("../../../assets/models/building_kit.glb");
 
 /// 가구 모델: 종류, 파일, 만든 크기 (가로, 세로). props.py와 같은 크기여야 한다.
 const FURNITURE: [(FurnitureKind, &str, &[u8], f32, f32); 11] = [
@@ -132,6 +133,53 @@ pub enum Tint {
     Outfit,
     Pants,
     Hat,
+    /// 건물 벽 색
+    Wall,
+    /// 건물 지붕 색
+    Roof,
+}
+
+/// 칠하는 방식이 붙은 조각
+type TintedPart = (Part, Option<Tint>);
+
+/// 건물 부품 모음: 부품 이름마다 조각들 (게임이 벽에 붙여 조립한다)
+#[derive(Debug, Clone, Default)]
+pub struct Kit {
+    pieces: Vec<(String, Vec<TintedPart>)>,
+}
+
+/// 건물 부품을 칠할 색
+#[derive(Debug, Clone, Copy)]
+pub struct KitColors {
+    pub wall: Rgb,
+    pub roof: Rgb,
+    /// 덧창·처마·차양 색
+    pub accent: Rgb,
+}
+
+impl Kit {
+    /// 부품 하나를 `at` 자리에 놓은 조각들
+    pub fn place(&self, name: &str, at: Mat4, colors: KitColors, out: &mut Vec<Part>) -> bool {
+        let Some((_, parts)) = self.pieces.iter().find(|(n, _)| n == name) else {
+            return false;
+        };
+        for (part, tint) in parts {
+            let mut p = *part;
+            p.local = at * p.local;
+            p.color = match tint {
+                Some(Tint::Wall) => colors.wall,
+                Some(Tint::Roof) => colors.roof,
+                Some(_) => colors.accent,
+                None => p.color,
+            };
+            out.push(p);
+        }
+        true
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.pieces.iter().any(|(n, _)| n == name)
+    }
 }
 
 /// 뼈대가 있는 캐릭터 모델: 부위마다 붙은 뼈와 칠하는 방식
@@ -144,6 +192,7 @@ pub struct CharacterRig {
 #[derive(Default, Clone)]
 pub struct Models {
     pub character: Option<CharacterRig>,
+    pub building_kit: Kit,
     pub street_lamp: Asset,
     pub fish_stall: Asset,
     pub seed_stall: Asset,
@@ -154,6 +203,7 @@ impl Models {
     pub fn upload(renderer: &mut Renderer) -> Self {
         Self {
             character: rig(renderer, "character", CHARACTER),
+            building_kit: kit(renderer, "building_kit", BUILDING_KIT),
             street_lamp: asset(renderer, "street_lamp", STREET_LAMP),
             fish_stall: asset(renderer, "fish_stall", FISH_STALL),
             seed_stall: asset(renderer, "seed_stall", SEED_STALL),
@@ -197,7 +247,9 @@ struct Look {
     bone: Option<Bone>,
 }
 
-fn look_of(name: &str, color: Rgb) -> Look {
+fn look_of(full: &str, color: Rgb) -> Look {
+    // 성질은 "부품__설명"의 설명에서 읽는다 (부품 이름이 성질을 바꾸지 않게)
+    let name = full.split_once("__").map_or(full, |(_, desc)| desc);
     Look {
         color,
         outline: !name.contains("noline"),
@@ -216,12 +268,16 @@ fn look_of(name: &str, color: Rgb) -> Look {
             Some(Tint::Pants)
         } else if name.contains("tint_hat") {
             Some(Tint::Hat)
+        } else if name.contains("tint_wall") {
+            Some(Tint::Wall)
+        } else if name.contains("tint_roof") {
+            Some(Tint::Roof)
         } else if name.contains("tint") {
             Some(Tint::Any)
         } else {
             None
         },
-        bone: Bone::from_name(name),
+        bone: Bone::from_name(full),
         surface: if name.contains("leaves") || name.contains("sway") {
             Surface::Foliage
         } else if name.contains("awning") || name.contains("scallop") || name.contains("cloth") {
@@ -279,6 +335,52 @@ fn rig(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Option<CharacterRi
         ));
     }
     (!rig.parts.is_empty()).then_some(rig)
+}
+
+/// 건물 부품 모음: 조각을 부품 이름("부품__설명"의 앞)별로 나눠 합친다
+fn kit(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Kit {
+    let model = match load_glb(bytes) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("[models] {label} 모델을 읽지 못함 (기본 도형으로 그림): {e}");
+            return Kit::default();
+        }
+    };
+    let mut kit = Kit::default();
+    for (name, parts) in split_pieces(model) {
+        let parts = merge(parts)
+            .into_iter()
+            .map(|(look, mesh)| {
+                (
+                    Part {
+                        mesh: renderer.upload_mesh(&mesh),
+                        local: Mat4::IDENTITY,
+                        color: look.color,
+                        outline: look.outline,
+                        night: look.night,
+                        surface: look.surface,
+                    },
+                    look.tint,
+                )
+            })
+            .collect();
+        kit.pieces.push((name, parts));
+    }
+    kit
+}
+
+fn split_pieces(
+    model: Vec<terrive_render::ModelPart>,
+) -> Vec<(String, Vec<terrive_render::ModelPart>)> {
+    let mut pieces: Vec<(String, Vec<terrive_render::ModelPart>)> = Vec::new();
+    for p in model {
+        let name = p.name.split("__").next().unwrap_or("").to_string();
+        match pieces.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, list)) => list.push(p),
+            None => pieces.push((name, vec![p])),
+        }
+    }
+    pieces
 }
 
 fn asset(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Asset {
@@ -344,6 +446,26 @@ mod tests {
         assert!(lamp.iter().any(|(l, _)| l.night == NightLight::Lamp));
         let rug = merge(load_glb(FURNITURE[6].2).unwrap());
         assert!(rug.iter().all(|(l, _)| !l.outline));
+    }
+
+    /// 건물 부품: 조립에 쓰는 부품이 다 있고, 창문 틀은 밤에 켜지지 않는다 (유리만 켜짐)
+    #[test]
+    fn building_kit_has_pieces() {
+        let pieces = split_pieces(load_glb(BUILDING_KIT).unwrap());
+        for name in crate::scenery::KIT_PIECES {
+            assert!(pieces.iter().any(|(n, _)| n == name), "{name}");
+        }
+        let (_, window) = pieces.iter().find(|(n, _)| n == "house_window").unwrap();
+        let groups = merge(window.clone());
+        let lit = groups
+            .iter()
+            .filter(|(l, _)| l.night == NightLight::Window)
+            .count();
+        assert_eq!(lit, 1);
+        let (_, roof) = pieces.iter().find(|(n, _)| n == "gable_roof").unwrap();
+        let groups = merge(roof.clone());
+        assert!(groups.iter().any(|(l, _)| l.tint == Some(Tint::Wall)));
+        assert!(groups.iter().any(|(l, _)| l.tint == Some(Tint::Roof)));
     }
 
     /// 캐릭터 부위는 모두 뼈에 붙어 있고, 뼈 11개가 다 쓰이며, 피부·옷·바지·모자를 칠할 수 있다

@@ -19,6 +19,11 @@ const FISH_STALL: &[u8] = include_bytes!("../../../assets/models/fish_stall.glb"
 const SEED_STALL: &[u8] = include_bytes!("../../../assets/models/seed_stall.glb");
 const CHARACTER: &[u8] = include_bytes!("../../../assets/models/character.glb");
 const BUILDING_KIT: &[u8] = include_bytes!("../../../assets/models/building_kit.glb");
+const GRASS_TUFT: &[u8] = include_bytes!("../../../assets/models/grass_tuft.glb");
+const BUSH: &[u8] = include_bytes!("../../../assets/models/bush.glb");
+const BUSH_FLOWERS: &[u8] = include_bytes!("../../../assets/models/bush_flowers.glb");
+const FENCE: &[u8] = include_bytes!("../../../assets/models/fence.glb");
+const STEPPING_STONE: &[u8] = include_bytes!("../../../assets/models/stepping_stone.glb");
 
 /// 가구 모델: 종류, 파일, 만든 크기 (가로, 세로). props.py와 같은 크기여야 한다.
 const FURNITURE: [(FurnitureKind, &str, &[u8], f32, f32); 11] = [
@@ -193,6 +198,11 @@ pub struct CharacterRig {
 pub struct Models {
     pub character: Option<CharacterRig>,
     pub building_kit: Kit,
+    pub grass_tuft: Asset,
+    pub bush: Asset,
+    pub bush_flowers: Asset,
+    pub fence: Asset,
+    pub stepping_stone: Asset,
     pub street_lamp: Asset,
     pub fish_stall: Asset,
     pub seed_stall: Asset,
@@ -204,6 +214,11 @@ impl Models {
         Self {
             character: rig(renderer, "character", CHARACTER),
             building_kit: kit(renderer, "building_kit", BUILDING_KIT),
+            grass_tuft: asset(renderer, "grass_tuft", GRASS_TUFT),
+            bush: asset(renderer, "bush", BUSH),
+            bush_flowers: asset(renderer, "bush_flowers", BUSH_FLOWERS),
+            fence: asset(renderer, "fence", FENCE),
+            stepping_stone: asset(renderer, "stepping_stone", STEPPING_STONE),
             street_lamp: asset(renderer, "street_lamp", STREET_LAMP),
             fish_stall: asset(renderer, "fish_stall", FISH_STALL),
             seed_stall: asset(renderer, "seed_stall", SEED_STALL),
@@ -420,6 +435,11 @@ mod tests {
             ("street_lamp", STREET_LAMP),
             ("fish_stall", FISH_STALL),
             ("seed_stall", SEED_STALL),
+            ("grass_tuft", GRASS_TUFT),
+            ("bush", BUSH),
+            ("bush_flowers", BUSH_FLOWERS),
+            ("fence", FENCE),
+            ("stepping_stone", STEPPING_STONE),
         ];
         // 캐릭터는 뼈마다 따로 묶이므로 재질 수 제한 검사 대신 뼈 검사를 한다
         all.extend(FURNITURE.iter().map(|&(_, l, b, _, _)| (l, b)));

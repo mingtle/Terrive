@@ -30,7 +30,7 @@ struct VIn {
     @location(5) m2: vec4<f32>,
     @location(6) m3: vec4<f32>,
     @location(7) color: vec4<f32>,
-    @location(8) surface: vec4<f32>,   // x: 바람에 흔들림, y: 물
+    @location(8) surface: vec4<f32>,   // x: 바람에 흔들림, y: 물, z: 돌길
 };
 
 struct VOut {
@@ -41,6 +41,7 @@ struct VOut {
     /// 스스로 빛나는 정도
     @location(3) glow: f32,
     @location(4) water: f32,
+    @location(5) paving: f32,
 };
 
 fn apply_fog(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
@@ -144,6 +145,7 @@ fn vs_main(v: VIn) -> VOut {
     o.color = v.color.rgb;
     o.glow = v.color.a;
     o.water = v.surface.y;
+    o.paving = v.surface.z;
     return o;
 }
 
@@ -190,6 +192,29 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
         base *= 0.86 + big * 0.26 + small * 0.06;
         base = mix(base, base * vec3<f32>(1.12, 1.05, 0.7), smoothstep(0.55, 0.75, big) * 0.5);
     }
+    // 돌길: 줄마다 반 칸씩 엇갈린 돌, 돌마다 조금 다른 색, 어두운 줄눈과 밝은 모서리
+    if (i.paving > 0.0) {
+        let size = vec2<f32>(0.9, 0.6);
+        var q = i.world.xz / size;
+        let row = floor(q.y);
+        q.x += fract(row * 0.5) * 1.0;
+        let cell = floor(q);
+        let f = fract(q) - 0.5;
+        // 돌 가장자리까지 거리 (미터)
+        let edge = min((0.5 - abs(f.x)) * size.x, (0.5 - abs(f.y)) * size.y);
+        let px = length(fwidth(i.world.xz));
+        let grout = 1.0 - smoothstep(0.008, 0.026 + px, edge);
+        let tone = hash2(cell + vec2<f32>(17.0, 3.0));
+        let warm = hash2(cell * 1.7 + vec2<f32>(5.0, 11.0));
+        var stone = base * (0.9 + tone * 0.16);
+        stone = mix(stone, stone * vec3<f32>(1.05, 1.0, 0.9), warm * 0.5);
+        // 돌 윗면 가장자리가 해 쪽으로 살짝 밝다 (둥글게 깎인 느낌)
+        let bevel = smoothstep(0.04, 0.09, edge) * (1.0 - smoothstep(0.09, 0.16, edge));
+        stone *= 1.0 + bevel * 0.05;
+        // 멀리서는 무늬가 반짝이지 않게 줄인다
+        let near = 1.0 - smoothstep(0.05, 0.14, px);
+        base = mix(base, mix(stone, base * 0.8, grout), i.paving * near);
+    }
     var c = base * light;
 
     // 부드러운 하이라이트
@@ -229,6 +254,7 @@ fn vs_outline(v: VIn) -> VOut {
     o.color = v.color.rgb;
     o.glow = v.color.a;
     o.water = 0.0;
+    o.paving = 0.0;
     return o;
 }
 

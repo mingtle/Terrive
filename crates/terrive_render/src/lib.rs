@@ -48,16 +48,19 @@ pub enum Surface {
     Cloth,
     /// 물: 잔물결과 반짝임
     Water,
+    /// 돌을 깐 길: 엇갈린 돌 무늬와 줄눈
+    Paving,
 }
 
 impl Surface {
-    /// 셰이더에 넘기는 값: (흔들림 세기, 물)
-    fn params(self) -> [f32; 2] {
+    /// 셰이더에 넘기는 값: (흔들림 세기, 물, 돌길)
+    fn params(self) -> [f32; 3] {
         match self {
-            Surface::Solid => [0.0, 0.0],
-            Surface::Foliage => [1.0, 0.0],
-            Surface::Cloth => [0.35, 0.0],
-            Surface::Water => [0.0, 1.0],
+            Surface::Solid => [0.0, 0.0, 0.0],
+            Surface::Foliage => [1.0, 0.0, 0.0],
+            Surface::Cloth => [0.35, 0.0, 0.0],
+            Surface::Water => [0.0, 1.0, 0.0],
+            Surface::Paving => [0.0, 0.0, 1.0],
         }
     }
 }
@@ -1110,8 +1113,8 @@ impl Renderer {
         for d in self.order.iter().map(|&i| &draws[i as usize]) {
             data.extend_from_slice(&d.transform.to_flat());
             data.extend_from_slice(&[d.color[0], d.color[1], d.color[2], d.glow]);
-            let [sway, water] = d.surface.params();
-            data.extend_from_slice(&[sway, water, 0.0, 0.0]);
+            let [sway, water, paving] = d.surface.params();
+            data.extend_from_slice(&[sway, water, paving, 0.0]);
         }
         if !data.is_empty() {
             self.queue

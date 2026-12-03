@@ -227,6 +227,7 @@ mod tests {
         Arc::new(WorldMap {
             zones,
             props: Vec::new(),
+            fences: Vec::new(),
             buildings: Vec::new(),
             roads: Vec::new(),
             furniture: Vec::new(),

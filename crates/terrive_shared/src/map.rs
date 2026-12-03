@@ -168,7 +168,76 @@ pub struct Building {
     pub sign: Option<&'static str>,
 }
 
+/// 울타리 한 줄: 땅 위의 두 끝점 (동서 또는 남북으로 곧게)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fence {
+    pub from: Vec3,
+    pub to: Vec3,
+}
+
+/// 울타리 충돌 두께
+pub const FENCE_THICKNESS: f32 = 0.25;
+/// 뒷마당 깊이 (집 뒷벽에서)
+pub const YARD_DEPTH: f32 = 3.5;
+
+impl Fence {
+    pub fn collider(&self) -> Rect {
+        let h = FENCE_THICKNESS / 2.0;
+        Rect::new(
+            self.from.x.min(self.to.x) - h,
+            self.from.z.min(self.to.z) - h,
+            self.from.x.max(self.to.x) + h,
+            self.from.z.max(self.to.z) + h,
+        )
+    }
+
+    pub fn length(&self) -> f32 {
+        horizontal_distance(self.from, self.to)
+    }
+}
+
 impl Building {
+    /// 뒷마당 땅 (집만)
+    pub fn yard(&self) -> Option<Rect> {
+        if self.kind != BuildingKind::House {
+            return None;
+        }
+        let f = self.footprint;
+        let (x0, x1) = (f.min_x + 0.3, f.max_x - 0.3);
+        Some(if self.door_side > 0.0 {
+            Rect::new(x0, f.min_z - YARD_DEPTH, x1, f.min_z)
+        } else {
+            Rect::new(x0, f.max_z, x1, f.max_z + YARD_DEPTH)
+        })
+    }
+
+    /// 뒷마당을 두르는 울타리 세 줄 (옆 둘, 뒤 하나)
+    pub fn yard_fences(&self) -> Vec<Fence> {
+        let Some(y) = self.yard() else {
+            return Vec::new();
+        };
+        let (wall, back) = if self.door_side > 0.0 {
+            (y.max_z, y.min_z)
+        } else {
+            (y.min_z, y.max_z)
+        };
+        let p = |x: f32, z: f32| Vec3::new(x, 0.0, z);
+        vec![
+            Fence {
+                from: p(y.min_x, wall),
+                to: p(y.min_x, back),
+            },
+            Fence {
+                from: p(y.min_x, back),
+                to: p(y.max_x, back),
+            },
+            Fence {
+                from: p(y.max_x, back),
+                to: p(y.max_x, wall),
+            },
+        ]
+    }
+
     /// 문이 있는 벽의 z
     pub fn door_z(&self) -> f32 {
         if self.door_side > 0.0 {
@@ -303,6 +372,8 @@ pub const SEAT_HEIGHT: f32 = 0.45;
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorldMap {
     pub zones: Vec<ZoneDef>,
+    /// 집 뒷마당 울타리 (지나갈 수 없다)
+    pub fences: Vec<Fence>,
     pub props: Vec<Prop>,
     pub buildings: Vec<Building>,
     pub roads: Vec<Rect>,
@@ -569,6 +640,7 @@ impl WorldMap {
         let keep_out: Vec<Rect> = buildings
             .iter()
             .map(|b| b.footprint.grow(3.0))
+            .chain(buildings.iter().filter_map(|b| Some(b.yard()?.grow(1.5))))
             .chain(roads.iter().map(|r| r.grow(1.5)))
             .chain([
                 Rect::new(
@@ -602,6 +674,8 @@ impl WorldMap {
             .filter_map(|p| Some((p.position, p.collider_radius()?)))
             .collect();
         outdoor.boxes = buildings.iter().map(|b| b.footprint).collect();
+        let fences: Vec<Fence> = buildings.iter().flat_map(|b| b.yard_fences()).collect();
+        outdoor.boxes.extend(fences.iter().map(|f| f.collider()));
         // 연못과 매점 가판대에는 들어갈 수 없다
         outdoor.circles.push((pond, crate::play::POND_RADIUS));
         outdoor
@@ -666,6 +740,7 @@ impl WorldMap {
             .extend((0..crate::garden::PLOTS).map(crate::garden::planter_box));
         Self {
             zones: vec![outdoor, office, home],
+            fences,
             props,
             buildings,
             roads,
@@ -868,5 +943,47 @@ mod tests {
         for b in &outdoor.boxes {
             assert!(!b.grow(1.0).contains(0.0, 0.0));
         }
+    }
+
+    /// 집 뒷마당 울타리: 집마다 세 줄, 길·문·가로등·경주 깃발·다른 건물을 막지 않는다
+    #[test]
+    fn yard_fences_stay_out_of_the_way() {
+        let map = WorldMap::build();
+        let houses = map
+            .buildings
+            .iter()
+            .filter(|b| b.kind == BuildingKind::House)
+            .count();
+        assert_eq!(map.fences.len(), houses * 3);
+        let zone = map.zone(OUTDOOR).unwrap();
+        for f in &map.fences {
+            let c = f.collider();
+            assert!(f.length() > 2.0);
+            for r in &map.roads {
+                assert!(!overlaps(c, r.grow(1.0)), "길을 막음: {f:?}");
+            }
+            for d in &zone.doors {
+                assert!(!overlaps(c, d.trigger.grow(2.0)), "문을 막음: {f:?}");
+            }
+            for p in STREET_LAMPS
+                .iter()
+                .chain(crate::race::CHECKPOINTS.iter())
+                .chain([&crate::race::START])
+            {
+                assert!(!c.grow(2.0).contains(p.x, p.z), "{p:?}");
+            }
+            for p in &map.props {
+                if let Some(r) = p.collider_radius() {
+                    assert!(!c.grow(r + 0.6).contains(p.position.x, p.position.z));
+                }
+            }
+        }
+        for e in &map.house_entrances {
+            assert!(!zone.boxes.iter().any(|b| b.contains(e.x, e.z)));
+        }
+    }
+
+    fn overlaps(a: Rect, b: Rect) -> bool {
+        a.min_x < b.max_x && b.min_x < a.max_x && a.min_z < b.max_z && b.min_z < a.max_z
     }
 }

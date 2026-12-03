@@ -495,13 +495,16 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
             world,
             OUTDOOR,
             Transform::at(r.center()),
-            vec![part(
-                meshes.quad,
-                Vec3::Y * y,
-                Vec3::new(r.width(), 1.0, r.depth()),
-                ROAD,
-                false,
-            )],
+            vec![
+                part(
+                    meshes.quad,
+                    Vec3::Y * y,
+                    Vec3::new(r.width(), 1.0, r.depth()),
+                    ROAD,
+                    false,
+                )
+                .surface(terrive_render::Surface::Paving),
+            ],
         );
     }
     for prop in &map.props {
@@ -526,6 +529,7 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
         Transform::at(POND_CENTER),
         pond_parts(meshes),
     );
+    crate::nature::spawn_all(world, map);
     spawn_model(world, OUTDOOR, Transform::at(FISHING_STALL), fish_stall);
     spawn_model(world, OUTDOOR, Transform::at(SEED_STALL), seed_stall);
     spawn_model(

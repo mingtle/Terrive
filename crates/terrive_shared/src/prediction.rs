@@ -129,6 +129,7 @@ mod tests {
         WorldMap {
             zones: vec![zone],
             props: Vec::new(),
+            fences: Vec::new(),
             buildings: Vec::new(),
             roads: Vec::new(),
             furniture: Vec::new(),

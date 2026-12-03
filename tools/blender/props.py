@@ -668,11 +668,12 @@ def house_door(m):
                              (0, 2.3, 1.38, 0.14)):
         gbox("house_door__frame", (cx, cy, 0.07), (sx, sy, 0.14), m["trim"], bevel=0.02)
     gbox("house_door__step", (0, 0.07, 0.35), (1.6, 0.14, 0.6), m["stone"], bevel=0.03)
-    # 처마: 두 장의 기운 판과 받침
-    for side in (-1, 1):
-        bx = box("house_door__canopy_tint", (0.8, 0.75, 0.07), g(side * 0.35, 2.7, 0.38))
-        bx.rotation_euler = (0, math.radians(28 * side), 0)
-        finish(bx, m["shutter_tint"], bevel=0.015)
+    # 처마: 앞으로 살짝 기운 판 하나와 받침
+    tilt = math.radians(18)
+    bx = box("house_door__canopy_tint", (1.7, 0.85, 0.08),
+             g(0, 2.74 - math.sin(tilt) * 0.425, math.cos(tilt) * 0.425))
+    bx.rotation_euler = (tilt, 0, 0)
+    finish(bx, m["shutter_tint"], bevel=0.02)
     for x in (-0.72, 0.72):
         gbox("house_door__bracket", (x, 2.45, 0.32), (0.08, 0.3, 0.6), m["trim"], bevel=0.015)
 
@@ -808,8 +809,119 @@ def building_kit():
     return "building_kit.glb"
 
 
+# ---------------------------------------------------------------- 자연
+GRASS_BLADE = (0.42, 0.72, 0.28)
+GRASS_TIP = (0.62, 0.84, 0.36)
+
+
+def blade(name, x, z, height, lean, yaw, mat, width=0.05):
+    """풀잎 하나: 아래가 넓고 끝이 뾰족한 납작한 잎"""
+    bm = bmesh.new()
+    half = width / 2
+    pts = [(-half, 0.0), (half, 0.0), (half * 0.6, height * 0.55), (0.0, height)]
+    pts.insert(3, (-half * 0.6, height * 0.55))
+    # 앞면만 있는 판이면 뒤에서 안 보이므로 두께를 조금 준다
+    front = [bm.verts.new((px, -0.004, py)) for px, py in [pts[0], pts[1], pts[2], pts[4], pts[3]]]
+    back = [bm.verts.new((px, 0.004, py)) for px, py in [pts[0], pts[1], pts[2], pts[4], pts[3]]]
+    bm.faces.new(front)
+    bm.faces.new(back[::-1])
+    n = len(front)
+    for i in range(n):
+        j = (i + 1) % n
+        bm.faces.new((front[i], front[j], back[j], back[i]))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+    obj.location = g(x, 0.0, z)
+    obj.rotation_euler = (lean, 0, yaw)
+    finish(obj, mat, smooth_angle=1)
+    return obj
+
+
+def grass_tuft():
+    """풀 한 포기: 기울어진 풀잎 여러 장 (바람에 흔들림, 외곽선 없음)"""
+    clear()
+    m = mats(blade=GRASS_BLADE, tip=GRASS_TIP)
+    import random
+    rnd = random.Random(7)
+    for i in range(14):
+        a = i / 14 * math.tau * 2 + rnd.uniform(-0.3, 0.3)
+        r = rnd.uniform(0.0, 0.1)
+        mat = m["tip"] if i % 3 == 0 else m["blade"]
+        blade("grass_tuft__leaves_noline", math.cos(a) * r, math.sin(a) * r,
+              rnd.uniform(0.22, 0.4), rnd.uniform(0.15, 0.5), a + math.pi / 2, mat,
+              width=rnd.uniform(0.05, 0.075))
+    return "grass_tuft.glb"
+
+
+def bush(flowers):
+    """둥근 덤불: 잎 덩어리 여러 개 (꽃 덤불은 작은 꽃이 박혀 있음)"""
+    clear()
+    m = mats(leaf=(0.30, 0.58, 0.26), leaf_light=(0.40, 0.68, 0.30), flower=(1.0, 0.55, 0.65),
+             flower2=(1.0, 0.92, 0.95), center=(1.0, 0.85, 0.3))
+    blobs = [(0.0, 0.42, 0.0, 0.46), (0.38, 0.32, 0.08, 0.34), (-0.36, 0.3, -0.05, 0.36),
+             (0.1, 0.3, 0.32, 0.3), (-0.12, 0.62, -0.1, 0.3)]
+    for i, (x, y, z, r) in enumerate(blobs):
+        mat = m["leaf_light"] if i % 2 else m["leaf"]
+        gball("bush__leaves", (x, y, z), r, mat, scale=(1.0, 0.85, 1.0), segments=14, rings=10)
+    if flowers:
+        import random
+        rnd = random.Random(3)
+        for i in range(14):
+            bx, by, bz, br = blobs[i % len(blobs)]
+            th = rnd.uniform(0, math.tau)
+            ph = rnd.uniform(0.1, 1.2)
+            px = bx + br * math.cos(th) * math.sin(ph)
+            pz = bz + br * math.sin(th) * math.sin(ph)
+            py = by + br * 0.85 * math.cos(ph)
+            mat = m["flower"] if i % 3 else m["flower2"]
+            gball("bush__leaves_flower_noline", (px, py, pz), 0.06, mat, segments=8, rings=6)
+    return "bush_flowers.glb" if flowers else "bush.glb"
+
+
+def bush_plain():
+    return bush(False)
+
+
+def bush_flowers():
+    return bush(True)
+
+
+def fence():
+    """나무 울타리 한 칸 (길이 2, x 방향, 가운데 원점): 뾰족한 말뚝과 가로대 두 줄"""
+    clear()
+    m = mats(paint=(0.97, 0.95, 0.9), post=(0.9, 0.86, 0.78))
+    for i in range(7):
+        x = -0.86 + i * (1.72 / 6)
+        gbox("fence__picket", (x, 0.38, 0.0), (0.1, 0.76, 0.04), m["paint"], bevel=0.01)
+        tip = cylinder("fence__picket", 0.072, 0.1, 0.0, verts=4, top_radius=0.0)
+        tip.location = g(x, 0.76, 0.0)
+        tip.rotation_euler = (0, 0, math.pi / 4)
+        tip.scale = (1.0, 0.4, 1.0)
+        finish(tip, m["paint"])
+    for y in (0.25, 0.58):
+        gbox("fence__rail", (0, y, -0.04), (2.0, 0.07, 0.04), m["paint"], bevel=0.01)
+    for x in (-1.0, 1.0):
+        gbox("fence__post", (x, 0.45, -0.01), (0.12, 0.9, 0.12), m["post"], bevel=0.015)
+        gbox("fence__post", (x, 0.92, -0.01), (0.15, 0.04, 0.15), m["post"], bevel=0.01)
+    return "fence.glb"
+
+
+def stepping_stone():
+    """디딤돌: 납작하고 둥근 돌"""
+    clear()
+    m = mats(stone=(0.58, 0.56, 0.52))
+    gball("stepping_stone__stone", (0, 0.0, 0), 0.32, m["stone"], scale=(1.0, 0.12, 0.75),
+          segments=10, rings=6)
+    return "stepping_stone.glb"
+
+
 MODELS = (street_lamp, desk, chair, meeting_table, counter, sofa, table, rug, lamp, bookshelf,
-          bed, plant, fish_stall, seed_stall, character, building_kit)
+          bed, plant, fish_stall, seed_stall, character, building_kit, grass_tuft,
+          bush_plain, bush_flowers, fence, stepping_stone)
 
 
 def main():

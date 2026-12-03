@@ -11,6 +11,7 @@ mod identity;
 mod input;
 mod local;
 mod models;
+mod nature;
 mod net;
 mod perf;
 mod play;

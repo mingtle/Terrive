@@ -4,11 +4,11 @@
 
 use std::collections::HashMap;
 
-use ab_glyph::{Font, FontRef, ScaleFont};
+use ab_glyph::{Font, FontRef, ScaleFont, VariableFont};
 
-/// 아틀라스에 그려 두는 글자 크기 (px). 화면에서는 이것을 줄이거나 늘려 쓴다.
-pub(crate) const RASTER_PX: f32 = 40.0;
 pub(crate) const ATLAS_SIZE: u32 = 2048;
+/// 가변 글꼴 굵기 (100 가늘게 ~ 900 굵게). 작은 화면 글씨가 잘 읽히도록 조금 굵게.
+const WEIGHT: f32 = 600.0;
 /// 글자 사이 여백 (번짐 방지)
 const PAD: u32 = 2;
 
@@ -16,10 +16,10 @@ const PAD: u32 = 2;
 pub(crate) struct Glyph {
     /// 아틀라스 안 위치 (0~1)
     pub uv: [f32; 4],
-    /// 그림 크기 (RASTER_PX 기준 px)
+    /// 그림 크기 (px)
     pub width: f32,
     pub height: f32,
-    /// 기준선 위 펜 위치에서 그림 왼쪽 위까지 (RASTER_PX 기준 px)
+    /// 기준선 위 펜 위치에서 그림 왼쪽 위까지 (px)
     pub left: f32,
     pub top: f32,
     pub advance: f32,
@@ -29,20 +29,18 @@ pub(crate) struct GlyphCache {
     font: FontRef<'static>,
     pub pixels: Vec<u8>,
     pub dirty: bool,
-    glyphs: HashMap<char, Option<Glyph>>,
+    /// (글자, 크기 px)마다 따로 그려 둔다: 줄여 쓰면 흐려지므로 쓰는 크기 그대로 그린다
+    glyphs: HashMap<(char, u16), Option<Glyph>>,
     cursor_x: u32,
     cursor_y: u32,
     row_height: u32,
-    pub ascent: f32,
-    pub line_height: f32,
 }
 
 impl GlyphCache {
     pub fn new(font_data: &'static [u8]) -> Result<Self, String> {
-        let font = FontRef::try_from_slice(font_data).map_err(|e| e.to_string())?;
-        let scaled = font.as_scaled(RASTER_PX);
-        let ascent = scaled.ascent();
-        let line_height = scaled.ascent() - scaled.descent() + scaled.line_gap();
+        let mut font = FontRef::try_from_slice(font_data).map_err(|e| e.to_string())?;
+        // 가변 글꼴이 아니면 아무 일도 하지 않는다
+        font.set_variation(b"wght", WEIGHT);
         Ok(Self {
             font,
             pixels: vec![0; (ATLAS_SIZE * ATLAS_SIZE) as usize],
@@ -51,22 +49,29 @@ impl GlyphCache {
             cursor_x: PAD,
             cursor_y: PAD,
             row_height: 0,
-            ascent,
-            line_height,
         })
     }
 
-    /// 글자 정보. 처음 보는 글자면 아틀라스에 그려 넣는다. 그릴 모양이 없으면(공백 등) uv 없는 글자.
-    pub fn glyph(&mut self, c: char) -> Glyph {
-        if let Some(g) = self.glyphs.get(&c) {
-            return g.unwrap_or_else(|| self.blank(c));
-        }
-        let g = self.rasterize(c);
-        self.glyphs.insert(c, g);
-        g.unwrap_or_else(|| self.blank(c))
+    /// (기준선까지 높이, 줄 높이) px
+    pub fn metrics(&self, px: u16) -> (f32, f32) {
+        let scaled = self.font.as_scaled(px as f32);
+        (
+            scaled.ascent(),
+            scaled.ascent() - scaled.descent() + scaled.line_gap(),
+        )
     }
 
-    fn blank(&self, c: char) -> Glyph {
+    /// 글자 정보. 처음 보는 글자면 아틀라스에 그려 넣는다. 그릴 모양이 없으면(공백 등) uv 없는 글자.
+    pub fn glyph(&mut self, c: char, px: u16) -> Glyph {
+        if let Some(g) = self.glyphs.get(&(c, px)) {
+            return g.unwrap_or_else(|| self.blank(c, px));
+        }
+        let g = self.rasterize(c, px);
+        self.glyphs.insert((c, px), g);
+        g.unwrap_or_else(|| self.blank(c, px))
+    }
+
+    fn blank(&self, c: char, px: u16) -> Glyph {
         let id = self.font.glyph_id(c);
         Glyph {
             uv: [0.0; 4],
@@ -74,15 +79,15 @@ impl GlyphCache {
             height: 0.0,
             left: 0.0,
             top: 0.0,
-            advance: self.font.as_scaled(RASTER_PX).h_advance(id),
+            advance: self.font.as_scaled(px as f32).h_advance(id),
         }
     }
 
-    fn rasterize(&mut self, c: char) -> Option<Glyph> {
-        let scaled = self.font.as_scaled(RASTER_PX);
+    fn rasterize(&mut self, c: char, px: u16) -> Option<Glyph> {
+        let scaled = self.font.as_scaled(px as f32);
         let id = self.font.glyph_id(c);
         let advance = scaled.h_advance(id);
-        let glyph = id.with_scale_and_position(RASTER_PX, ab_glyph::point(0.0, 0.0));
+        let glyph = id.with_scale_and_position(px as f32, ab_glyph::point(0.0, 0.0));
         let outlined = self.font.outline_glyph(glyph)?;
         let bounds = outlined.px_bounds();
         let (w, h) = (bounds.width().ceil() as u32, bounds.height().ceil() as u32);
@@ -134,7 +139,6 @@ pub(crate) struct Placed {
     pub glyph: Glyph,
     pub x: f32,
     pub y: f32,
-    pub scale: f32,
 }
 
 pub(crate) struct Layout {
@@ -150,9 +154,8 @@ pub(crate) fn layout(
     size: f32,
     max_width: Option<f32>,
 ) -> Layout {
-    let scale = size / RASTER_PX;
-    let line_h = cache.line_height * scale;
-    let ascent = cache.ascent * scale;
+    let px = size.round().clamp(4.0, 200.0) as u16;
+    let (ascent, line_h) = cache.metrics(px);
     let mut glyphs = Vec::new();
     let (mut x, mut line) = (0.0f32, 0usize);
     let mut width = 0.0f32;
@@ -162,8 +165,8 @@ pub(crate) fn layout(
             x = 0.0;
             continue;
         }
-        let g = cache.glyph(c);
-        let advance = g.advance * scale;
+        let g = cache.glyph(c, px);
+        let advance = g.advance;
         if let Some(max) = max_width
             && x > 0.0
             && x + advance > max
@@ -176,9 +179,8 @@ pub(crate) fn layout(
         }
         glyphs.push(Placed {
             glyph: g,
-            x: x + g.left * scale,
-            y: line as f32 * line_h + ascent + g.top * scale,
-            scale,
+            x: x + g.left,
+            y: line as f32 * line_h + ascent + g.top,
         });
         x += advance;
         width = width.max(x);

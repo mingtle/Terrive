@@ -115,5 +115,9 @@ pub fn local_simulation(world: &mut World, dt: f32) {
         world.insert(player, shown);
         world.insert(player, motion);
         world.insert(player, InZone(b.zone));
+        // 자세는 방금 예측한 틱에서 (틱이 없던 프레임은 그대로 둔다)
+        if ticks > 0 {
+            world.insert(player, b.motion.action.pose());
+        }
     });
 }

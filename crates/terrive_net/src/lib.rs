@@ -21,6 +21,8 @@ pub const MAX_PACKET: usize = 1200;
 
 /// 문자열 최대 길이 (바이트)
 pub const MAX_STRING: usize = 64;
+/// 긴 글(채팅 등) 최대 길이 (바이트)
+pub const MAX_TEXT: usize = 480;
 
 // ── 쓰기 ────────────────────────────────────────────────
 
@@ -87,6 +89,17 @@ impl Writer {
             end -= 1;
         }
         self.u8(end as u8);
+        self.buf.extend_from_slice(&s.as_bytes()[..end]);
+        self
+    }
+
+    /// 길이(u16) + UTF-8 바이트. 채팅처럼 긴 글용. 너무 길면 글자 경계에서 자른다.
+    pub fn text(&mut self, s: &str) -> &mut Self {
+        let mut end = s.len().min(MAX_TEXT);
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.u16(end as u16);
         self.buf.extend_from_slice(&s.as_bytes()[..end]);
         self
     }
@@ -175,6 +188,16 @@ impl<'a> Reader<'a> {
     pub fn string(&mut self) -> Option<String> {
         let len = self.u8()? as usize;
         if len > MAX_STRING {
+            return None;
+        }
+        let bytes = self.buf.get(self.pos..self.pos + len)?;
+        self.pos += len;
+        String::from_utf8(bytes.to_vec()).ok()
+    }
+
+    pub fn text(&mut self) -> Option<String> {
+        let len = self.u16()? as usize;
+        if len > MAX_TEXT {
             return None;
         }
         let bytes = self.buf.get(self.pos..self.pos + len)?;

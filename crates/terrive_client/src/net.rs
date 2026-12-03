@@ -11,14 +11,20 @@ use terrive_core::WorldClock;
 use terrive_core::ecs::{Entity, World};
 use terrive_net::{Conditions, Endpoint};
 use terrive_shared::PROTOCOL_VERSION;
-use terrive_shared::components::{InZone, Motion, Transform};
+use terrive_shared::components::{Action, InZone, Motion, Pose, Transform};
 use terrive_shared::interpolation::{Sample, ServerClock};
 use terrive_shared::prediction::{Body, Predictor};
 use terrive_shared::protocol::{
-    ClientMsg, EntityState, ServerMsg, Snapshot, TIMEOUT_SECS, TOKEN_LEN,
+    ClientMsg, EntityState, MAX_NAME_CHARS, MAX_WHOIS, ServerMsg, Snapshot, TIMEOUT_SECS,
+    TOKEN_LEN, clean_text,
 };
 
-use crate::components::{CharacterLook, Interpolated, LocalPlayer, Remote, WalkAnim};
+use crate::actions::{ActionState, SIT_CONFIRM_SECS};
+use crate::chat::ChatState;
+use crate::components::{
+    BUBBLE_SECS, CharacterLook, ChatBubble, DisplayName, Interpolated, LocalPlayer, Remote,
+    WalkAnim,
+};
 use crate::local::LocalSim;
 
 const HELLO_INTERVAL: f32 = 0.5;
@@ -26,6 +32,8 @@ const HELLO_INTERVAL: f32 = 0.5;
 const REMOTE_STALE_SECS: f32 = 1.0;
 /// 핑 계산용으로 기억하는 보낸 입력 수
 const SENT_HISTORY: usize = 240;
+/// 이름을 모르는 사람이 있으면 이 간격으로 물어본다
+const WHOIS_INTERVAL: f32 = 1.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum NetState {
@@ -51,6 +59,7 @@ pub struct NetClient {
     sent: VecDeque<(u32, Instant)>,
     ping_ms: Option<f32>,
     bye_sent: bool,
+    whois_timer: f32,
 }
 
 impl NetClient {
@@ -85,6 +94,7 @@ impl NetClient {
             sent: VecDeque::new(),
             ping_ms: None,
             bye_sent: false,
+            whois_timer: 0.0,
         })
     }
 
@@ -199,6 +209,34 @@ pub fn net_receive(world: &mut World, dt: f32) {
                     net.state = NetState::Rejected(reason);
                 }
                 ServerMsg::Snapshot(s) => apply_snapshot(world, net, &s),
+                ServerMsg::Chat { id, entity, text } => on_chat(world, net, id, entity, &text),
+                ServerMsg::Names { entries } => {
+                    for (id, name) in entries {
+                        if let Some(&e) = net.remotes.get(&id)
+                            && world.is_alive(e)
+                        {
+                            world.insert(e, DisplayName(clean_text(&name, MAX_NAME_CHARS)));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 이름을 모르는 사람이 보이면 물어본다
+        if matches!(net.state, NetState::Connected { .. }) {
+            net.whois_timer -= dt;
+            if net.whois_timer <= 0.0 {
+                net.whois_timer = WHOIS_INTERVAL;
+                let ids: Vec<u64> = net
+                    .remotes
+                    .iter()
+                    .filter(|(_, e)| world.is_alive(**e) && !world.has::<DisplayName>(**e))
+                    .map(|(id, _)| *id)
+                    .take(MAX_WHOIS)
+                    .collect();
+                if !ids.is_empty() {
+                    net.send(&ClientMsg::WhoIs { ids });
+                }
             }
         }
 
@@ -216,6 +254,32 @@ pub fn net_receive(world: &mut World, dt: f32) {
             }
         }
     });
+}
+
+fn on_chat(world: &mut World, net: &NetClient, id: u32, entity: u64, text: &str) {
+    if !world.resource_mut::<ChatState>().first_time(id) {
+        return;
+    }
+    let speaker = net
+        .remotes
+        .get(&entity)
+        .copied()
+        .filter(|e| world.is_alive(*e));
+    let name = speaker
+        .and_then(|e| world.get::<DisplayName>(e))
+        .map_or_else(|| "누군가".to_string(), |n| n.0.clone());
+    if let Some(e) = speaker {
+        world.insert(
+            e,
+            ChatBubble {
+                text: text.to_string(),
+                remaining: BUBBLE_SECS,
+            },
+        );
+    }
+    world
+        .resource_mut::<ChatState>()
+        .add_line(&name, text, false);
 }
 
 fn apply_snapshot(world: &mut World, net: &mut NetClient, s: &Snapshot) {
@@ -248,6 +312,7 @@ fn body_of(state: &EntityState) -> Body {
             vertical_speed: state.vertical_speed,
             ground_speed: state.ground_speed,
             on_ground: state.on_ground,
+            ..Default::default()
         },
         zone: state.zone,
     }
@@ -261,6 +326,15 @@ fn reconcile_local(world: &mut World, ack: u32, state: &EntityState) {
     }
     if let Some(sim) = world.try_resource_mut::<LocalSim>() {
         sim.reconcile(ack, body_of(state));
+    }
+    // 앉으려 했는데 서버가 앉혀 주지 않는다: 다른 사람이 먼저 앉았다
+    if let Some(actions) = world.try_resource_mut::<ActionState>()
+        && matches!(actions.current, Action::Sit(_))
+        && actions.elapsed > SIT_CONFIRM_SECS
+        && state.pose != Pose::Sit
+    {
+        actions.set(Action::None);
+        actions.notify("다른 사람이 앉아 있어요");
     }
 }
 
@@ -282,6 +356,7 @@ fn update_remote(world: &mut World, net: &mut NetClient, tick: u32, state: &Enti
         world.insert(e, motion);
         world.insert(e, InZone(state.zone));
         world.insert(e, CharacterLook::from_index(state.look));
+        world.insert(e, state.pose);
         return;
     }
     let mut interp = Interpolated::default();
@@ -295,6 +370,7 @@ fn update_remote(world: &mut World, net: &mut NetClient, tick: u32, state: &Enti
         Remote,
         InZone(state.zone),
     ));
+    world.insert(e, state.pose);
     net.remotes.insert(state.id, e);
 }
 

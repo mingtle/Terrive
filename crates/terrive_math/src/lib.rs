@@ -165,6 +165,32 @@ impl Mat4 {
         }
     }
 
+    /// X축 회전. 양수면 로컬 +Y가 +Z 쪽으로 기운다.
+    pub fn from_rotation_x(angle: f32) -> Mat4 {
+        let (s, c) = angle.sin_cos();
+        Mat4 {
+            cols: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, c, s, 0.0],
+                [0.0, -s, c, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
+    /// Z축 회전. 양수면 로컬 -Y(아래)가 +X 쪽으로 들린다.
+    pub fn from_rotation_z(angle: f32) -> Mat4 {
+        let (s, c) = angle.sin_cos();
+        Mat4 {
+            cols: [
+                [c, s, 0.0, 0.0],
+                [-s, c, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
     /// 이동 * Y회전 * 크기
     pub fn from_trs(t: Vec3, yaw: f32, s: Vec3) -> Mat4 {
         Mat4::from_translation(t) * Mat4::from_rotation_y(yaw) * Mat4::from_scale(s)
@@ -330,6 +356,19 @@ mod tests {
     fn rotation_y_forward() {
         let m = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
         assert!(approx(m.transform_point(Vec3::Z), Vec3::X));
+    }
+
+    #[test]
+    fn rotation_x_and_z() {
+        let half = std::f32::consts::FRAC_PI_2;
+        assert!(approx(
+            Mat4::from_rotation_x(half).transform_point(Vec3::Y),
+            Vec3::Z
+        ));
+        assert!(approx(
+            Mat4::from_rotation_z(half).transform_point(-Vec3::Y),
+            Vec3::X
+        ));
     }
 
     #[test]

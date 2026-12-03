@@ -11,10 +11,12 @@ use terrive_core::WorldClock;
 use terrive_core::ecs::World;
 use terrive_math::Vec3;
 use terrive_render::{Draw, Overlay, Renderer, Scene};
-use terrive_shared::components::{InZone, Motion, Transform};
+use terrive_shared::components::{InZone, Motion, Pose, Transform};
 use terrive_shared::map::{OFFICE, OUTDOOR, WorldMap, ZoneId};
 
+use crate::actions::ActionState;
 use crate::camera::OrbitCamera;
+use crate::chat::ChatState;
 use crate::components::{
     BUBBLE_SECS, CharacterLook, ChatBubble, DisplayName, LocalPlayer, WalkAnim,
 };
@@ -33,7 +35,7 @@ struct Shot {
     distance: f32,
 }
 
-const SHOTS: [Shot; 7] = [
+const SHOTS: [Shot; 8] = [
     Shot {
         name: "1_morning_town",
         zone: OUTDOOR,
@@ -97,6 +99,33 @@ const SHOTS: [Shot; 7] = [
         pitch: 0.48,
         distance: 9.0,
     },
+    Shot {
+        name: "8_emotes",
+        zone: OUTDOOR,
+        hour: 15.0,
+        focus: (-1.0, -0.5),
+        yaw: 0.25,
+        pitch: 0.25,
+        distance: 7.5,
+    },
+];
+
+/// 인물별 자세. 앉는 사람은 지도의 자리 번호에 앉힌다 (자리 위치·방향을 따른다).
+const POSES: [(Pose, Option<u16>); 14] = [
+    (Pose::Wave, None),
+    (Pose::Clap, None),
+    (Pose::Stand, None),
+    (Pose::Stand, None),
+    (Pose::Stand, None),
+    (Pose::Stand, None),
+    (Pose::Dance, None),
+    (Pose::Sit, Some(0)),
+    (Pose::Sit, Some(4)),
+    (Pose::Sit, Some(6)),
+    (Pose::Sit, Some(11)),
+    (Pose::Stand, None),
+    (Pose::Clap, None),
+    (Pose::Stand, None),
 ];
 
 /// 이름표에 쓸 이름 (PEOPLE 순서)
@@ -158,22 +187,37 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut people = Vec::new();
     for (i, &(zone, x, z, yaw, look, walking)) in PEOPLE.iter().enumerate() {
+        let (pose, seat) = POSES[i];
+        let transform = match seat.and_then(|s| map.seat(s)) {
+            Some(seat) => Transform::at(seat.position).with_yaw(seat.yaw),
+            None => Transform::at(Vec3::new(x, 0.0, z)).with_yaw(yaw),
+        };
         let e = world.spawn_with((
-            Transform::at(Vec3::new(x, 0.0, z)).with_yaw(yaw),
+            transform,
             Motion {
                 on_ground: true,
                 ground_speed: if walking { 5.0 } else { 0.0 },
-                vertical_speed: 0.0,
+                ..Default::default()
             },
             WalkAnim {
                 phase: if walking { 1.1 + i as f32 } else { 0.0 },
+                clock: 0.4 + i as f32 * 0.37,
             },
             CharacterLook::from_index(look),
             InZone(zone),
             DisplayName(NAMES[i].into()),
         ));
+        world.insert(e, pose);
         people.push(e);
     }
+    let mut chat = ChatState::default();
+    chat.add_line("하늘", "오늘 점심 뭐 먹을까요?", false);
+    chat.add_line("민트", "카페 새로 생겼대요! 가 봐요", true);
+    chat.add_line("도토리", "좋아요 12시에 광장에서 만나요", false);
+    let actions = ActionState {
+        prompt: Some("F 앉기"),
+        ..Default::default()
+    };
     world.insert(people[0], LocalPlayer);
     for (i, text) in SAYINGS {
         world.insert(
@@ -213,7 +257,9 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             shot.zone,
             (WIDTH as f32, HEIGHT as f32),
             &status,
-            "WASD 이동 · Enter 채팅 · F 상호작용",
+            crate::CONTROLS,
+            &chat,
+            &actions,
             &mut overlay,
         );
         let scene = Scene {

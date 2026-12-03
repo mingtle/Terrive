@@ -64,13 +64,67 @@ impl Default for Mover {
 }
 
 /// 이번 틱에 하려는 움직임. 클라이언트 입력이나 NPC 판단이 채운다.
-/// (3단계에서 이 값이 네트워크로 서버에 전달된다.)
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct MoveInput {
     /// 월드 기준 수평 방향, 길이 0~1
     pub direction: Vec3,
     pub run: bool,
     pub jump: bool,
+    /// 하고 싶은 동작. 움직이거나 뛰면 취소된다.
+    pub action: Action,
+}
+
+/// 감정 표현과 상호작용. 상태처럼 계속 유지되는 동작이라, 입력에 매 틱 실어 보낸다
+/// (패킷이 사라져도 다음 입력이 같은 동작을 다시 알린다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Action {
+    #[default]
+    None,
+    Wave,
+    Clap,
+    Dance,
+    /// 지도의 앉을 자리 번호 (WorldMap::seats)
+    Sit(u16),
+}
+
+/// 보이는 자세 (다른 사람에게 전달되는 동작 종류)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pose {
+    #[default]
+    Stand,
+    Wave,
+    Clap,
+    Dance,
+    Sit,
+}
+
+impl Action {
+    pub fn pose(self) -> Pose {
+        match self {
+            Action::None => Pose::Stand,
+            Action::Wave => Pose::Wave,
+            Action::Clap => Pose::Clap,
+            Action::Dance => Pose::Dance,
+            Action::Sit(_) => Pose::Sit,
+        }
+    }
+}
+
+impl Pose {
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0 => Pose::Stand,
+            1 => Pose::Wave,
+            2 => Pose::Clap,
+            3 => Pose::Dance,
+            4 => Pose::Sit,
+            _ => return None,
+        })
+    }
 }
 
 /// 이동 결과 상태 (애니메이션·동기화용)
@@ -80,4 +134,6 @@ pub struct Motion {
     /// 현재 수평 속력 (m/s)
     pub ground_speed: f32,
     pub on_ground: bool,
+    /// 지금 실제로 하고 있는 동작 (자리가 없거나 멀면 None이 된다)
+    pub action: Action,
 }

@@ -1,5 +1,7 @@
+mod actions;
 mod camera;
 mod character;
+mod chat;
 mod components;
 mod environment;
 mod hud;
@@ -28,8 +30,7 @@ use net::{NetClient, NetState};
 
 /// T를 누르고 있으면 시간이 이만큼 빨리 흐른다 (오프라인일 때만)
 const FAST_TIME: f64 = 40.0;
-const CONTROLS: &str =
-    "WASD 이동 · Shift 달리기 · Space 점프 · 우클릭 드래그 시점 · 휠 줌 · T 시간 빨리(오프라인)";
+const CONTROLS: &str = "WASD 이동 · Shift 달리기 · Space 점프 · 우클릭 드래그 시점 · Enter 채팅 · 1 손 흔들기 · 2 박수 · 3 춤 · F 앉기";
 
 /// 한글 글꼴 (Noto Sans KR, SIL OFL 1.1 — assets/fonts/OFL.txt)
 pub const FONT: &[u8] = include_bytes!("../../../assets/fonts/NotoSansKR-VF.ttf");
@@ -122,6 +123,8 @@ impl Client {
         world.insert_resource(terrive_shared::new_world_clock());
         world.insert_resource::<SharedMap>(WorldMap::shared());
         world.insert_resource(Input::default());
+        world.insert_resource(chat::ChatState::default());
+        world.insert_resource(actions::ActionState::default());
         world.insert_resource(OrbitCamera::new());
 
         if options.offline {
@@ -146,11 +149,13 @@ impl Client {
         let mut schedule = Schedule::new();
         schedule.add("net_receive", net::net_receive);
         schedule.add("player_input", systems::player_input);
+        schedule.add("player_actions", actions::player_actions);
         schedule.add("local_simulation", local::local_simulation);
         schedule.add("remote_interpolation", net::remote_interpolation);
         schedule.add("walk_animation", systems::walk_animation);
         schedule.add("camera_follow", systems::camera_follow);
         schedule.add("bubble_timer", hud::bubble_timer);
+        schedule.add("chat", chat::chat_system);
 
         Self {
             window: None,
@@ -217,6 +222,8 @@ impl Client {
             (w as f32, h as f32),
             &status,
             CONTROLS,
+            self.world.resource::<chat::ChatState>(),
+            self.world.resource::<actions::ActionState>(),
             &mut self.overlay,
         );
         let scene = Scene {
@@ -268,6 +275,63 @@ impl Client {
         }
     }
 
+    /// 입력창이 열려 있을 때의 키·글자 입력
+    fn chat_event(&mut self, event: Event) {
+        let chat = self.world.resource_mut::<chat::ChatState>();
+        let mut close = false;
+        let mut said = None;
+        match event {
+            Event::Text(text) => chat.type_text(&text),
+            Event::Preedit(text) => chat.preedit = text,
+            Event::Key {
+                key: Key::Backspace,
+                pressed: true,
+            } => chat.backspace(),
+            Event::Key {
+                key: Key::Escape,
+                pressed: true,
+            } => {
+                chat.cancel();
+                close = true;
+            }
+            Event::Key {
+                key: Key::Enter,
+                pressed: true,
+            } => {
+                said = chat.submit();
+                close = true;
+            }
+            _ => {}
+        }
+        if close && let Some(w) = &self.window {
+            w.set_text_input(false);
+        }
+        if let Some(text) = said {
+            self.say(text);
+        }
+    }
+
+    /// 내가 한 말: 머리 위 말풍선, 대화 기록, (접속 중이면) 서버로
+    fn say(&mut self, text: String) {
+        let player = self.world.query::<LocalPlayer>().map(|(e, _)| e).next();
+        if let Some(e) = player {
+            self.world.insert(
+                e,
+                components::ChatBubble {
+                    text: text.clone(),
+                    remaining: components::BUBBLE_SECS,
+                },
+            );
+        }
+        let online = self.online();
+        let name = self.name.clone();
+        let chat = self.world.resource_mut::<chat::ChatState>();
+        chat.add_line(&name, &text, true);
+        if online {
+            chat.queue_send(text);
+        }
+    }
+
     fn quit(&mut self) -> Flow {
         if let Some(net) = self.world.try_resource_mut::<NetClient>() {
             net.say_goodbye();
@@ -306,16 +370,32 @@ impl App for Client {
     }
 
     fn event(&mut self, event: Event) {
+        if let Event::Resized { width, height } = event
+            && let Some(r) = &mut self.renderer
+        {
+            r.resize(width, height);
+        }
+        if self.world.resource::<chat::ChatState>().typing {
+            self.chat_event(event);
+            return;
+        }
         match event {
-            Event::Resized { width, height } => {
-                if let Some(r) = &mut self.renderer {
-                    r.resize(width, height);
-                }
-            }
             Event::Key {
                 key: Key::Escape,
                 pressed: true,
             } => self.exit = true,
+            Event::Key {
+                key: Key::Enter,
+                pressed: true,
+            } => {
+                // 입력창 열기: 움직이던 키는 놓은 것으로 하고, 입력기(한글)를 켠다
+                self.world.resource_mut::<Input>().release_all();
+                self.world.resource_mut::<chat::ChatState>().open();
+                if let Some(w) = &self.window {
+                    w.set_text_input(true);
+                }
+                return;
+            }
             _ => {}
         }
         self.world.resource_mut::<Input>().handle(event);

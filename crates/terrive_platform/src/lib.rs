@@ -13,7 +13,7 @@ use raw_window_handle::{
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{
-    DeviceEvent, DeviceId, ElementState, MouseButton as WButton, MouseScrollDelta, WindowEvent,
+    DeviceEvent, DeviceId, ElementState, Ime, MouseButton as WButton, MouseScrollDelta, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode as WKey, PhysicalKey};
@@ -38,6 +38,12 @@ impl Window {
 
     pub fn set_title(&self, title: &str) {
         self.0.set_title(title);
+    }
+
+    /// 한글 등 입력기(IME) 사용 여부. 글을 쓰는 동안만 켠다
+    /// (켜 두면 이동 키가 입력기 조합에 먹힐 수 있다).
+    pub fn set_text_input(&self, on: bool) {
+        self.0.set_ime_allowed(on);
     }
 }
 
@@ -66,9 +72,16 @@ pub enum Key {
     Q,
     E,
     T,
+    F,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
     Space,
     Shift,
     Escape,
+    Enter,
+    Backspace,
     Other,
 }
 
@@ -80,7 +93,7 @@ pub enum MouseButton {
     Other,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Event {
     Resized {
         width: u32,
@@ -103,6 +116,10 @@ pub enum Event {
     Scroll {
         lines: f32,
     },
+    /// 입력된 글자 (영문 키 입력, 입력기에서 완성된 한글 등)
+    Text(String),
+    /// 입력기에서 조합 중인 글자 (예: 'ㅎ' → '하' → '한'). 완성되면 Text로 온다.
+    Preedit(String),
 }
 
 pub enum Flow {
@@ -125,6 +142,7 @@ pub fn run<A: App>(config: WindowConfig, app: A) -> Result<(), Box<dyn Error>> {
         app,
         window: None,
         last_frame: Instant::now(),
+        composing: false,
     };
     event_loop.run_app(&mut runner)?;
     Ok(())
@@ -135,6 +153,8 @@ struct Runner<A> {
     app: A,
     window: Option<Window>,
     last_frame: Instant,
+    /// 입력기에서 글자를 조합하는 중 (이때 들어오는 키 글자는 입력기 몫이다)
+    composing: bool,
 }
 
 impl<A: App> ApplicationHandler for Runner<A> {
@@ -167,13 +187,37 @@ impl<A: App> ApplicationHandler for Runner<A> {
                 height: size.height,
             }),
             WindowEvent::KeyboardInput { event, .. } => {
+                let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
                     self.app.event(Event::Key {
                         key: map_key(code),
-                        pressed: event.state == ElementState::Pressed,
+                        pressed,
                     });
                 }
+                if pressed
+                    && !self.composing
+                    && let Some(text) = &event.text
+                    && text.chars().all(|c| !c.is_control())
+                {
+                    self.app.event(Event::Text(text.to_string()));
+                }
             }
+            WindowEvent::Ime(ime) => match ime {
+                Ime::Commit(text) => {
+                    self.composing = false;
+                    self.app.event(Event::Preedit(String::new()));
+                    self.app.event(Event::Text(text));
+                }
+                Ime::Preedit(text, _) => {
+                    self.composing = !text.is_empty();
+                    self.app.event(Event::Preedit(text));
+                }
+                Ime::Disabled => {
+                    self.composing = false;
+                    self.app.event(Event::Preedit(String::new()));
+                }
+                Ime::Enabled => {}
+            },
             WindowEvent::MouseInput { state, button, .. } => {
                 let button = match button {
                     WButton::Left => MouseButton::Left,
@@ -233,6 +277,13 @@ fn map_key(code: WKey) -> Key {
         WKey::KeyQ => Key::Q,
         WKey::KeyE => Key::E,
         WKey::KeyT => Key::T,
+        WKey::KeyF => Key::F,
+        WKey::Digit1 => Key::Digit1,
+        WKey::Digit2 => Key::Digit2,
+        WKey::Digit3 => Key::Digit3,
+        WKey::Digit4 => Key::Digit4,
+        WKey::Enter | WKey::NumpadEnter => Key::Enter,
+        WKey::Backspace => Key::Backspace,
         WKey::Space => Key::Space,
         WKey::ShiftLeft | WKey::ShiftRight => Key::Shift,
         WKey::Escape => Key::Escape,

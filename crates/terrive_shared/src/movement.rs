@@ -4,8 +4,10 @@
 use terrive_core::ecs::World;
 use terrive_math::{Vec3, lerp_angle};
 
-use crate::components::{InZone, Motion, MoveInput, Mover, Transform};
-use crate::map::{Rect, SharedMap, WorldMap, ZoneDef, ZoneId, ZoneKind};
+use crate::components::{Action, InZone, Motion, MoveInput, Mover, Transform};
+use crate::map::{
+    Rect, SEAT_REACH, SharedMap, WorldMap, ZoneDef, ZoneId, ZoneKind, horizontal_distance,
+};
 
 pub const GRAVITY: f32 = 20.0;
 const TURN_RATE: f32 = 12.0;
@@ -54,6 +56,31 @@ pub fn step(
     } else {
         dir
     };
+
+    // 동작: 움직이거나 뛰면 취소. 앉기는 가까운 자리에 몸을 맞추고 이번 틱 이동을 끝낸다.
+    let wants_move = dir.length() > 0.01 || input.jump;
+    motion.action = if wants_move {
+        Action::None
+    } else {
+        input.action
+    };
+    if let Action::Sit(index) = motion.action {
+        match map.seat(index) {
+            Some(seat)
+                if seat.zone == *zone
+                    && horizontal_distance(seat.position, t.position) <= SEAT_REACH =>
+            {
+                t.position = seat.position;
+                t.yaw = seat.yaw;
+                motion.vertical_speed = 0.0;
+                motion.ground_speed = 0.0;
+                motion.on_ground = true;
+                return;
+            }
+            _ => motion.action = Action::None,
+        }
+    }
+
     let speed = if input.run {
         mover.run_speed
     } else {
@@ -172,6 +199,11 @@ mod tests {
             buildings: Vec::new(),
             roads: Vec::new(),
             furniture: Vec::new(),
+            seats: vec![crate::map::Seat {
+                zone: OUTDOOR,
+                position: Vec3::new(3.0, 0.0, 0.0),
+                yaw: 1.5,
+            }],
         })
     }
 
@@ -259,6 +291,50 @@ mod tests {
     }
 
     #[test]
+    fn sits_on_nearby_seat_and_stands_up_by_moving() {
+        let sit = MoveInput {
+            action: Action::Sit(0),
+            ..Default::default()
+        };
+        // 너무 멀면 앉지 못한다
+        let (mut w, e) = world_with(map_with(open_field(), vec![]), sit);
+        w.insert(e, Transform::at(Vec3::new(-3.0, 0.0, 0.0)));
+        movement_system(&mut w, 0.05);
+        assert_eq!(w.get::<Motion>(e).unwrap().action, Action::None);
+
+        // 가까우면 자리에 맞춰 앉는다
+        w.insert(e, Transform::at(Vec3::new(2.0, 0.0, 0.5)));
+        movement_system(&mut w, 0.05);
+        let t = *w.get::<Transform>(e).unwrap();
+        assert_eq!(w.get::<Motion>(e).unwrap().action, Action::Sit(0));
+        assert!((t.position - Vec3::new(3.0, 0.0, 0.0)).length() < 1e-6);
+        assert!((t.yaw - 1.5).abs() < 1e-6);
+
+        // 없는 자리
+        w.insert(
+            e,
+            MoveInput {
+                action: Action::Sit(9),
+                ..Default::default()
+            },
+        );
+        movement_system(&mut w, 0.05);
+        assert_eq!(w.get::<Motion>(e).unwrap().action, Action::None);
+
+        // 움직이면 일어난다
+        w.insert(
+            e,
+            MoveInput {
+                action: Action::Sit(0),
+                ..walk(1.0, 0.0)
+            },
+        );
+        movement_system(&mut w, 0.05);
+        assert_eq!(w.get::<Motion>(e).unwrap().action, Action::None);
+        assert!(w.get::<Transform>(e).unwrap().position.x > 3.0);
+    }
+
+    #[test]
     fn jump_lands_again() {
         let (mut w, e) = world_with(
             map_with(open_field(), vec![]),
@@ -283,7 +359,7 @@ mod tests {
             MoveInput {
                 direction: Vec3::X,
                 run: true,
-                jump: false,
+                ..Default::default()
             },
         );
         for _ in 0..400 {

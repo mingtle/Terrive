@@ -705,19 +705,20 @@ impl Renderer {
                         if g.glyph.width <= 0.0 {
                             continue;
                         }
+                        // 픽셀 격자에 맞춰야 글자가 번지지 않는다
                         push_quad(
                             v,
-                            ox + g.x + dx,
-                            oy + g.y + dy,
-                            g.glyph.width * g.scale,
-                            g.glyph.height * g.scale,
+                            (ox + g.x).round() + dx,
+                            (oy + g.y).round() + dy,
+                            g.glyph.width,
+                            g.glyph.height,
                             Some(g.glyph.uv),
                             color,
                         );
                     }
                 };
                 if let Some(oc) = t.outline {
-                    let d = (t.size / 14.0).max(1.0);
+                    let d = (t.size / 14.0).round().max(1.0);
                     for (dx, dy) in [
                         (-d, 0.0),
                         (d, 0.0),

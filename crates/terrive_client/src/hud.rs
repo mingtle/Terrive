@@ -6,6 +6,8 @@ use terrive_render::{Anchor, Overlay, Panel, Rgba, Text};
 use terrive_shared::components::{InZone, Transform};
 use terrive_shared::map::ZoneId;
 
+use crate::actions::ActionState;
+use crate::chat::{ChatState, LINE_FADE_SECS};
 use crate::components::{ChatBubble, DisplayName, LocalPlayer};
 
 /// 이름표 높이 (캐릭터 발 기준, m)
@@ -16,6 +18,7 @@ const INK: Rgba = [0.05, 0.05, 0.10, 1.0];
 const ME: Rgba = [1.0, 0.92, 0.45, 1.0];
 const BUBBLE: Rgba = [1.0, 1.0, 1.0, 0.92];
 const PANEL: Rgba = [0.03, 0.04, 0.08, 0.55];
+const MINE: Rgba = [1.0, 0.92, 0.45, 1.0];
 
 /// 왼쪽 위 상태 표시에 들어갈 내용
 pub struct Status<'a> {
@@ -25,12 +28,15 @@ pub struct Status<'a> {
     pub network: &'a str,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     world: &World,
     zone: ZoneId,
     screen: (f32, f32),
     status: &Status,
     hint: &str,
+    chat: &ChatState,
+    actions: &ActionState,
     out: &mut Overlay,
 ) {
     out.clear();
@@ -104,6 +110,73 @@ pub fn build(
         17.0,
         WHITE,
     ));
+
+    // 왼쪽 아래: 대화 기록과 입력창
+    let (w, h) = screen;
+    let box_width = (w * 0.45).max(320.0);
+    let mut y = h - 44.0;
+    if chat.typing {
+        out.panels.push(Panel {
+            x: 12.0,
+            y: h - 52.0,
+            width: box_width,
+            height: 34.0,
+            color: [0.03, 0.04, 0.08, 0.75],
+        });
+        out.texts.push(Text::new(
+            format!("말하기: {}{}|", chat.buffer, chat.preedit),
+            Anchor::Screen {
+                x: 22.0,
+                y: h - 46.0,
+            },
+            17.0,
+            WHITE,
+        ));
+        y -= 16.0;
+    }
+    for entry in chat.log.iter().rev() {
+        let alpha = if chat.typing {
+            1.0
+        } else {
+            (1.0 - (entry.age - LINE_FADE_SECS) / 2.0).clamp(0.0, 1.0)
+        };
+        if alpha <= 0.0 {
+            continue;
+        }
+        y -= 24.0;
+        let fade = |c: Rgba| [c[0], c[1], c[2], c[3] * alpha];
+        let mut line = Text::new(
+            format!("{}: {}", entry.name, entry.text),
+            Anchor::Screen { x: 18.0, y },
+            16.0,
+            fade(if entry.mine { MINE } else { WHITE }),
+        );
+        line.outline = Some(fade([0.0, 0.0, 0.0, 0.7]));
+        out.texts.push(line);
+    }
+
+    // 가운데 아래: 상호작용 안내와 알림
+    let center = |text: String, out: &mut Overlay| {
+        let mut t = Text::new(
+            text,
+            Anchor::Screen {
+                x: w / 2.0,
+                y: h - 110.0,
+            },
+            18.0,
+            WHITE,
+        );
+        t.background = Some([0.03, 0.04, 0.08, 0.6]);
+        t.pivot = (0.5, 1.0);
+        out.texts.push(t);
+    };
+    if let Some((notice, _)) = &actions.notice {
+        center(notice.clone(), out);
+    } else if let Some(prompt) = actions.prompt
+        && !chat.typing
+    {
+        center(prompt.to_string(), out);
+    }
 
     // 아래 가운데: 조작 안내
     let mut help = Text::new(

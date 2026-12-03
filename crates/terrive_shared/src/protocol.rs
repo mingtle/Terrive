@@ -8,11 +8,17 @@
 //!   클라이언트 → Input (매 틱, 순번 붙은 최근 입력 여러 개를 겹쳐서. 패킷이 사라져도 다음 패킷이 채운다)
 //!   서버 → Snapshot (3틱마다, 같은 구역의 가까운 존재들의 상태와 "몇 번 입력까지 처리했는지". 여러 패킷으로 나뉠 수 있음)
 //!   클라이언트 → Bye (종료 시). 5초간 소식이 없으면 서버가 정리한다.
+//!
+//! 그 밖에:
+//!   감정 표현·앉기는 Input 안에 동작으로 매 틱 실린다 (상태라서 사라져도 다음 입력이 채운다).
+//!   Chat: 클라이언트가 같은 말을 순번과 함께 몇 번 겹쳐 보내고, 서버는 순번으로 중복을 거른 뒤
+//!         같은 구역 가까운 사람들에게 두 번 전한다 (받는 쪽은 말 번호로 중복을 거른다).
+//!   WhoIs → Names: 처음 보는 사람의 이름을 물어본다. 답이 없으면 잠시 뒤 다시 묻는다.
 
 use terrive_math::Vec3;
 use terrive_net::{MAX_PACKET, Reader, Writer};
 
-use crate::components::MoveInput;
+use crate::components::{Action, MoveInput, Pose};
 
 pub const MAGIC: u32 = 0x5452_5631; // "TRV1"
 pub const DEFAULT_PORT: u16 = 7777;
@@ -23,10 +29,16 @@ pub const MAX_PLAYERS: usize = 64;
 pub const MAX_INPUTS_PER_PACKET: usize = 8;
 /// 계정 토큰 길이 (바이트)
 pub const TOKEN_LEN: usize = 32;
+/// 이름 최대 글자 수
+pub const MAX_NAME_CHARS: usize = 12;
+/// 채팅 한 줄 최대 글자 수
+pub const MAX_CHAT_CHARS: usize = 100;
+/// WhoIs 한 번에 물어볼 수 있는 사람 수
+pub const MAX_WHOIS: usize = 16;
 
 const HEADER: usize = 5;
 const SNAPSHOT_HEADER: usize = 4 + 8 + 8 + 4 + 2;
-const ENTITY_STATE_SIZE: usize = 8 + 2 + 12 + 4 + 4 + 4 + 1 + 1;
+const ENTITY_STATE_SIZE: usize = 8 + 2 + 12 + 4 + 4 + 4 + 1 + 1 + 1;
 /// 스냅샷 패킷 하나에 담을 수 있는 엔티티 수
 pub const ENTITIES_PER_SNAPSHOT: usize =
     (MAX_PACKET - HEADER - SNAPSHOT_HEADER) / ENTITY_STATE_SIZE;
@@ -44,6 +56,28 @@ pub enum ClientMsg {
         frames: Vec<InputFrame>,
     },
     Bye,
+    /// 근처 사람들에게 하는 말. seq는 이 접속에서 1부터 늘어난다 (중복 전송 걸러내기용).
+    Chat {
+        seq: u32,
+        text: String,
+    },
+    /// 이 엔티티들의 이름을 알려 달라
+    WhoIs {
+        ids: Vec<u64>,
+    },
+}
+
+/// 글에서 제어 문자를 빼고, 앞뒤 공백을 지우고, 최대 글자 수로 자른다
+pub fn clean_text(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 /// 한 틱의 입력
@@ -55,6 +89,7 @@ pub struct InputFrame {
     pub dir_z: f32,
     pub run: bool,
     pub jump: bool,
+    pub action: Action,
 }
 
 impl InputFrame {
@@ -65,6 +100,7 @@ impl InputFrame {
             dir_z: input.direction.z,
             run: input.run,
             jump: input.jump,
+            action: input.action,
         }
     }
 
@@ -78,6 +114,7 @@ impl InputFrame {
             direction,
             run: self.run,
             jump: self.jump,
+            action: self.action,
         }
     }
 }
@@ -96,6 +133,16 @@ pub enum ServerMsg {
         reason: String,
     },
     Snapshot(Snapshot),
+    /// 누군가 한 말. id는 서버 전체에서 늘어나는 말 번호 (중복 걸러내기용).
+    Chat {
+        id: u32,
+        entity: u64,
+        text: String,
+    },
+    /// WhoIs에 대한 답: (엔티티, 이름)
+    Names {
+        entries: Vec<(u64, String)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -120,6 +167,29 @@ pub struct EntityState {
     pub on_ground: bool,
     /// 생김새 번호 (클라이언트 팔레트에서 색을 고른다)
     pub look: u8,
+    /// 지금 하고 있는 동작
+    pub pose: Pose,
+}
+
+fn write_action(w: &mut Writer, a: Action) {
+    match a {
+        Action::None => w.u8(0),
+        Action::Wave => w.u8(1),
+        Action::Clap => w.u8(2),
+        Action::Dance => w.u8(3),
+        Action::Sit(seat) => w.u8(4).u16(seat),
+    };
+}
+
+fn read_action(r: &mut Reader) -> Option<Action> {
+    Some(match r.u8()? {
+        0 => Action::None,
+        1 => Action::Wave,
+        2 => Action::Clap,
+        3 => Action::Dance,
+        4 => Action::Sit(r.u16()?),
+        _ => return None,
+    })
 }
 
 fn header(kind: u8) -> Writer {
@@ -158,10 +228,25 @@ impl ClientMsg {
                     w.f32(f.dir_x)
                         .f32(f.dir_z)
                         .u8(f.run as u8 | (f.jump as u8) << 1);
+                    write_action(&mut w, f.action);
                 }
                 w
             }
             ClientMsg::Bye => header(3),
+            ClientMsg::Chat { seq, text } => {
+                let mut w = header(4);
+                w.u32(*seq).text(text);
+                w
+            }
+            ClientMsg::WhoIs { ids } => {
+                debug_assert!(ids.len() <= MAX_WHOIS);
+                let mut w = header(5);
+                w.u8(ids.len() as u8);
+                for id in ids {
+                    w.u64(*id);
+                }
+                w
+            }
         };
         w.into_bytes()
     }
@@ -188,17 +273,34 @@ impl ClientMsg {
                     if flags > 3 {
                         return None;
                     }
+                    let action = read_action(&mut r)?;
                     frames.push(InputFrame {
                         seq: first.checked_add(i as u32)?,
                         dir_x,
                         dir_z,
                         run: flags & 1 != 0,
                         jump: flags & 2 != 0,
+                        action,
                     });
                 }
                 ClientMsg::Input { frames }
             }
             3 => ClientMsg::Bye,
+            4 => ClientMsg::Chat {
+                seq: r.u32()?,
+                text: r.text()?,
+            },
+            5 => {
+                let count = r.u8()? as usize;
+                if count > MAX_WHOIS {
+                    return None;
+                }
+                let mut ids = Vec::with_capacity(count);
+                for _ in 0..count {
+                    ids.push(r.u64()?);
+                }
+                ClientMsg::WhoIs { ids }
+            }
             _ => return None,
         };
         r.is_empty().then_some(msg)
@@ -241,7 +343,22 @@ impl ServerMsg {
                         .f32(e.vertical_speed)
                         .f32(e.ground_speed)
                         .bool(e.on_ground)
-                        .u8(e.look);
+                        .u8(e.look)
+                        .u8(e.pose.code());
+                }
+                w
+            }
+            ServerMsg::Chat { id, entity, text } => {
+                let mut w = header(4);
+                w.u32(*id).u64(*entity).text(text);
+                w
+            }
+            ServerMsg::Names { entries } => {
+                debug_assert!(entries.len() <= MAX_WHOIS);
+                let mut w = header(5);
+                w.u8(entries.len() as u8);
+                for (id, name) in entries {
+                    w.u64(*id).string(name);
                 }
                 w
             }
@@ -281,6 +398,7 @@ impl ServerMsg {
                         ground_speed: r.f32()?,
                         on_ground: r.bool()?,
                         look: r.u8()?,
+                        pose: Pose::from_code(r.u8()?)?,
                     });
                 }
                 ServerMsg::Snapshot(Snapshot {
@@ -290,6 +408,22 @@ impl ServerMsg {
                     ack_input,
                     entities,
                 })
+            }
+            4 => ServerMsg::Chat {
+                id: r.u32()?,
+                entity: r.u64()?,
+                text: r.text()?,
+            },
+            5 => {
+                let count = r.u8()? as usize;
+                if count > MAX_WHOIS {
+                    return None;
+                }
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    entries.push((r.u64()?, r.string()?));
+                }
+                ServerMsg::Names { entries }
             }
             _ => return None,
         };
@@ -339,6 +473,7 @@ mod tests {
             ground_speed: 5.0,
             on_ground: false,
             look: 3,
+            pose: Pose::Sit,
         }
     }
 
@@ -358,6 +493,7 @@ mod tests {
                         dir_z: -0.8,
                         run: true,
                         jump: false,
+                        action: Action::Sit(513),
                     },
                     InputFrame {
                         seq: 43,
@@ -365,10 +501,18 @@ mod tests {
                         dir_z: 1.0,
                         run: false,
                         jump: true,
+                        action: Action::Dance,
                     },
                 ],
             },
             ClientMsg::Bye,
+            ClientMsg::Chat {
+                seq: 3,
+                text: "안녕하세요! 오늘 회의는 몇 시죠?".into(),
+            },
+            ClientMsg::WhoIs {
+                ids: vec![1, 2, 99],
+            },
         ] {
             assert_eq!(ClientMsg::decode(&m.encode()), Some(m));
         }
@@ -393,6 +537,14 @@ mod tests {
                 ack_input: 41,
                 entities: vec![state(1), state(2)],
             }),
+            ServerMsg::Chat {
+                id: 77,
+                entity: 5,
+                text: "반가워요".into(),
+            },
+            ServerMsg::Names {
+                entries: vec![(5, "민트".into()), (6, "하늘".into())],
+            },
         ] {
             assert_eq!(ServerMsg::decode(&m.encode()), Some(m));
         }
@@ -435,6 +587,7 @@ mod tests {
                 dir_z: 0.0,
                 run: false,
                 jump: false,
+                action: Action::Sit(1),
             })
             .collect();
         let bytes = ClientMsg::Input { frames }.encode();
@@ -444,6 +597,37 @@ mod tests {
         };
         assert_eq!(frames.last().unwrap().seq, 107);
         assert!((frames[0].to_input().direction.length() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn longest_chat_and_names_fit() {
+        let long = "가".repeat(MAX_CHAT_CHARS);
+        let bytes = ServerMsg::Chat {
+            id: 1,
+            entity: 1,
+            text: long.clone(),
+        }
+        .encode();
+        assert!(bytes.len() <= MAX_PACKET);
+        assert_eq!(
+            ServerMsg::decode(&bytes),
+            Some(ServerMsg::Chat {
+                id: 1,
+                entity: 1,
+                text: long
+            })
+        );
+        let entries = (0..MAX_WHOIS as u64)
+            .map(|i| (i, "가".repeat(MAX_NAME_CHARS)))
+            .collect();
+        assert!(ServerMsg::Names { entries }.encode().len() <= MAX_PACKET);
+    }
+
+    #[test]
+    fn text_is_cleaned() {
+        assert_eq!(clean_text("  안녕\n하세요\t ", 100), "안녕 하세요");
+        assert_eq!(clean_text("가나다라마", 3), "가나다");
+        assert_eq!(clean_text("\u{7}\u{1b}", 10), "");
     }
 
     #[test]

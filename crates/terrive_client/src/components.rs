@@ -81,6 +81,8 @@ pub struct Interpolated {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WalkAnim {
     pub phase: f32,
+    /// 계속 흐르는 시간 (감정 표현 애니메이션용)
+    pub clock: f32,
 }
 
 /// 이 클라이언트의 키보드·마우스로 조종되는 엔티티

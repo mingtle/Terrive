@@ -1938,6 +1938,7 @@ dependencies = [
 name = "terrive_render"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "pollster",
  "raw-window-handle",
  "terrive_math",

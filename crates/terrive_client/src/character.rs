@@ -1,29 +1,51 @@
-//! 2등신 캐릭터 조립: 몸통, 머리, 모자, 눈, 다리, 발밑 그림자.
+//! 2등신 캐릭터 조립: 몸통, 머리, 모자, 눈, 팔, 다리, 발밑 그림자.
+//! 자세(Pose)에 따라 손 흔들기, 박수, 춤, 앉기를 그린다.
 
 use terrive_math::{Mat4, Vec3};
 use terrive_render::{Draw, Rgb};
-use terrive_shared::components::{Motion, Transform};
+use terrive_shared::components::{Motion, Pose, Transform};
+use terrive_shared::map::SEAT_HEIGHT;
 
 use crate::Meshes;
 use crate::components::{CharacterLook, WalkAnim};
 
 const EYE: Rgb = [0.08, 0.06, 0.10];
 const SHADOW_BLOB: Rgb = [0.20, 0.38, 0.16];
+/// 어깨 위치 (몸 기준)
+const SHOULDER_X: f32 = 0.36;
+const SHOULDER_Y: f32 = 0.88;
 
 pub fn draw(
     t: &Transform,
     look: &CharacterLook,
     anim: &WalkAnim,
     motion: &Motion,
+    pose: Pose,
     meshes: &Meshes,
     out: &mut Vec<Draw>,
 ) {
-    let base = Mat4::from_translation(t.position) * Mat4::from_rotation_y(t.yaw);
-    let bob = if motion.on_ground {
+    let time = anim.clock;
+    let sitting = pose == Pose::Sit;
+    // 춤: 몸을 좌우로 비틀며 통통 튄다
+    let (sway, dance_bob) = if pose == Pose::Dance {
+        ((time * 3.0).sin() * 0.45, (time * 6.0).sin().abs() * 0.15)
+    } else {
+        (0.0, 0.0)
+    };
+    let base = Mat4::from_translation(t.position) * Mat4::from_rotation_y(t.yaw + sway);
+    let walk_bob = if motion.on_ground && !sitting {
         anim.phase.sin().abs() * 0.08
     } else {
         0.0
     };
+    // 앉으면 엉덩이가 의자 높이에 오도록 몸을 올리고 조금 뒤로
+    let (lift, back) = if sitting {
+        (SEAT_HEIGHT - 0.33, -0.08)
+    } else {
+        (0.0, 0.0)
+    };
+    let bob = walk_bob + dance_bob + lift;
+
     let local = |pos: Vec3, scale: Vec3| base * Mat4::from_trs(pos, 0.0, scale);
     let mut add = |mesh, transform, color, outline| {
         out.push(Draw {
@@ -47,44 +69,116 @@ pub fn draw(
         false,
     );
 
-    let swing = anim.phase.sin() * 0.12;
-    let leg = Vec3::new(0.2, 0.4, 0.22);
-    add(
-        meshes.cube,
-        local(Vec3::new(-0.17, 0.2, swing), leg),
-        look.outfit,
-        true,
-    );
-    add(
-        meshes.cube,
-        local(Vec3::new(0.17, 0.2, -swing), leg),
-        look.outfit,
-        true,
-    );
+    // 다리
+    if sitting {
+        for x in [-0.17, 0.17] {
+            // 허벅지는 앞으로, 정강이는 의자 앞에서 아래로
+            add(
+                meshes.cube,
+                local(
+                    Vec3::new(x, SEAT_HEIGHT + 0.1, 0.12),
+                    Vec3::new(0.2, 0.2, 0.42),
+                ),
+                look.outfit,
+                true,
+            );
+            add(
+                meshes.cube,
+                local(
+                    Vec3::new(x, (SEAT_HEIGHT + 0.1) / 2.0, 0.3),
+                    Vec3::new(0.2, SEAT_HEIGHT + 0.1, 0.2),
+                ),
+                look.outfit,
+                true,
+            );
+        }
+    } else {
+        let swing = anim.phase.sin() * 0.12;
+        let leg = Vec3::new(0.2, 0.4, 0.22);
+        let hop = dance_bob * 0.5;
+        add(
+            meshes.cube,
+            local(Vec3::new(-0.17, 0.2 + hop, swing), leg),
+            look.outfit,
+            true,
+        );
+        add(
+            meshes.cube,
+            local(Vec3::new(0.17, 0.2 + hop, -swing), leg),
+            look.outfit,
+            true,
+        );
+    }
+
     add(
         meshes.sphere,
-        local(Vec3::new(0.0, 0.7 + bob, 0.0), Vec3::new(0.75, 0.75, 0.6)),
+        local(Vec3::new(0.0, 0.7 + bob, back), Vec3::new(0.75, 0.75, 0.6)),
         look.outfit,
         true,
     );
+
+    // 팔: 어깨에서 (옆으로 들기 roll, 앞으로 들기 pitch)
+    let walk_swing = anim.phase.sin() * 0.5;
+    for side in [-1.0f32, 1.0] {
+        let (roll, pitch) = arm_angles(pose, side, time, walk_swing);
+        let shoulder = Vec3::new(side * SHOULDER_X, SHOULDER_Y + bob, back);
+        let arm = base
+            * Mat4::from_translation(shoulder)
+            * Mat4::from_rotation_z(side * roll)
+            * Mat4::from_rotation_x(pitch)
+            * Mat4::from_trs(Vec3::new(0.0, -0.2, 0.0), 0.0, Vec3::new(0.16, 0.44, 0.16));
+        add(meshes.sphere, arm, look.outfit, true);
+        // 손
+        let hand = base
+            * Mat4::from_translation(shoulder)
+            * Mat4::from_rotation_z(side * roll)
+            * Mat4::from_rotation_x(pitch)
+            * Mat4::from_trs(Vec3::new(0.0, -0.42, 0.0), 0.0, Vec3::splat(0.15));
+        add(meshes.sphere, hand, look.skin, true);
+    }
+
     add(
         meshes.sphere,
-        local(Vec3::new(0.0, 1.45 + bob, 0.0), Vec3::splat(0.95)),
+        local(Vec3::new(0.0, 1.45 + bob, back), Vec3::splat(0.95)),
         look.skin,
         true,
     );
     add(
         meshes.cone,
-        local(Vec3::new(0.0, 1.8 + bob, -0.04), Vec3::new(0.9, 0.55, 0.9)),
+        local(
+            Vec3::new(0.0, 1.8 + bob, back - 0.04),
+            Vec3::new(0.9, 0.55, 0.9),
+        ),
         look.hat,
         true,
     );
     for x in [-0.17, 0.17] {
         add(
             meshes.sphere,
-            local(Vec3::new(x, 1.47 + bob, 0.43), Vec3::new(0.12, 0.17, 0.06)),
+            local(
+                Vec3::new(x, 1.47 + bob, back + 0.43),
+                Vec3::new(0.12, 0.17, 0.06),
+            ),
             EYE,
             false,
         );
+    }
+}
+
+/// 팔 각도 (옆으로 들어 올림, 앞으로 들어 올림). 0이면 몸 옆에 늘어뜨린다.
+/// pitch는 음수일수록 팔이 앞으로 올라간다.
+fn arm_angles(pose: Pose, side: f32, time: f32, walk_swing: f32) -> (f32, f32) {
+    let rest = (0.12, walk_swing * side);
+    match pose {
+        Pose::Stand => rest,
+        // 한쪽 팔을 머리 위로 들고 좌우로 흔든다
+        Pose::Wave if side > 0.0 => (2.5 + (time * 10.0).sin() * 0.35, 0.0),
+        Pose::Wave => (0.12, 0.0),
+        // 두 팔을 앞으로 모아 손뼉을 친다
+        Pose::Clap => (-0.15 + (time * 14.0).sin().abs() * 0.45, -1.35),
+        // 두 팔을 번갈아 위로
+        Pose::Dance => (2.0 + (time * 6.0 + side * 1.6).sin() * 0.6, 0.0),
+        // 앉으면 무릎 위에 손
+        Pose::Sit => (0.1, -0.7),
     }
 }

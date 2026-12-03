@@ -182,6 +182,21 @@ impl Furniture {
     }
 }
 
+/// 앉을 수 있는 자리 (의자, 소파)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Seat {
+    pub zone: ZoneId,
+    /// 앉았을 때 발 위치 (바닥 높이)
+    pub position: Vec3,
+    /// 앉아서 바라보는 방향
+    pub yaw: f32,
+}
+
+/// 이 거리(m) 안에 있는 자리에만 앉을 수 있다
+pub const SEAT_REACH: f32 = 2.0;
+/// 앉는 면 높이 (m)
+pub const SEAT_HEIGHT: f32 = 0.45;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorldMap {
     pub zones: Vec<ZoneDef>,
@@ -189,6 +204,37 @@ pub struct WorldMap {
     pub buildings: Vec<Building>,
     pub roads: Vec<Rect>,
     pub furniture: Vec<Furniture>,
+    pub seats: Vec<Seat>,
+}
+
+pub fn horizontal_distance(a: Vec3, b: Vec3) -> f32 {
+    let (dx, dz) = (a.x - b.x, a.z - b.z);
+    (dx * dx + dz * dz).sqrt()
+}
+
+/// 가구 기준 좌표(local)를 월드 좌표로 (yaw만큼 Y축 회전)
+fn rotate_local(origin: Vec3, yaw: f32, x: f32, z: f32) -> Vec3 {
+    let (s, c) = yaw.sin_cos();
+    Vec3::new(origin.x + x * c + z * s, origin.y, origin.z - x * s + z * c)
+}
+
+fn seats_of(furniture: &[Furniture]) -> Vec<Seat> {
+    let mut seats = Vec::new();
+    for f in furniture {
+        let locals: &[(f32, f32)] = match f.kind {
+            FurnitureKind::Chair => &[(0.0, 0.0)],
+            FurnitureKind::Sofa => &[(-0.8, 0.1), (0.8, 0.1)],
+            _ => &[],
+        };
+        for &(x, z) in locals {
+            seats.push(Seat {
+                zone: f.zone,
+                position: rotate_local(f.position, f.yaw, x, z),
+                yaw: f.yaw,
+            });
+        }
+    }
+    seats
 }
 
 /// 실내 벽 높이 (위에서 내려다보기 좋게 낮게 자른 벽)
@@ -202,6 +248,22 @@ const DOOR_EXIT_DISTANCE: f32 = 2.5;
 impl WorldMap {
     pub fn zone(&self, id: ZoneId) -> Option<&ZoneDef> {
         self.zones.iter().find(|z| z.id == id)
+    }
+
+    pub fn seat(&self, index: u16) -> Option<&Seat> {
+        self.seats.get(index as usize)
+    }
+
+    /// 이 위치에서 앉을 수 있는 가장 가까운 자리
+    pub fn nearest_seat(&self, zone: ZoneId, position: Vec3) -> Option<u16> {
+        self.seats
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.zone == zone)
+            .map(|(i, s)| (i, horizontal_distance(s.position, position)))
+            .filter(|(_, d)| *d <= SEAT_REACH)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i as u16)
     }
 
     /// 실제 게임 지도
@@ -321,12 +383,14 @@ impl WorldMap {
             });
         }
 
+        let seats = seats_of(&furniture);
         Self {
             zones: vec![outdoor, office],
             props,
             buildings,
             roads,
             furniture,
+            seats,
         }
     }
 
@@ -390,6 +454,26 @@ fn office_interior() -> (ZoneDef, Vec<Furniture>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn office_has_seats_facing_their_tables() {
+        let map = WorldMap::build();
+        // 책상 의자 12 + 회의 의자 3 + 소파 2
+        assert_eq!(map.seats.len(), 17);
+        assert!(map.seats.iter().all(|s| s.zone == OFFICE));
+        // 책상 의자는 북쪽(-z) 책상을 바라본다
+        let first = map.seats[0];
+        assert!((first.yaw - std::f32::consts::PI).abs() < 1e-6);
+        let sofa = &map.seats[15..];
+        assert!(sofa.iter().all(|s| (s.position.z - 6.5).abs() < 1e-4));
+        assert_eq!(map.nearest_seat(OUTDOOR, first.position), None);
+        assert_eq!(map.nearest_seat(OFFICE, first.position), Some(0));
+        assert_eq!(
+            map.nearest_seat(OFFICE, Vec3::new(0.0, 0.0, 0.0)),
+            None,
+            "가운데 통로에서는 의자가 멀다"
+        );
+    }
 
     #[test]
     fn deterministic() {

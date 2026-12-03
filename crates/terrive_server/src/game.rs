@@ -1,6 +1,6 @@
 //! 서버 게임 상태: 접속 관리, 입력 반영, 시뮬레이션, 스냅샷 전송, 저장.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::Instant;
 
@@ -9,11 +9,12 @@ use terrive_core::ecs::{Entity, World};
 use terrive_core::sha256::sha256;
 use terrive_math::Vec3;
 use terrive_net::Endpoint;
-use terrive_shared::components::{InZone, Motion, MoveInput, Mover, Transform};
+use terrive_shared::components::{Action, InZone, Motion, MoveInput, Mover, Transform};
 use terrive_shared::map::{OUTDOOR, SharedMap, WorldMap, ZoneKind};
 use terrive_shared::movement::movement_system;
 use terrive_shared::protocol::{
-    self, ClientMsg, EntityState, InputFrame, MAX_PLAYERS, ServerMsg, TIMEOUT_SECS,
+    self, ClientMsg, EntityState, InputFrame, MAX_CHAT_CHARS, MAX_NAME_CHARS, MAX_PLAYERS,
+    MAX_WHOIS, ServerMsg, TIMEOUT_SECS, clean_text,
 };
 use terrive_shared::{PROTOCOL_VERSION, SNAPSHOT_EVERY, TICK_RATE, worldgen};
 use terrive_store::{Account, CharacterRecord, Job, Store, StoreWorker, WorldRecord};
@@ -27,6 +28,12 @@ const STARVE_TICKS: u32 = 15;
 const AUTOSAVE_TICKS: u32 = TICK_RATE * 10;
 /// 바깥에서는 이 거리 안의 존재만 알려준다 (실내는 같은 방이면 모두)
 const INTEREST_RADIUS: f32 = 70.0;
+/// 바깥에서 말이 들리는 거리 (실내는 같은 방이면 모두)
+pub const CHAT_RADIUS: f32 = 30.0;
+/// 한 사람이 말을 이 틱 간격보다 자주 하면 무시한다 (도배 방지)
+const CHAT_COOLDOWN_TICKS: u32 = TICK_RATE / 3;
+/// 말을 처음 보낸 뒤 이만큼 지나서 한 번 더 보낸다 (패킷 손실 대비)
+const CHAT_ECHO_TICKS: u32 = 3;
 
 /// 서버 쪽 플레이어 정보
 #[derive(Debug, Clone, Copy)]
@@ -46,6 +53,18 @@ struct Client {
     inputs: VecDeque<InputFrame>,
     /// 입력 없이 지나간 틱 수
     starved: u32,
+    /// 마지막으로 처리한 동작 (입력이 끊겼을 때 유지)
+    last_action: Action,
+    /// 받은 채팅 중 가장 최근 순번 (중복 제거용)
+    last_chat_seq: u32,
+    last_chat_tick: Option<u32>,
+}
+
+/// 한 번 더 보낼 말
+struct ChatEcho {
+    due: u32,
+    speaker: Entity,
+    msg: ServerMsg,
 }
 
 /// 저장소에서 계정을 불러오는 중인 접속 요청
@@ -62,6 +81,8 @@ pub struct Server {
     pending: HashMap<u64, PendingLogin>,
     next_ticket: u64,
     tick: u32,
+    next_chat_id: u32,
+    chat_echoes: Vec<ChatEcho>,
 }
 
 impl Server {
@@ -104,6 +125,8 @@ impl Server {
             pending: HashMap::new(),
             next_ticket: 1,
             tick: 0,
+            next_chat_id: 1,
+            chat_echoes: Vec::new(),
         }
     }
 
@@ -155,6 +178,97 @@ impl Server {
                 }
             }
             ClientMsg::Bye => self.disconnect(from, "종료"),
+            ClientMsg::Chat { seq, text } => self.on_chat(from, seq, &text),
+            ClientMsg::WhoIs { ids } => self.on_whois(from, &ids),
+        }
+    }
+
+    fn on_chat(&mut self, from: SocketAddr, seq: u32, text: &str) {
+        let tick = self.tick;
+        let Some(c) = self.clients.get_mut(&from) else {
+            return;
+        };
+        if seq <= c.last_chat_seq {
+            return; // 겹쳐 보낸 같은 말
+        }
+        c.last_chat_seq = seq;
+        if c.last_chat_tick
+            .is_some_and(|t| tick.wrapping_sub(t) < CHAT_COOLDOWN_TICKS)
+        {
+            return;
+        }
+        let text = clean_text(text, MAX_CHAT_CHARS);
+        if text.is_empty() {
+            return;
+        }
+        c.last_chat_tick = Some(tick);
+        println!("[chat] {}: {text}", c.name);
+        let speaker = c.entity;
+        let msg = ServerMsg::Chat {
+            id: self.next_chat_id,
+            entity: speaker.to_bits(),
+            text,
+        };
+        self.next_chat_id = self.next_chat_id.wrapping_add(1).max(1);
+        self.send_to_listeners(speaker, &msg);
+        self.chat_echoes.push(ChatEcho {
+            due: tick.wrapping_add(CHAT_ECHO_TICKS),
+            speaker,
+            msg,
+        });
+    }
+
+    /// 말한 사람과 같은 구역에서 들을 수 있는 거리에 있는 사람들 (말한 사람 제외)
+    fn send_to_listeners(&self, speaker: Entity, msg: &ServerMsg) {
+        let Some(origin) = self.world.get::<Transform>(speaker).map(|t| t.position) else {
+            return;
+        };
+        let zone = self
+            .world
+            .get::<InZone>(speaker)
+            .copied()
+            .unwrap_or_default();
+        let indoor = self
+            .world
+            .resource::<SharedMap>()
+            .zone(zone.0)
+            .is_some_and(|z| z.kind == ZoneKind::Indoor);
+        let bytes = msg.encode();
+        for (addr, c) in &self.clients {
+            if c.entity == speaker {
+                continue;
+            }
+            let Some(t) = self.world.get::<Transform>(c.entity) else {
+                continue;
+            };
+            let same_zone = self
+                .world
+                .get::<InZone>(c.entity)
+                .copied()
+                .unwrap_or_default()
+                == zone;
+            if same_zone && (indoor || (t.position - origin).length() <= CHAT_RADIUS) {
+                self.endpoint.send(*addr, &bytes);
+            }
+        }
+    }
+
+    fn on_whois(&self, from: SocketAddr, ids: &[u64]) {
+        if !self.clients.contains_key(&from) {
+            return;
+        }
+        let entries: Vec<(u64, String)> = ids
+            .iter()
+            .take(MAX_WHOIS)
+            .filter_map(|&id| {
+                self.clients
+                    .values()
+                    .find(|c| c.entity.to_bits() == id)
+                    .map(|c| (id, c.name.clone()))
+            })
+            .collect();
+        if !entries.is_empty() {
+            self.send(from, &ServerMsg::Names { entries });
         }
     }
 
@@ -200,7 +314,7 @@ impl Server {
         self.store.submit(Job::Login {
             ticket,
             token: sha256(&token),
-            name: name.trim().to_string(),
+            name: clean_text(&name, MAX_NAME_CHARS),
         });
     }
 
@@ -290,10 +404,11 @@ impl Server {
             PlayerLook(record.look),
             InZone(record.zone),
         ));
-        let name = if account.name.is_empty() {
+        let name = clean_text(&account.name, MAX_NAME_CHARS);
+        let name = if name.is_empty() {
             format!("손님{id}")
         } else {
-            account.name
+            name
         };
         println!(
             "[server] 접속: 계정 {id} {name} ({addr}){}",
@@ -308,6 +423,9 @@ impl Server {
             ack: 0,
             inputs: VecDeque::new(),
             starved: 0,
+            last_action: Action::None,
+            last_chat_seq: 0,
+            last_chat_tick: None,
         };
         let welcome = welcome(&client);
         self.clients.insert(addr, client);
@@ -378,19 +496,59 @@ impl Server {
             self.disconnect(addr, "응답 없음");
         }
 
+        // 말 한 번 더 보내기
+        let tick = self.tick;
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.chat_echoes)
+            .into_iter()
+            .partition(|e| tick.wrapping_sub(e.due) < u32::MAX / 2);
+        self.chat_echoes = later;
+        for echo in due {
+            self.send_to_listeners(echo.speaker, &echo.msg);
+        }
+
+        // 이미 누가 앉아 있는 자리 (자리 하나에 한 사람)
+        let mut seated: HashMap<u16, Entity> = HashMap::new();
+        for (e, m) in self.world.query::<Motion>() {
+            if let Action::Sit(seat) = m.action {
+                seated.insert(seat, e);
+            }
+        }
+        let mut claimed: HashSet<u16> = HashSet::new();
+
         // 클라이언트마다 입력 하나씩. 입력이 없으면 이번 틱은 그 캐릭터를 움직이지 않는다.
         for c in self.clients.values_mut() {
             match c.inputs.pop_front() {
                 Some(frame) => {
                     c.ack = frame.seq;
                     c.starved = 0;
-                    self.world.insert(c.entity, frame.to_input());
+                    let mut input = frame.to_input();
+                    if let Action::Sit(seat) = input.action {
+                        let someone_else = seated.get(&seat).is_some_and(|&e| e != c.entity);
+                        if someone_else || !claimed.insert(seat) {
+                            input.action = Action::None;
+                        }
+                    }
+                    c.last_action = input.action;
+                    self.world.insert(c.entity, input);
                 }
                 None => {
                     c.starved += 1;
                     if c.starved > STARVE_TICKS {
-                        self.world.insert(c.entity, MoveInput::default());
+                        // 손을 뗀 것으로 본다. 하던 동작(앉기 등)은 유지한다.
+                        if let Action::Sit(seat) = c.last_action {
+                            claimed.insert(seat);
+                        }
+                        self.world.insert(
+                            c.entity,
+                            MoveInput {
+                                action: c.last_action,
+                                ..Default::default()
+                            },
+                        );
                     } else {
+                        if let Action::Sit(seat) = c.last_action {
+                            claimed.insert(seat);
+                        }
                         self.world.remove::<MoveInput>(c.entity);
                     }
                 }
@@ -423,6 +581,7 @@ impl Server {
                     ground_speed: m.ground_speed,
                     on_ground: m.on_ground,
                     look: look.0,
+                    pose: m.action.pose(),
                 })
             })
             .collect();
@@ -545,6 +704,7 @@ mod tests {
             dir_z,
             run: false,
             jump: false,
+            action: Action::None,
         }
     }
 
@@ -776,6 +936,172 @@ mod tests {
         assert_eq!(seen[0].zone, terrive_shared::map::OFFICE);
     }
 
+    /// 잠깐 기다렸다가 도착한 메시지를 모두 받는다
+    fn drain(client: &mut Endpoint) -> Vec<ServerMsg> {
+        std::thread::sleep(Duration::from_millis(30));
+        let mut out = Vec::new();
+        while let Some((_, bytes)) = client.receive() {
+            out.extend(ServerMsg::decode(&bytes));
+        }
+        out
+    }
+
+    fn chats(msgs: &[ServerMsg]) -> Vec<(u32, u64, String)> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerMsg::Chat { id, entity, text } => Some((*id, *entity, text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chat_reaches_nearby_people_twice_and_not_far_ones() {
+        let (mut server, server_addr) = new_server(&MemoryStore::new());
+        let mut a = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut b = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut c = Endpoint::bind("127.0.0.1:0").unwrap();
+        let (speaker, _) = join(&mut server, server_addr, &mut a, 1);
+        join(&mut server, server_addr, &mut b, 2);
+        let (far, _) = join(&mut server, server_addr, &mut c, 3);
+        server
+            .world
+            .insert(far, Transform::at(Vec3::new(80.0, 0.0, 0.0)));
+
+        // 같은 말을 겹쳐 보낸다 (순번이 같으니 한 번만 처리돼야 함)
+        let chat = ClientMsg::Chat {
+            seq: 1,
+            text: "  안녕하세요
+여러분  "
+                .into(),
+        }
+        .encode();
+        a.send(server_addr, &chat);
+        a.send(server_addr, &chat);
+        deliver(&mut server);
+        for _ in 0..=CHAT_ECHO_TICKS {
+            server.tick(TICK_DT);
+        }
+
+        let heard = chats(&drain(&mut b));
+        assert_eq!(heard.len(), 2, "처음 한 번 + 손실 대비 한 번 더: {heard:?}");
+        assert_eq!(heard[0], heard[1], "같은 말 번호");
+        assert_eq!(heard[0].1, speaker.to_bits());
+        assert_eq!(heard[0].2, "안녕하세요 여러분");
+        assert!(chats(&drain(&mut c)).is_empty(), "멀리 있으면 안 들린다");
+        assert!(
+            chats(&drain(&mut a)).is_empty(),
+            "말한 사람에게는 다시 보내지 않는다"
+        );
+
+        // 너무 빨리 연달아 하는 말은 무시
+        a.send(
+            server_addr,
+            &ClientMsg::Chat {
+                seq: 2,
+                text: "도배".into(),
+            }
+            .encode(),
+        );
+        deliver(&mut server);
+        assert!(chats(&drain(&mut b)).is_empty());
+    }
+
+    #[test]
+    fn names_are_given_on_request() {
+        let (mut server, server_addr) = new_server(&MemoryStore::new());
+        let mut a = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut b = Endpoint::bind("127.0.0.1:0").unwrap();
+        join(&mut server, server_addr, &mut a, 1);
+        let (other, _) = join(&mut server, server_addr, &mut b, 2);
+        a.send(
+            server_addr,
+            &ClientMsg::WhoIs {
+                ids: vec![other.to_bits(), 12345],
+            }
+            .encode(),
+        );
+        let msgs = pump(&mut server, &mut a);
+        assert_eq!(
+            msgs.first(),
+            Some(&ServerMsg::Names {
+                entries: vec![(other.to_bits(), "테스터".into())]
+            }),
+            "모르는 번호는 빼고 답한다"
+        );
+    }
+
+    #[test]
+    fn one_seat_holds_one_person() {
+        use terrive_shared::map::OFFICE;
+        let (mut server, server_addr) = new_server(&MemoryStore::new());
+        let mut a = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut b = Endpoint::bind("127.0.0.1:0").unwrap();
+        let (pa, _) = join(&mut server, server_addr, &mut a, 1);
+        let (pb, _) = join(&mut server, server_addr, &mut b, 2);
+        let seat = server.world.resource::<SharedMap>().seats[0];
+        for p in [pa, pb] {
+            server.world.insert(p, InZone(OFFICE));
+            server
+                .world
+                .insert(p, Transform::at(seat.position + Vec3::new(0.0, 0.0, 1.0)));
+        }
+        let sit = |seq| InputFrame {
+            action: Action::Sit(0),
+            ..frame(seq, 0.0, 0.0)
+        };
+        let send = |ep: &mut Endpoint, f: InputFrame| {
+            ep.send(server_addr, &ClientMsg::Input { frames: vec![f] }.encode());
+        };
+        let action = |server: &Server, p| server.world.get::<Motion>(p).unwrap().action;
+
+        send(&mut a, sit(1));
+        send(&mut b, sit(1));
+        deliver(&mut server);
+        server.tick(TICK_DT);
+        let seated: Vec<_> = [pa, pb]
+            .into_iter()
+            .filter(|&p| action(&server, p) == Action::Sit(0))
+            .collect();
+        assert_eq!(seated.len(), 1, "둘 중 한 명만 앉는다");
+        let (sitter, stander, sitter_ep, stander_ep) = if seated[0] == pa {
+            (pa, pb, &mut a, &mut b)
+        } else {
+            (pb, pa, &mut b, &mut a)
+        };
+        assert_eq!(position(&server, sitter), seat.position);
+
+        // 앉아 있는 동안은 다른 사람이 계속 원해도 못 앉는다
+        send(stander_ep, sit(2));
+        send(sitter_ep, sit(2));
+        deliver(&mut server);
+        server.tick(TICK_DT);
+        assert_eq!(action(&server, stander), Action::None);
+        assert_eq!(action(&server, sitter), Action::Sit(0));
+
+        // 스냅샷으로 앉은 자세가 전해진다
+        server.broadcast();
+        let msgs = pump(&mut server, stander_ep);
+        let seen = snapshot(&msgs).unwrap();
+        let s = seen
+            .entities
+            .iter()
+            .find(|e| e.id == sitter.to_bits())
+            .unwrap();
+        assert_eq!(s.pose, terrive_shared::components::Pose::Sit);
+
+        // 일어나면 자리가 빈다
+        send(sitter_ep, frame(3, 0.0, 1.0));
+        send(stander_ep, sit(3));
+        deliver(&mut server);
+        server.tick(TICK_DT);
+        send(stander_ep, sit(4));
+        deliver(&mut server);
+        server.tick(TICK_DT);
+        assert_eq!(action(&server, sitter), Action::None);
+        assert_eq!(action(&server, stander), Action::Sit(0));
+    }
+
     #[test]
     fn walking_into_the_office_door_enters_and_is_saved() {
         let store = MemoryStore::new();
@@ -855,6 +1181,7 @@ mod tests {
                     direction: Vec3::new((i as f32 * 0.07).sin(), 0.0, 1.0).normalize(),
                     run: i > 80,
                     jump: i % 40 == 10,
+                    ..Default::default()
                 }
             } else {
                 MoveInput::default()
@@ -891,6 +1218,7 @@ mod tests {
                         vertical_speed: st.vertical_speed,
                         ground_speed: st.ground_speed,
                         on_ground: st.on_ground,
+                        ..Default::default()
                     },
                     zone: st.zone,
                 };

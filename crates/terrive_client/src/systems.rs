@@ -3,7 +3,7 @@
 use terrive_core::ecs::World;
 use terrive_platform::Key;
 use terrive_render::Draw;
-use terrive_shared::components::{InZone, Motion, MoveInput, Transform};
+use terrive_shared::components::{InZone, Motion, MoveInput, Pose, Transform};
 use terrive_shared::map::{OUTDOOR, ZoneId};
 
 use crate::Meshes;
@@ -37,6 +37,8 @@ pub fn player_input(world: &mut World, dt: f32) {
             direction: (forward * ahead + right * side).normalize(),
             run: input.held(Key::Shift),
             jump: input.pressed(Key::Space),
+            // 동작은 player_actions가 채운다
+            ..Default::default()
         };
 
         let players: Vec<_> = world.query::<LocalPlayer>().map(|(e, _)| e).collect();
@@ -56,6 +58,7 @@ fn axis(input: &Input, positive: &[Key], negative: &[Key]) -> f32 {
 /// 걸음 속도에 맞춰 다리·몸 흔들림 진행
 pub fn walk_animation(world: &mut World, dt: f32) {
     for (_, anim, motion) in world.query2_mut::<WalkAnim, Motion>() {
+        anim.clock = (anim.clock + dt) % 1000.0;
         if motion.ground_speed > 0.01 {
             anim.phase += dt * motion.ground_speed * 2.2;
         } else {
@@ -110,6 +113,7 @@ pub fn collect_draws(world: &World, zone: ZoneId, out: &mut Vec<Draw>) {
             on_ground: true,
             ..Default::default()
         });
-        character::draw(t, look, &anim, &motion, meshes, out);
+        let pose = world.get::<Pose>(e).copied().unwrap_or_default();
+        character::draw(t, look, &anim, &motion, pose, meshes, out);
     }
 }

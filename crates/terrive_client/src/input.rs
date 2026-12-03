@@ -48,6 +48,12 @@ impl Input {
         self.pressed_this_frame.contains(&key)
     }
 
+    /// 모든 키를 놓은 것으로 (채팅창을 열 때)
+    pub fn release_all(&mut self) {
+        self.held.clear();
+        self.pressed_this_frame.clear();
+    }
+
     /// 프레임 끝에 호출
     pub fn end_frame(&mut self) {
         self.pressed_this_frame.clear();

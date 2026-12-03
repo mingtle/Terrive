@@ -1656,6 +1656,7 @@ name = "terrive_shared"
 version = "0.1.0"
 dependencies = [
  "terrive_core",
+ "terrive_math",
 ]
 
 [[package]]

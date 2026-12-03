@@ -336,10 +336,10 @@ mod tests {
     fn inverse_roundtrip() {
         let m = Mat4::from_trs(Vec3::new(3.0, -2.0, 5.0), 0.7, Vec3::new(2.0, 1.0, 0.5));
         let id = m * m.inverse().unwrap();
-        for c in 0..4 {
-            for r in 0..4 {
+        for (c, col) in id.cols.iter().enumerate() {
+            for (r, v) in col.iter().enumerate() {
                 let e = if c == r { 1.0 } else { 0.0 };
-                assert!((id.cols[c][r] - e).abs() < 1e-4);
+                assert!((v - e).abs() < 1e-4);
             }
         }
     }

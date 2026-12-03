@@ -9,8 +9,8 @@ use terrive_shared::components::{Motion, Pose, Transform};
 use terrive_shared::map::SEAT_HEIGHT;
 
 use crate::Meshes;
-use crate::components::{CharacterLook, WalkAnim};
-use crate::models::{CharacterRig, Tint};
+use crate::components::{Accessory, CharacterLook, WalkAnim};
+use crate::models::{CharacterRig, Feature, Tint};
 use crate::skeleton::{self, Blend, Bone, Drive};
 
 const EYE: Rgb = [0.08, 0.06, 0.10];
@@ -56,6 +56,49 @@ fn pants_color(outfit: Rgb) -> Rgb {
     [0, 1, 2].map(|i| outfit[i] * 0.35 + navy[i] * 0.65)
 }
 
+/// 두 눈 가운데 (모델 좌표): 깜빡일 때 이 높이를 중심으로 납작해진다
+const EYE_CENTER: Vec3 = Vec3::new(0.0, 1.41, 0.385);
+/// 모자 방울이 매달린 곳 (모델 좌표)
+const POMPOM_ROOT: Vec3 = Vec3::new(0.0, 1.9, -0.04);
+
+/// 사람마다 다른 0..1 값 (깜빡임·방울 흔들림이 다 같이 움직이지 않게)
+fn personal_seed(look: &CharacterLook) -> f32 {
+    let v =
+        look.outfit[0] * 17.31 + look.hat[1] * 31.73 + look.skin[2] * 11.17 + look.hair[0] * 5.3;
+    v.fract()
+}
+
+/// 눈 감은 정도 (0: 뜸, 1: 감음). 몇 초마다 0.14초 동안 깜빡이고, 가끔 두 번 깜빡인다.
+pub fn blink_amount(clock: f32, seed: f32) -> f32 {
+    let period = 3.2 + seed * 1.8;
+    let local = (clock + seed * 10.0) % period;
+    let tri = |t: f32| (1.0 - (t / 0.07 - 1.0).abs()).max(0.0);
+    let double = seed > 0.6;
+    if local < 0.14 {
+        tri(local)
+    } else if double && (0.22..0.36).contains(&local) {
+        tri(local - 0.22)
+    } else {
+        0.0
+    }
+}
+
+/// 모자 방울의 흔들림: 달리면 뒤로 젖혀지고, 걸음·점프·춤에 맞춰 출렁이며, 서 있으면 살랑인다
+fn pompom_swing(anim: &WalkAnim, motion: &Motion, blend: &Blend, seed: f32) -> Mat4 {
+    let run = (motion.ground_speed / 9.0).clamp(0.0, 1.0);
+    let walk = (motion.ground_speed / 5.0).clamp(0.0, 1.0);
+    let back = -0.5 * run - (anim.phase * 2.0).sin() * 0.18 * walk;
+    let side = (anim.clock * 1.7 + seed * 6.0).sin() * 0.06 * (1.0 - walk)
+        + (anim.clock * 8.0).sin() * 0.45 * blend.dance;
+    // 오를 때는 눌리고 내려올 때는 늘어난다
+    let squash = 1.0 + (-motion.vertical_speed * 0.035).clamp(-0.25, 0.25) * blend.air;
+    Mat4::from_translation(POMPOM_ROOT)
+        * Mat4::from_rotation_x(back)
+        * Mat4::from_rotation_z(side)
+        * Mat4::from_scale(Vec3::new(1.0 / squash.sqrt(), squash, 1.0 / squash.sqrt()))
+        * Mat4::from_translation(-POMPOM_ROOT)
+}
+
 /// 손이 있는 곳 (모델 좌표, 기본 자세): props.py의 손 위치
 const HAND_L: Vec3 = Vec3::new(0.295, 0.58, 0.01);
 const HAND_R: Vec3 = Vec3::new(-0.295, 0.58, 0.01);
@@ -83,23 +126,47 @@ fn draw_rigged(
     let base = Mat4::from_translation(t.position) * Mat4::from_rotation_y(t.yaw);
     let bones = body.part_matrices(base);
     let pants = pants_color(look.outfit);
-    for (bone, part, tint) in &rig.parts {
-        let color = match tint {
+    let seed = personal_seed(look);
+    // 손 흔들기·박수·춤 중에는 입을 벌리고 웃는다
+    let happy = blend.wave + blend.clap + blend.dance > 0.4;
+    let blink = Mat4::from_translation(EYE_CENTER)
+        * Mat4::from_scale(Vec3::new(
+            1.0,
+            1.0 - 0.9 * blink_amount(anim.clock, seed),
+            1.0,
+        ))
+        * Mat4::from_translation(-EYE_CENTER);
+    let pompom = pompom_swing(anim, motion, &blend, seed);
+    for rp in &rig.parts {
+        let feature = match rp.feature {
+            Feature::None => Mat4::IDENTITY,
+            Feature::Blink => blink,
+            Feature::Pompom => pompom,
+            Feature::MouthSmile if happy => continue,
+            Feature::MouthOpen if !happy => continue,
+            Feature::MouthSmile | Feature::MouthOpen => Mat4::IDENTITY,
+            Feature::Glasses if look.accessory != Accessory::Glasses => continue,
+            Feature::Scarf if look.accessory != Accessory::Scarf => continue,
+            Feature::Backpack if look.accessory != Accessory::Backpack => continue,
+            Feature::Glasses | Feature::Scarf | Feature::Backpack => Mat4::IDENTITY,
+        };
+        let color = match rp.tint {
             Some(Tint::Skin) => look.skin,
             Some(Tint::Outfit) | Some(Tint::Any) | Some(Tint::Wall) | Some(Tint::Roof) => {
                 look.outfit
             }
             Some(Tint::Pants) => pants,
             Some(Tint::Hat) => look.hat,
-            None => part.color,
+            Some(Tint::Hair) => look.hair,
+            None => rp.part.color,
         };
         out.push(Draw {
-            mesh: part.mesh,
-            transform: bones[bone.index()] * part.local,
+            mesh: rp.part.mesh,
+            transform: bones[rp.bone.index()] * feature * rp.part.local,
             color,
-            outline: part.outline,
+            outline: rp.part.outline,
             glow: 0.0,
-            surface: part.surface,
+            surface: rp.part.surface,
         });
     }
 
@@ -354,5 +421,25 @@ fn arm_angles(pose: Pose, side: f32, time: f32, walk_swing: f32) -> (f32, f32) {
         Pose::Sit => (0.1, -0.7),
         // 두 손으로 낚싯대를 앞에 쥔다
         Pose::Fish => (0.05, -1.05),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 눈은 대부분 떠 있고, 한 주기 안에 한 번은 완전히 감는다
+    #[test]
+    fn blinks_are_short_and_complete() {
+        for seed in [0.1f32, 0.5, 0.9] {
+            let steps = 5000;
+            let period = 3.2 + seed * 1.8;
+            let samples: Vec<f32> = (0..steps)
+                .map(|i| blink_amount(i as f32 / steps as f32 * period, seed))
+                .collect();
+            let closed = samples.iter().filter(|&&b| b > 0.0).count() as f32 / steps as f32;
+            assert!(closed < 0.12, "너무 오래 감음: {closed}");
+            assert!(samples.iter().any(|&b| b > 0.95));
+        }
     }
 }

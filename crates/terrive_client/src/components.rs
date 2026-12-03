@@ -51,7 +51,33 @@ pub struct CharacterLook {
     pub outfit: Rgb,
     pub skin: Rgb,
     pub hat: Rgb,
+    pub hair: Rgb,
+    pub accessory: Accessory,
 }
+
+/// 사람마다 하나씩 다는 장식
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Accessory {
+    #[default]
+    None,
+    Glasses,
+    Scarf,
+    Backpack,
+}
+
+const ACCESSORIES: [Accessory; 4] = [
+    Accessory::None,
+    Accessory::Glasses,
+    Accessory::Scarf,
+    Accessory::Backpack,
+];
+const HAIRS: [Rgb; 5] = [
+    [0.30, 0.20, 0.14],
+    [0.12, 0.10, 0.10],
+    [0.55, 0.35, 0.18],
+    [0.85, 0.65, 0.35],
+    [0.60, 0.25, 0.18],
+];
 
 const OUTFITS: [Rgb; 8] = [
     [0.95, 0.42, 0.32],
@@ -88,6 +114,8 @@ impl CharacterLook {
             outfit: OUTFITS[i % OUTFITS.len()],
             hat: HATS[i % HATS.len()],
             skin: SKINS[(i / 2) % SKINS.len()],
+            hair: HAIRS[(i / 3 + i) % HAIRS.len()],
+            accessory: ACCESSORIES[(i * 3 + i / 4) % ACCESSORIES.len()],
         }
     }
 }

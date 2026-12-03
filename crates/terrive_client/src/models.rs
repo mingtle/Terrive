@@ -138,6 +138,8 @@ pub enum Tint {
     Outfit,
     Pants,
     Hat,
+    /// 머리카락
+    Hair,
     /// 건물 벽 색
     Wall,
     /// 건물 지붕 색
@@ -187,10 +189,59 @@ impl Kit {
     }
 }
 
-/// 뼈대가 있는 캐릭터 모델: 부위마다 붙은 뼈와 칠하는 방식
+/// 캐릭터 부위 중 게임이 따로 움직이거나 골라 쓰는 것
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Feature {
+    #[default]
+    None,
+    /// 눈과 반짝이: 깜빡일 때 납작해진다
+    Blink,
+    /// 모자 방울: 움직임에 따라 흔들린다
+    Pompom,
+    /// 다문 입 (평소)
+    MouthSmile,
+    /// 벌린 입 (신날 때)
+    MouthOpen,
+    Glasses,
+    Scarf,
+    Backpack,
+}
+
+impl Feature {
+    fn of(name: &str) -> Self {
+        if name.contains("blink") {
+            Feature::Blink
+        } else if name.contains("pompom") {
+            Feature::Pompom
+        } else if name.contains("mouth_smile") {
+            Feature::MouthSmile
+        } else if name.contains("mouth_open") {
+            Feature::MouthOpen
+        } else if name.contains("acc_glasses") {
+            Feature::Glasses
+        } else if name.contains("acc_scarf") {
+            Feature::Scarf
+        } else if name.contains("acc_backpack") {
+            Feature::Backpack
+        } else {
+            Feature::None
+        }
+    }
+}
+
+/// 캐릭터 부위 하나: 붙은 뼈, 조각, 칠하는 방식, 따로 다루는 부위
+#[derive(Debug, Clone, Copy)]
+pub struct RigPart {
+    pub bone: Bone,
+    pub part: Part,
+    pub tint: Option<Tint>,
+    pub feature: Feature,
+}
+
+/// 뼈대가 있는 캐릭터 모델
 #[derive(Debug, Clone, Default)]
 pub struct CharacterRig {
-    pub parts: Vec<(Bone, Part, Option<Tint>)>,
+    pub parts: Vec<RigPart>,
 }
 
 /// 불러온 모델들
@@ -260,6 +311,7 @@ struct Look {
     surface: Surface,
     /// 캐릭터 부위가 붙은 뼈
     bone: Option<Bone>,
+    feature: Feature,
 }
 
 fn look_of(full: &str, color: Rgb) -> Look {
@@ -283,6 +335,8 @@ fn look_of(full: &str, color: Rgb) -> Look {
             Some(Tint::Pants)
         } else if name.contains("tint_hat") {
             Some(Tint::Hat)
+        } else if name.contains("tint_hair") {
+            Some(Tint::Hair)
         } else if name.contains("tint_wall") {
             Some(Tint::Wall)
         } else if name.contains("tint_roof") {
@@ -293,6 +347,7 @@ fn look_of(full: &str, color: Rgb) -> Look {
             None
         },
         bone: Bone::from_name(full),
+        feature: Feature::of(name),
         surface: if name.contains("leaves") || name.contains("sway") {
             Surface::Foliage
         } else if name.contains("awning") || name.contains("scallop") || name.contains("cloth") {
@@ -336,9 +391,9 @@ fn rig(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Option<CharacterRi
         let Some(bone) = look.bone else {
             continue;
         };
-        rig.parts.push((
+        rig.parts.push(RigPart {
             bone,
-            Part {
+            part: Part {
                 mesh: renderer.upload_mesh(&mesh),
                 local: Mat4::IDENTITY,
                 color: look.color,
@@ -346,8 +401,9 @@ fn rig(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Option<CharacterRi
                 night: look.night,
                 surface: look.surface,
             },
-            look.tint,
-        ));
+            tint: look.tint,
+            feature: look.feature,
+        });
     }
     (!rig.parts.is_empty()).then_some(rig)
 }
@@ -503,8 +559,29 @@ mod tests {
         for bone in crate::skeleton::BONES {
             assert!(groups.iter().any(|(l, _)| l.bone == Some(bone)), "{bone:?}");
         }
-        for tint in [Tint::Skin, Tint::Outfit, Tint::Pants, Tint::Hat] {
+        for tint in [Tint::Skin, Tint::Outfit, Tint::Pants, Tint::Hat, Tint::Hair] {
             assert!(groups.iter().any(|(l, _)| l.tint == Some(tint)), "{tint:?}");
         }
+        for feature in [
+            Feature::Blink,
+            Feature::Pompom,
+            Feature::MouthSmile,
+            Feature::MouthOpen,
+            Feature::Glasses,
+            Feature::Scarf,
+            Feature::Backpack,
+        ] {
+            assert!(
+                groups.iter().any(|(l, _)| l.feature == feature),
+                "{feature:?}"
+            );
+        }
+        // 눈썹은 눈과 색이 같아도 깜빡이지 않는다
+        assert!(
+            groups
+                .iter()
+                .filter(|(l, _)| l.feature == Feature::Blink)
+                .all(|(l, _)| l.bone == Some(Bone::Head))
+        );
     }
 }

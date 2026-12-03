@@ -546,7 +546,9 @@ def character():
              tint_pants=(0.30, 0.35, 0.55), tint_hat=(0.25, 0.45, 0.95),
              eye=(0.07, 0.05, 0.09), shine=(1.0, 1.0, 1.0), cheek=(1.0, 0.55, 0.55),
              mouth=(0.45, 0.15, 0.18), hair=(0.30, 0.20, 0.14), shoe=(0.36, 0.24, 0.20),
-             sock=(0.97, 0.96, 0.92), button=(1.0, 0.95, 0.80), pom=(1.0, 1.0, 1.0))
+             sock=(0.97, 0.96, 0.92), button=(1.0, 0.95, 0.80), pom=(1.0, 1.0, 1.0),
+             tongue=(0.95, 0.45, 0.45), frame=(0.15, 0.13, 0.16), lens=(0.85, 0.95, 1.0),
+             bag=(0.62, 0.42, 0.28), bag_dark=(0.45, 0.30, 0.2), tint_hair=(0.30, 0.20, 0.14))
     # 엉덩이: 바지
     gbox("hips__pants_tint_pants", (0, 0.5, 0), (0.42, 0.2, 0.32), m["tint_pants"],
          bevel=0.08, segments=3)
@@ -561,26 +563,69 @@ def character():
         gball("head__ear_tint_skin", (x, 1.38, -0.02), 0.075, m["tint_skin"],
               scale=(0.7, 1, 1), segments=10, rings=8)
     for x in (-0.15, 0.15):
-        gball("head__eye_noline", (x, 1.41, 0.385), 0.06, m["eye"], scale=(0.85, 1.35, 0.5),
-              segments=12, rings=8)
-        gball("head__shine_noline", (x + 0.02, 1.45, 0.41), 0.018, m["shine"],
+        # 눈과 반짝이는 깜빡일 때 함께 납작해진다 (게임이 "blink"를 찾는다)
+        gball("head__eye_blink_noline", (x, 1.41, 0.385), 0.06, m["eye"],
+              scale=(0.85, 1.35, 0.5), segments=12, rings=8)
+        gball("head__shine_blink_noline", (x + 0.02, 1.45, 0.41), 0.018, m["shine"],
               segments=8, rings=6)
         gball("head__cheek_noline", (x * 1.75, 1.3, 0.34), 0.06, m["cheek"],
               scale=(1.1, 0.6, 0.4), segments=10, rings=6)
         bx = box("head__brow_noline", (0.08, 0.012, 0.02), g(x, 1.53, 0.385))
         bx.rotation_euler = (math.radians(-12), 0, math.radians(8 if x > 0 else -8))
         finish(bx, m["eye"])
-    gball("head__mouth_noline", (0, 1.285, 0.405), 0.03, m["mouth"], scale=(1.3, 0.55, 0.4),
-          segments=10, rings=6)
-    for x, y, r in ((-0.2, 1.62, 0.12), (-0.05, 1.64, 0.13), (0.1, 1.635, 0.12), (0.24, 1.6, 0.1)):
-        gball("head__hair", (x, y, 0.27), r, m["hair"], scale=(1, 0.8, 0.8), segments=12, rings=8)
+    # 입: 평소엔 작게 다문 입, 신나면(손 흔들기·박수·춤) 벌린 입
+    gball("head__mouth_smile_noline", (0, 1.285, 0.405), 0.03, m["mouth"],
+          scale=(1.3, 0.55, 0.4), segments=10, rings=6)
+    gball("head__mouth_open_noline", (0, 1.275, 0.398), 0.05, m["mouth"],
+          scale=(1.05, 0.85, 0.42), segments=12, rings=8)
+    gball("head__mouth_open_tongue_noline", (0, 1.255, 0.41), 0.026, m["tongue"],
+          scale=(1.2, 0.6, 0.5), segments=8, rings=6)
+    # 머리카락: 비니 아래로 옆머리와 뒷머리가 보인다
+    for side in (-1, 1):
+        for y, z, r in ((1.52, 0.16, 0.1), (1.5, -0.02, 0.12), (1.5, -0.2, 0.12)):
+            gball("head__hair_tint_hair", (side * 0.35, y, z), r, m["tint_hair"],
+                  scale=(0.7, 1.0, 1.0), segments=12, rings=8)
+    gball("head__hair_tint_hair", (0, 1.48, -0.3), 0.3, m["tint_hair"], scale=(1.15, 0.45, 0.5),
+          segments=16, rings=10)
     dome("head__beanie_tint_hat", (0, 1.58, -0.02), 0.455, 0.82, m["tint_hat"])
     bpy.ops.mesh.primitive_torus_add(major_radius=0.44, minor_radius=0.065, major_segments=28,
                                      minor_segments=10, location=g(0, 1.59, -0.02))
     brim = bpy.context.active_object
     brim.name = "head__brim_tint_hat"
     finish(brim, m["tint_hat"], smooth_angle=80)
+    # 방울: 움직임에 따라 따로 흔들린다 (게임이 "pompom"을 찾는다)
     gball("head__pompom", (0, 1.99, -0.04), 0.09, m["pom"], segments=12, rings=8)
+    # 장식 (사람마다 하나): 안경, 목도리, 배낭
+    for x in (-0.15, 0.15):
+        bpy.ops.mesh.primitive_torus_add(major_radius=0.085, minor_radius=0.013,
+                                         major_segments=20, minor_segments=6,
+                                         location=g(x, 1.41, 0.43))
+        ring = bpy.context.active_object
+        ring.name = "head__acc_glasses_frame"
+        ring.rotation_euler = (math.pi / 2, 0, 0)
+        finish(ring, m["frame"], smooth_angle=80)
+        gball("head__acc_glasses_lens_noline", (x, 1.41, 0.425), 0.08, m["lens"],
+              scale=(1.0, 1.0, 0.12), segments=14, rings=6)
+    gbox("head__acc_glasses_frame", (0, 1.43, 0.435), (0.1, 0.022, 0.02), m["frame"])
+    bpy.ops.mesh.primitive_torus_add(major_radius=0.17, minor_radius=0.075, major_segments=24,
+                                     minor_segments=10, location=g(0, 0.97, 0.0))
+    scarf = bpy.context.active_object
+    scarf.name = "chest__acc_scarf_tint_hat"
+    scarf.scale = (1.0, 0.9, 1.0)
+    finish(scarf, m["tint_hat"], smooth_angle=80)
+    tail = box("chest__acc_scarf_tint_hat", (0.11, 0.05, 0.26), g(0.09, 0.84, 0.19))
+    tail.rotation_euler = (math.radians(-10), 0, math.radians(-8))
+    finish(tail, m["tint_hat"], bevel=0.02)
+    gbox("chest__acc_backpack_bag", (0, 0.78, -0.24), (0.34, 0.36, 0.16), m["bag"], bevel=0.06,
+         segments=3)
+    gbox("chest__acc_backpack_pocket", (0, 0.7, -0.33), (0.24, 0.16, 0.05), m["bag_dark"],
+         bevel=0.02)
+    gbox("chest__acc_backpack_flap", (0, 0.93, -0.27), (0.3, 0.08, 0.14), m["bag_dark"],
+         bevel=0.03)
+    for x in (-0.11, 0.11):
+        st = box("chest__acc_backpack_strap", (0.05, 0.025, 0.3), g(x, 0.84, 0.19))
+        st.rotation_euler = (math.radians(-8), 0, 0)
+        finish(st, m["bag_dark"])
     # 팔: 소매(옷), 팔뚝과 손(피부). 관절에서 아래로 늘어뜨린 자세가 기본.
     for side, name in ((1, "l"), (-1, "r")):
         x = 0.27 * side

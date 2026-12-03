@@ -272,17 +272,17 @@ fn update_remote(world: &mut World, net: &mut NetClient, tick: u32, state: &Enti
         yaw: state.yaw,
     };
     let motion = body_of(state).motion;
-    if let Some(&e) = net.remotes.get(&state.id) {
-        if world.is_alive(e) {
-            if let Some(interp) = world.get_mut::<Interpolated>(e) {
-                interp.buffer.push(sample);
-                interp.age = 0.0;
-            }
-            world.insert(e, motion);
-            world.insert(e, InZone(state.zone));
-            world.insert(e, CharacterLook::from_index(state.look));
-            return;
+    if let Some(&e) = net.remotes.get(&state.id)
+        && world.is_alive(e)
+    {
+        if let Some(interp) = world.get_mut::<Interpolated>(e) {
+            interp.buffer.push(sample);
+            interp.age = 0.0;
         }
+        world.insert(e, motion);
+        world.insert(e, InZone(state.zone));
+        world.insert(e, CharacterLook::from_index(state.look));
+        return;
     }
     let mut interp = Interpolated::default();
     interp.buffer.push(sample);
@@ -292,7 +292,7 @@ fn update_remote(world: &mut World, net: &mut NetClient, tick: u32, state: &Enti
         interp,
         WalkAnim::default(),
         CharacterLook::from_index(state.look),
-        Remote { id: state.id },
+        Remote,
         InZone(state.zone),
     ));
     net.remotes.insert(state.id, e);

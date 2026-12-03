@@ -65,11 +65,9 @@ impl CharacterLook {
     }
 }
 
-/// 서버에서 온 다른 플레이어 (서버 엔티티 번호)
+/// 서버에서 온 다른 플레이어 (서버 엔티티 번호는 NetClient가 기억한다)
 #[derive(Debug, Clone, Copy)]
-pub struct Remote {
-    pub id: u64,
-}
+pub struct Remote;
 
 /// 서버가 알려준 지난 상태들. 화면에는 약간 과거 시점을 매끄럽게 이어서 그린다.
 #[derive(Debug, Clone, Default)]

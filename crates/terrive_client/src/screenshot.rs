@@ -4,6 +4,7 @@
 //!
 //! 사용: terrive_client --screenshot <폴더>
 
+use std::f32::consts::PI;
 use std::path::Path;
 
 use terrive_core::WorldClock;
@@ -106,13 +107,13 @@ const PEOPLE: [(ZoneId, f32, f32, f32, u8, bool); 14] = [
     (OUTDOOR, -10.0, 0.8, -1.6, 5, true),
     (OUTDOOR, 9.0, -1.0, 1.6, 6, false),
     // 사무실: 책상 앞, 통로, 회의 탁자
-    (OFFICE, -8.0, -2.3, 3.14, 1, false),
-    (OFFICE, -4.5, 0.7, 3.14, 2, false),
-    (OFFICE, 4.5, -2.3, 3.14, 3, false),
-    (OFFICE, 8.0, 3.7, 3.14, 5, false),
-    (OFFICE, 0.0, 2.0, 3.14, 0, true),
-    (OFFICE, -1.3, -4.4, 3.14, 6, false),
-    (OFFICE, 1.3, -4.4, 3.14, 7, false),
+    (OFFICE, -8.0, -2.3, PI, 1, false),
+    (OFFICE, -4.5, 0.7, PI, 2, false),
+    (OFFICE, 4.5, -2.3, PI, 3, false),
+    (OFFICE, 8.0, 3.7, PI, 5, false),
+    (OFFICE, 0.0, 2.0, PI, 0, true),
+    (OFFICE, -1.3, -4.4, PI, 6, false),
+    (OFFICE, 1.3, -4.4, PI, 7, false),
 ];
 
 pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {

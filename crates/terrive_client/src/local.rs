@@ -92,14 +92,14 @@ pub fn local_simulation(world: &mut World, dt: f32) {
                 sim.visual_offset = Vec3::ZERO;
             }
 
-            if let Some(net) = world.try_resource_mut::<NetClient>() {
-                if matches!(net.state, NetState::Connected { .. }) {
-                    let frames = sim.predictor.unacked(MAX_INPUTS_PER_PACKET);
-                    if let Some(last) = frames.last() {
-                        net.note_input_sent(last.seq);
-                    }
-                    net.send(&ClientMsg::Input { frames });
+            if let Some(net) = world.try_resource_mut::<NetClient>()
+                && matches!(net.state, NetState::Connected { .. })
+            {
+                let frames = sim.predictor.unacked(MAX_INPUTS_PER_PACKET);
+                if let Some(last) = frames.last() {
+                    net.note_input_sent(last.seq);
                 }
+                net.send(&ClientMsg::Input { frames });
             }
         }
 

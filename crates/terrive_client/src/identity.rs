@@ -11,10 +11,10 @@ use terrive_shared::protocol::TOKEN_LEN;
 pub fn load_or_create(profile: &str) -> std::io::Result<[u8; TOKEN_LEN]> {
     let path = token_path(profile)?;
     if let Ok(text) = std::fs::read_to_string(&path) {
-        if let Some(bytes) = from_hex(&text) {
-            if let Ok(token) = <[u8; TOKEN_LEN]>::try_from(bytes.as_slice()) {
-                return Ok(token);
-            }
+        if let Some(bytes) = from_hex(&text)
+            && let Ok(token) = <[u8; TOKEN_LEN]>::try_from(bytes.as_slice())
+        {
+            return Ok(token);
         }
         eprintln!(
             "[계정] 토큰 파일이 손상되어 새로 만듭니다: {}",

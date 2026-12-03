@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+terrive_core = { path = "crates/terrive_core" }
+terrive_math = { path = "crates/terrive_math" }
+terrive_shared = { path = "crates/terrive_shared" }
+terrive_platform = { path = "crates/terrive_platform" }
+terrive_render = { path = "crates/terrive_render" }
+
+# 외부 부품: 반드시 terrive_* 래퍼 크레이트 안에서만 사용한다.
+winit = "0.30"
+wgpu = "25"
+raw-window-handle = "0.6"
+pollster = "0.4"

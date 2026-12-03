@@ -1,0 +1,166 @@
+//! 메시 데이터와 기본 도형. 정점 = 위치(3) + 법선(3) + 외곽선용 부드러운 법선(3)
+
+use std::collections::HashMap;
+
+use terrive_math::Vec3;
+
+pub(crate) const FLOATS_PER_VERTEX: usize = 9;
+
+#[derive(Debug, Clone, Default)]
+pub struct MeshData {
+    positions: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    pub(crate) indices: Vec<u32>,
+}
+
+impl MeshData {
+    fn push_vertex(&mut self, p: Vec3, n: Vec3) -> u32 {
+        self.positions.push(p);
+        self.normals.push(n);
+        (self.positions.len() - 1) as u32
+    }
+
+    fn push_tri(&mut self, a: u32, b: u32, c: u32) {
+        self.indices.extend_from_slice(&[a, b, c]);
+    }
+
+    /// 사각형 한 장. u × v 방향이 앞면.
+    fn push_quad(&mut self, corner: Vec3, u: Vec3, v: Vec3) {
+        let n = u.cross(v).normalize();
+        let a = self.push_vertex(corner, n);
+        let b = self.push_vertex(corner + u, n);
+        let c = self.push_vertex(corner + u + v, n);
+        let d = self.push_vertex(corner + v, n);
+        self.push_tri(a, b, c);
+        self.push_tri(a, c, d);
+    }
+
+    /// XZ 평면, 중심 원점, 위(+Y)를 향함.
+    pub fn plane(size: f32, divisions: u32) -> MeshData {
+        let mut m = MeshData::default();
+        let step = size / divisions as f32;
+        let half = size * 0.5;
+        for i in 0..divisions {
+            for j in 0..divisions {
+                let corner = Vec3::new(-half + i as f32 * step, 0.0, -half + j as f32 * step);
+                m.push_quad(corner, Vec3::Z * step, Vec3::X * step);
+            }
+        }
+        m
+    }
+
+    /// 한 변 1, 중심 원점.
+    pub fn cube() -> MeshData {
+        let mut m = MeshData::default();
+        let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+        let faces = [
+            (x, y, z),
+            (-x, z, y),
+            (y, z, x),
+            (-y, x, z),
+            (z, x, y),
+            (-z, y, x),
+        ];
+        for (n, u, v) in faces {
+            let corner = n * 0.5 - u * 0.5 - v * 0.5;
+            m.push_quad(corner, u, v);
+        }
+        m
+    }
+
+    /// 지름 1, 중심 원점.
+    pub fn sphere(segments: u32, rings: u32) -> MeshData {
+        let mut m = MeshData::default();
+        for r in 0..=rings {
+            let phi = std::f32::consts::PI * r as f32 / rings as f32;
+            for s in 0..=segments {
+                let theta = std::f32::consts::TAU * s as f32 / segments as f32;
+                let n = Vec3::new(phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin());
+                m.push_vertex(n * 0.5, n);
+            }
+        }
+        let row = segments + 1;
+        for r in 0..rings {
+            for s in 0..segments {
+                let a = r * row + s;
+                let b = a + row;
+                let c = a + 1;
+                let d = b + 1;
+                m.push_tri(a, c, b);
+                m.push_tri(c, d, b);
+            }
+        }
+        m
+    }
+
+    /// 밑면 지름 1 (y=0), 꼭대기 y=1. 면마다 각진 로우폴리 명암.
+    pub fn cone(segments: u32) -> MeshData {
+        let mut m = MeshData::default();
+        let apex = Vec3::new(0.0, 1.0, 0.0);
+        let ring = |i: u32| {
+            let t = std::f32::consts::TAU * i as f32 / segments as f32;
+            Vec3::new(t.cos() * 0.5, 0.0, t.sin() * 0.5)
+        };
+        for i in 0..segments {
+            let (p0, p1) = (ring(i), ring(i + 1));
+            let n = (apex - p0).cross(p1 - p0).normalize();
+            let a = m.push_vertex(p0, n);
+            let b = m.push_vertex(apex, n);
+            let c = m.push_vertex(p1, n);
+            m.push_tri(a, b, c);
+
+            let down = -Vec3::Y;
+            let a = m.push_vertex(Vec3::ZERO, down);
+            let b = m.push_vertex(p0, down);
+            let c = m.push_vertex(p1, down);
+            m.push_tri(a, b, c);
+        }
+        m
+    }
+
+    /// GPU로 보낼 정점 배열. 같은 위치의 법선을 평균내 외곽선용 법선을 만든다
+    /// (각진 모서리에서 외곽선이 끊어지지 않게 하기 위함).
+    pub(crate) fn vertex_floats(&self) -> Vec<f32> {
+        let key = |p: Vec3| (p.x.to_bits(), p.y.to_bits(), p.z.to_bits());
+        let mut sums: HashMap<(u32, u32, u32), Vec3> = HashMap::new();
+        for (p, n) in self.positions.iter().zip(&self.normals) {
+            *sums.entry(key(*p)).or_default() += *n;
+        }
+        let mut out = Vec::with_capacity(self.positions.len() * FLOATS_PER_VERTEX);
+        for (p, n) in self.positions.iter().zip(&self.normals) {
+            let smooth = sums[&key(*p)].normalize();
+            out.extend_from_slice(&[p.x, p.y, p.z, n.x, n.y, n.z, smooth.x, smooth.y, smooth.z]);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 모든 삼각형의 감김 방향이 바깥(법선 방향)을 향하는지 확인
+    fn assert_outward(m: &MeshData) {
+        for t in m.indices.chunks(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| m.positions[t[i] as usize]);
+            let face = (b - a).cross(c - a);
+            assert!(face.dot(m.normals[t[0] as usize]) > 0.0, "뒤집힌 삼각형");
+        }
+    }
+
+    #[test]
+    fn winding() {
+        assert_outward(&MeshData::cube());
+        assert_outward(&MeshData::plane(10.0, 4));
+        assert_outward(&MeshData::cone(8));
+        let s = MeshData::sphere(12, 8);
+        // 극점의 퇴화 삼각형은 제외
+        for t in s.indices.chunks(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| s.positions[t[i] as usize]);
+            let face = (b - a).cross(c - a);
+            if face.length() > 1e-6 {
+                assert!(face.dot(a + b + c) > 0.0);
+            }
+        }
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "terrive_client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+terrive_core.workspace = true
+terrive_shared.workspace = true
+terrive_platform.workspace = true
+terrive_render.workspace = true
+terrive_math.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "terrive_server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+terrive_core.workspace = true
+terrive_shared.workspace = true

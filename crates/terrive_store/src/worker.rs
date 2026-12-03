@@ -28,6 +28,10 @@ pub enum Job {
         account: u64,
         plots: Vec<GardenRecord>,
     },
+    SaveRaceBest {
+        account: u64,
+        ms: u32,
+    },
     SaveHome {
         account: u64,
         pieces: Vec<DecorRecord>,
@@ -78,6 +82,11 @@ impl StoreWorker {
                         Job::SaveWallet { account, wallet } => {
                             if let Err(e) = store.save_wallet(account, &wallet) {
                                 eprintln!("[store] 지갑 저장 실패 (계정 {account}): {e}");
+                            }
+                        }
+                        Job::SaveRaceBest { account, ms } => {
+                            if let Err(e) = store.save_race_best(account, ms) {
+                                eprintln!("[store] 달리기 기록 저장 실패 (계정 {account}): {e}");
                             }
                         }
                         Job::SaveGarden { account, plots } => {

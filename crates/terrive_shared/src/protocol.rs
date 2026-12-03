@@ -106,7 +106,14 @@ pub enum ClientMsg {
         request: u32,
         slot: u8,
     },
+    /// 출발 깃발 앞에서 달리기 경주를 시작한다 (달리는 중이면 그만둔다)
+    Race {
+        request: u32,
+    },
 }
+
+/// 달리는 중이 아님
+pub const NOT_RACING: u8 = u8::MAX;
 
 /// 화분 하나의 보이는 상태
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +243,15 @@ pub enum ServerMsg {
     Garden {
         zone: u16,
         plots: Vec<PlotView>,
+    },
+    /// 내 경주: 다음에 지날 깃발 번호 (NOT_RACING이면 달리는 중이 아님)와 지금까지 걸린 시간
+    Race {
+        next: u8,
+        elapsed_ms: u32,
+    },
+    /// 달리기 순위표 (빠른 순, (이름, 밀리초))
+    RaceBoard {
+        entries: Vec<(String, u32)>,
     },
     /// 운동장 공 (바깥에 있는 사람에게 스냅샷과 함께 보낸다)
     Ball {
@@ -385,6 +401,11 @@ impl ClientMsg {
                 w.u32(*request).u8(*slot);
                 w
             }
+            ClientMsg::Race { request } => {
+                let mut w = header(14);
+                w.u32(*request);
+                w
+            }
             ClientMsg::WhoIs { ids } => {
                 debug_assert!(ids.len() <= MAX_WHOIS);
                 let mut w = header(5);
@@ -469,6 +490,7 @@ impl ClientMsg {
             9 => ClientMsg::LeaveHome { request: r.u32()? },
             10 => ClientMsg::ListHomes,
             12 => ClientMsg::Reel { request: r.u32()? },
+            14 => ClientMsg::Race { request: r.u32()? },
             13 => ClientMsg::Tend {
                 request: r.u32()?,
                 slot: r.u8()?,
@@ -587,6 +609,20 @@ impl ServerMsg {
             ServerMsg::Fishing { state } => {
                 let mut w = header(11);
                 w.u8(*state as u8);
+                w
+            }
+            ServerMsg::Race { next, elapsed_ms } => {
+                let mut w = header(14);
+                w.u8(*next).u32(*elapsed_ms);
+                w
+            }
+            ServerMsg::RaceBoard { entries } => {
+                debug_assert!(entries.len() <= crate::race::LEADERBOARD);
+                let mut w = header(15);
+                w.u8(entries.len() as u8);
+                for (name, ms) in entries {
+                    w.string(name).u32(*ms);
+                }
                 w
             }
             ServerMsg::Garden { zone, plots } => {
@@ -743,6 +779,21 @@ impl ServerMsg {
                     _ => return None,
                 },
             },
+            14 => ServerMsg::Race {
+                next: r.u8()?,
+                elapsed_ms: r.u32()?,
+            },
+            15 => {
+                let count = r.u8()? as usize;
+                if count > crate::race::LEADERBOARD {
+                    return None;
+                }
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    entries.push((r.string()?, r.u32()?));
+                }
+                ServerMsg::RaceBoard { entries }
+            }
             13 => {
                 let zone = r.u16()?;
                 let count = r.u8()? as usize;
@@ -877,6 +928,7 @@ mod tests {
                 request: 16,
                 slot: 2,
             },
+            ClientMsg::Race { request: 17 },
             ClientMsg::PickUp {
                 request: 14,
                 piece: 3,
@@ -935,6 +987,13 @@ mod tests {
             },
             ServerMsg::Fishing {
                 state: FishState::Bite,
+            },
+            ServerMsg::Race {
+                next: 2,
+                elapsed_ms: 41_250,
+            },
+            ServerMsg::RaceBoard {
+                entries: vec![("민트".into(), 61_000), ("하늘".into(), 72_500)],
             },
             ServerMsg::Garden {
                 zone: 1003,

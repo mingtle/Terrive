@@ -56,7 +56,7 @@ const SAMPLE_DECOR: [(u16, f32, f32, f32); 8] = [
     (items::CHAIR, 1.25, 1.0, -PI / 2.0),
 ];
 
-const SHOTS: [Shot; 15] = [
+const SHOTS: [Shot; 16] = [
     Shot {
         name: "1_morning_town",
         zone: OUTDOOR,
@@ -207,6 +207,16 @@ const SHOTS: [Shot; 15] = [
         distance: 19.0,
         weather: None,
     },
+    Shot {
+        name: "16_race",
+        zone: OUTDOOR,
+        hour: 16.0,
+        focus: (5.0, 5.0),
+        yaw: -0.6,
+        pitch: 0.35,
+        distance: 12.0,
+        weather: None,
+    },
 ];
 
 /// 인물별 자세. 앉는 사람은 지도의 자리 번호에 앉힌다 (자리 위치·방향을 따른다).
@@ -300,6 +310,13 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut ball = crate::play::BallView::default();
     ball.score = (2, 1);
     world.insert_resource(ball);
+    let mut race = crate::race::RaceView::default();
+    race.board = vec![
+        ("하늘".into(), 58_420),
+        ("민트".into(), 61_050),
+        ("도토리".into(), 74_900),
+    ];
+    world.insert_resource(race);
     world.insert_resource(terrive_shared::new_world_clock());
     world.insert_resource::<terrive_shared::map::SharedMap>(map.clone());
     scenery::spawn(&mut world, &map, &meshes);
@@ -447,6 +464,15 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             world.insert(me, Transform::at(Vec3::new(1.6, 0.0, 2.4)).with_yaw(-2.4));
             world.insert(me, InZone(shot.zone));
         }
+        let racing = shot.name == "16_race";
+        world.resource_mut::<crate::race::RaceView>().receive(
+            if racing {
+                4
+            } else {
+                terrive_shared::protocol::NOT_RACING
+            },
+            52_310,
+        );
         let festival = shot.name == "15_festival";
         if festival {
             for &p in &people[..7] {
@@ -481,6 +507,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             let mut l = environment::lighting(&clock);
             weather::apply(&mut l, &now);
             weather::particles(&now, camera.camera().target, 3.7, &meshes, &mut draws);
+            crate::race::draws(world.resource(), 1.0, &meshes, &mut draws);
             l
         };
         let status = hud::Status {

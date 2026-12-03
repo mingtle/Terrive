@@ -94,6 +94,9 @@ pub fn status_lines(world: &World, zone: terrive_shared::map::ZoneId, hour: f64)
     if zone != OUTDOOR {
         return lines;
     }
+    if let Some(line) = world.resource::<crate::race::RaceView>().status_line() {
+        lines.push(line);
+    }
     if festival_on(hour) {
         lines.push(format!(
             "광장 축제 중 ({}시까지) · 광장에서 춤추면 코인",

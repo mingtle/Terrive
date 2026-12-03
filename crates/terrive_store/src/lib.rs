@@ -36,6 +36,16 @@ pub struct Account {
     pub home: Vec<DecorRecord>,
     /// 집 화분
     pub garden: Vec<GardenRecord>,
+    /// 달리기 경주 가장 빠른 기록 (밀리초)
+    pub race_best: Option<u32>,
+}
+
+/// 순위표 한 줄
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaceRecord {
+    pub account: u64,
+    pub name: String,
+    pub ms: u32,
 }
 
 /// 화분 하나 (빈 화분은 저장하지 않는다)
@@ -109,6 +119,10 @@ pub trait Store: Send {
     fn save_home(&mut self, account: u64, pieces: &[DecorRecord]) -> Result<()>;
     /// 그날의 근무 기록을 저장한다 (같은 날이면 덮어쓴다)
     fn save_work_day(&mut self, account: u64, work: &WorkDayRecord) -> Result<()>;
+    /// 달리기 가장 빠른 기록을 바꾼다 (더 빠를 때만)
+    fn save_race_best(&mut self, account: u64, ms: u32) -> Result<()>;
+    /// 달리기 기록이 빠른 순으로 `limit`명
+    fn race_leaders(&mut self, limit: usize) -> Result<Vec<RaceRecord>>;
     fn load_world(&mut self) -> Result<Option<WorldRecord>>;
     fn save_world(&mut self, world: &WorldRecord) -> Result<()>;
     /// 로그에 보여줄 이름
@@ -257,6 +271,22 @@ pub(crate) fn check_store_contract(store: &mut dyn Store) {
     assert!(
         store.login(&token, "").unwrap().garden.is_empty(),
         "거둔 화분은 비워진다"
+    );
+
+    assert_eq!(store.login(&token, "").unwrap().race_best, None);
+    store.save_race_best(a.id, 70_000).unwrap();
+    store.save_race_best(a.id, 90_000).unwrap();
+    assert_eq!(
+        store.login(&token, "").unwrap().race_best,
+        Some(70_000),
+        "느린 기록은 무시"
+    );
+    let leaders = store.race_leaders(100).unwrap();
+    assert!(leaders.windows(2).all(|w| w[0].ms <= w[1].ms), "빠른 순");
+    assert!(
+        leaders
+            .iter()
+            .any(|r| r.account == a.id && r.ms == 70_000 && r.name == "민트")
     );
 
     let w = WorldRecord {

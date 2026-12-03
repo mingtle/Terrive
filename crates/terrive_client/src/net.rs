@@ -291,6 +291,18 @@ pub fn net_receive(world: &mut World, dt: f32) {
                     view.zone = Some(zone);
                     view.plots = plots;
                 }
+                ServerMsg::Race { next, elapsed_ms } => {
+                    world
+                        .resource_mut::<crate::race::RaceView>()
+                        .receive(next, elapsed_ms);
+                }
+                ServerMsg::RaceBoard { entries } => {
+                    world.resource_mut::<crate::race::RaceView>().board = entries
+                        .into_iter()
+                        .take(terrive_shared::race::LEADERBOARD)
+                        .map(|(name, ms)| (clean_text(&name, MAX_NAME_CHARS), ms))
+                        .collect();
+                }
                 ServerMsg::Fishing { state } => {
                     world.resource_mut::<crate::play::FishView>().state = state;
                 }

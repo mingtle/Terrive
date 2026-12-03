@@ -123,6 +123,26 @@ pub fn build(
             t.pivot = (0.5, 0.5);
             out.texts.push(t);
         }
+        // 달리기 출발 깃발 위 순위표
+        let start = terrive_shared::race::START + Vec3::Y * 3.4;
+        if horizontal_distance(start, me) <= SIGN_DISTANCE {
+            let lines = crate::race::board_lines(world.resource::<crate::race::RaceView>());
+            let count = lines.len();
+            for (i, line) in lines.into_iter().enumerate() {
+                let mut t = Text::new(
+                    line,
+                    Anchor::World {
+                        position: start + Vec3::Y * (0.42 * (count - i) as f32),
+                        lift: 0.0,
+                    },
+                    if i == 0 { 17.0 } else { 15.0 },
+                    [1.0, 1.0, 1.0, 1.0],
+                );
+                t.background = Some([0.15, 0.18, 0.25, 0.85]);
+                t.pivot = (0.5, 0.5);
+                out.texts.push(t);
+            }
+        }
         for b in &map.buildings {
             let Some(sign) = b.sign else { continue };
             let at = Vec3::new(

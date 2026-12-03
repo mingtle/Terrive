@@ -7,8 +7,8 @@ use postgres::{Client, NoTls};
 use terrive_math::Vec3;
 
 use crate::{
-    Account, CharacterRecord, DecorRecord, GardenRecord, Result, Store, TokenHash, WalletRecord,
-    WorkDayRecord, WorldRecord,
+    Account, CharacterRecord, DecorRecord, GardenRecord, RaceRecord, Result, Store, TokenHash,
+    WalletRecord, WorkDayRecord, WorldRecord,
 };
 
 /// 순서대로 한 번씩 적용되는 스키마 변경. 이미 배포된 항목은 고치지 말고 뒤에 추가한다.
@@ -79,6 +79,9 @@ const MIGRATIONS: &[&str] = &[
         updated     BIGINT NOT NULL,
         PRIMARY KEY (account_id, slot)
     );",
+    // 7: 달리기 가장 빠른 기록
+    "ALTER TABLE accounts ADD COLUMN race_best_ms INT;
+     CREATE INDEX accounts_race_best ON accounts (race_best_ms) WHERE race_best_ms IS NOT NULL;",
 ];
 
 pub struct PostgresStore {
@@ -160,11 +163,12 @@ impl Store for PostgresStore {
              ON CONFLICT (token_hash) DO UPDATE
                SET last_login = now(),
                    name = CASE WHEN $2 = '' THEN accounts.name ELSE $2 END
-             RETURNING id, name",
+             RETURNING id, name, race_best_ms",
             &[&token.as_slice(), &name],
         )?;
         let id: i64 = row.get(0);
         let name: String = row.get(1);
+        let race_best = row.get::<_, Option<i32>>(2).map(|ms| ms.max(0) as u32);
         let character = self
             .client
             .query_opt(
@@ -259,6 +263,7 @@ impl Store for PostgresStore {
             last_work_day,
             home,
             garden,
+            race_best,
         })
     }
 
@@ -302,6 +307,33 @@ impl Store for PostgresStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    fn save_race_best(&mut self, account: u64, ms: u32) -> Result<()> {
+        let ms = ms.min(i32::MAX as u32) as i32;
+        self.client.execute(
+            "UPDATE accounts SET race_best_ms = LEAST(COALESCE(race_best_ms, $2), $2)
+             WHERE id = $1",
+            &[&(account as i64), &ms],
+        )?;
+        Ok(())
+    }
+
+    fn race_leaders(&mut self, limit: usize) -> Result<Vec<RaceRecord>> {
+        Ok(self
+            .client
+            .query(
+                "SELECT id, name, race_best_ms FROM accounts
+                 WHERE race_best_ms IS NOT NULL ORDER BY race_best_ms, id LIMIT $1",
+                &[&(limit.min(i64::MAX as usize) as i64)],
+            )?
+            .iter()
+            .map(|r| RaceRecord {
+                account: r.get::<_, i64>(0) as u64,
+                name: r.get(1),
+                ms: r.get::<_, i32>(2).max(0) as u32,
+            })
+            .collect())
     }
 
     fn save_garden(&mut self, account: u64, plots: &[GardenRecord]) -> Result<()> {

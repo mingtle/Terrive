@@ -57,6 +57,7 @@ enum Nearby {
     Decor(u32),
     Plot(usize, terrive_shared::garden::Stage),
     Pond,
+    RaceStart,
     Seat(u16),
     None,
 }
@@ -173,6 +174,8 @@ pub fn player_actions(world: &mut World, dt: f32) {
         Nearby::Decor(id)
     } else if near_pond(zone, position) {
         Nearby::Pond
+    } else if terrive_shared::race::near_start(zone, position) {
+        Nearby::RaceStart
     } else if let Some(seat) = free_seat {
         Nearby::Seat(seat)
     } else {
@@ -217,6 +220,7 @@ pub fn player_actions(world: &mut World, dt: f32) {
         .iter()
         .any(|(i, _)| *i == FISHING_ROD);
     let fish_state = world.resource::<crate::play::FishView>().state;
+    let racing = world.resource::<crate::race::RaceView>().next.is_some();
     let state = world.resource_mut::<ActionState>();
     let mut list_homes = false;
     if interact {
@@ -256,6 +260,9 @@ pub fn player_actions(world: &mut World, dt: f32) {
                     state.set(Action::Fish);
                 }
                 Nearby::Pond => state.notify("낚싯대가 있어야 해요 (연못가 낚시터 매점)"),
+                Nearby::RaceStart => {
+                    request = Some(Box::new(|request| ClientMsg::Race { request }));
+                }
                 Nearby::None => state.notify("가까이에 쓸 수 있는 것이 없어요"),
             }
         }
@@ -369,6 +376,11 @@ pub fn player_actions(world: &mut World, dt: f32) {
         }),
         (_, _, Nearby::Seat(_)) => Some("F 앉기"),
         (_, _, Nearby::Pond) => Some("F 낚시"),
+        (_, _, Nearby::RaceStart) => Some(if racing {
+            "F 경주 그만두기"
+        } else {
+            "F 달리기 경주 출발"
+        }),
         _ => None,
     };
     let action = state.current;

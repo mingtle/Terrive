@@ -12,6 +12,7 @@ mod input;
 mod local;
 mod net;
 mod play;
+mod race;
 mod scenery;
 mod screenshot;
 mod systems;
@@ -134,6 +135,7 @@ impl Client {
         world.insert_resource(home::HomeView::default());
         world.insert_resource(play::FishView::default());
         world.insert_resource(garden::GardenView::default());
+        world.insert_resource(race::RaceView::default());
         world.insert_resource(play::BallView::default());
         world.insert_resource(OrbitCamera::new());
 
@@ -241,6 +243,12 @@ impl Client {
                 &now,
                 camera.target,
                 seconds,
+                self.world.resource::<Meshes>(),
+                &mut self.draws,
+            );
+            race::draws(
+                self.world.resource::<race::RaceView>(),
+                seconds as f32 % 1000.0,
                 self.world.resource::<Meshes>(),
                 &mut self.draws,
             );

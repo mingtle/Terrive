@@ -3,6 +3,7 @@
 mod garden;
 mod home;
 mod play;
+mod race;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -87,6 +88,10 @@ struct Client {
     cast: Option<play::Cast>,
     /// 축제 중 광장에서 춤춘 게임 시간 (지급 단위로 쌓는다)
     festival_seconds: f64,
+    /// 달리는 중인 경주
+    race: Option<race::RaceRun>,
+    /// 달리기 가장 빠른 기록 (밀리초)
+    race_best: Option<u32>,
 }
 
 /// 한 번 더 보낼 말
@@ -126,6 +131,8 @@ pub struct Server {
     festival_was_on: bool,
     /// 계정별 오늘 축제에서 받은 코인 (날짜, 금액)
     festival_earned: HashMap<u64, (u64, i64)>,
+    /// 달리기 순위표 (계정, 이름, 밀리초), 빠른 순
+    race_board: Vec<(u64, String, u32)>,
 }
 
 impl Server {
@@ -147,6 +154,16 @@ impl Server {
             Err(e) => eprintln!("[server] 월드 상태를 불러오지 못함 (새로 시작): {e}"),
         }
         let festival_was_on = terrive_shared::play::festival_on(clock.hour());
+        let race_board = match store.race_leaders(terrive_shared::race::LEADERBOARD) {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|r| (r.account, r.name, r.ms))
+                .collect(),
+            Err(e) => {
+                eprintln!("[server] 달리기 순위표를 불러오지 못함: {e}");
+                Vec::new()
+            }
+        };
         world.insert_resource(clock);
 
         let map = WorldMap::shared();
@@ -186,6 +203,7 @@ impl Server {
             field_idle_ticks: 0,
             festival_was_on,
             festival_earned: HashMap::new(),
+            race_board,
         }
     }
 
@@ -251,6 +269,7 @@ impl Server {
             ClientMsg::PickUp { request, piece } => self.on_pickup(from, request, piece),
             ClientMsg::Reel { request } => self.on_reel(from, request),
             ClientMsg::Tend { request, slot } => self.on_tend(from, request, slot),
+            ClientMsg::Race { request } => self.on_race(from, request),
         }
     }
 
@@ -694,6 +713,8 @@ impl Server {
             return_to: map.house_entrances.first().copied().unwrap_or(Vec3::ZERO),
             cast: None,
             festival_seconds: 0.0,
+            race: None,
+            race_best: account.race_best,
         };
         let welcome = welcome(&client);
         self.clients.insert(addr, client);
@@ -706,6 +727,7 @@ impl Server {
         if let Some(c) = self.clients.get(&addr) {
             self.send(addr, &work_msg(c));
         }
+        self.send(addr, &self.race_board_msg());
     }
 
     fn character_record(&self, c: &Client) -> Option<CharacterRecord> {
@@ -844,6 +866,7 @@ impl Server {
         movement_system(&mut self.world, dt);
         self.update_work(dt);
         self.update_play(dt);
+        self.update_race();
     }
 
     /// 출근·퇴근 기록과 근무 시간, 시급 지급
@@ -1998,6 +2021,72 @@ mod tests {
             !fp.grow(body - 0.01).contains(p.x, p.z),
             "가구 안으로 들어가면 안 된다: {p:?} / {fp:?}"
         );
+    }
+
+    #[test]
+    fn race_checkpoints_in_order_and_leaderboard() {
+        use terrive_shared::race::{CHECKPOINTS, START};
+        let store = MemoryStore::new();
+        let (mut server, server_addr) = new_server(&store);
+        let mut a = client_of(server_addr);
+        let (me, account) = join(&mut server, server_addr, &mut a, 13);
+        let send = |ep: &mut SecureClient, msg: ClientMsg| ep.send(server_addr, &msg.encode());
+        let run = |s: &Server| s.clients.values().find(|c| c.id == account).unwrap().race;
+        let step = |s: &mut Server, at: Vec3| {
+            s.world.insert(me, Transform::at(at));
+            for _ in 0..30 {
+                s.tick(1.0 / 60.0);
+            }
+        };
+
+        // 출발 깃발에서 멀면 시작할 수 없다
+        server.world.insert(me, InZone(OUTDOOR));
+        server
+            .world
+            .insert(me, Transform::at(START + Vec3::X * 10.0));
+        send(&mut a, ClientMsg::Race { request: 1 });
+        deliver(&mut server);
+        assert!(run(&server).is_none());
+
+        server.world.insert(me, Transform::at(START));
+        send(&mut a, ClientMsg::Race { request: 2 });
+        deliver(&mut server);
+        assert_eq!(run(&server).unwrap().next, 0);
+
+        // 순서를 건너뛰면 세지 않는다
+        step(&mut server, CHECKPOINTS[1]);
+        assert_eq!(run(&server).unwrap().next, 0);
+        for (i, p) in CHECKPOINTS.iter().enumerate() {
+            step(&mut server, *p);
+            assert_eq!(run(&server).unwrap().next, i + 1);
+        }
+        step(&mut server, START);
+        assert!(run(&server).is_none(), "도착하면 경주가 끝난다");
+        assert_eq!(server.race_board.len(), 1);
+        assert_eq!(server.race_board[0].0, account);
+        let ms = server.race_board[0].2;
+        assert!((2_500..=3_000).contains(&ms), "틱으로 잰 시간: {ms}");
+        let board = drain(&mut a).into_iter().rev().find_map(|m| match m {
+            ServerMsg::RaceBoard { entries } => Some(entries),
+            _ => None,
+        });
+        assert_eq!(board.unwrap()[0].1, ms);
+
+        // 건물에 들어가면 경주가 끝난다
+        server.world.insert(me, Transform::at(START));
+        send(&mut a, ClientMsg::Race { request: 3 });
+        deliver(&mut server);
+        assert!(run(&server).is_some());
+        server.world.insert(me, InZone(home_zone_of(account)));
+        step(&mut server, Vec3::ZERO);
+        assert!(run(&server).is_none());
+
+        // 기록은 저장되고, 새 서버도 순위표를 불러온다
+        drop(server);
+        let saved = store.clone().login(&sha256(&[13; TOKEN_LEN]), "").unwrap();
+        assert_eq!(saved.race_best, Some(ms));
+        let (server, _) = new_server(&store);
+        assert_eq!(server.race_board[0].2, ms);
     }
 
     #[test]

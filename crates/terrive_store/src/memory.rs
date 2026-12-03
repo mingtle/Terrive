@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    Account, CharacterRecord, DecorRecord, GardenRecord, Result, Store, TokenHash, WalletRecord,
-    WorkDayRecord, WorldRecord,
+    Account, CharacterRecord, DecorRecord, GardenRecord, RaceRecord, Result, Store, TokenHash,
+    WalletRecord, WorkDayRecord, WorldRecord,
 };
 
 #[derive(Default)]
@@ -17,6 +17,7 @@ struct Inner {
     work_days: HashMap<(u64, u64), WorkDayRecord>,
     homes: HashMap<u64, Vec<DecorRecord>>,
     gardens: HashMap<u64, Vec<GardenRecord>>,
+    race_best: HashMap<u64, u32>,
     world: Option<WorldRecord>,
     next_id: u64,
 }
@@ -66,6 +67,7 @@ impl Store for MemoryStore {
                 .map(|(_, w)| *w),
             home: inner.homes.get(&id).cloned().unwrap_or_default(),
             garden: inner.gardens.get(&id).cloned().unwrap_or_default(),
+            race_best: inner.race_best.get(&id).copied(),
         })
     }
 
@@ -92,6 +94,31 @@ impl Store for MemoryStore {
     fn save_work_day(&mut self, account: u64, work: &WorkDayRecord) -> Result<()> {
         self.inner().work_days.insert((account, work.day), *work);
         Ok(())
+    }
+
+    fn save_race_best(&mut self, account: u64, ms: u32) -> Result<()> {
+        let mut inner = self.inner();
+        let best = inner.race_best.entry(account).or_insert(ms);
+        *best = (*best).min(ms);
+        Ok(())
+    }
+
+    fn race_leaders(&mut self, limit: usize) -> Result<Vec<RaceRecord>> {
+        let inner = self.inner();
+        let mut out: Vec<RaceRecord> = inner
+            .accounts
+            .values()
+            .filter_map(|(id, name)| {
+                Some(RaceRecord {
+                    account: *id,
+                    name: name.clone(),
+                    ms: *inner.race_best.get(id)?,
+                })
+            })
+            .collect();
+        out.sort_by_key(|r| (r.ms, r.account));
+        out.truncate(limit);
+        Ok(out)
     }
 
     fn load_world(&mut self) -> Result<Option<WorldRecord>> {

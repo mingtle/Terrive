@@ -13,6 +13,7 @@
 | `terrive_render` | 툰 렌더러 (wgpu를 감쌈) |
 | `terrive_client` | 게임 클라이언트 |
 | `terrive_server` | 권한 서버 |
+| `terrive_store` | 계정·캐릭터·월드 저장 (메모리 / PostgreSQL) |
 
 외부 크레이트는 `terrive_platform` / `terrive_render` 안에서만 쓴다. 언제든 교체할 수 있게 하기 위함이다.
 
@@ -26,6 +27,26 @@ cargo run -p terrive_client -- --offline          # 혼자
 cargo run -p terrive_client -- --lag 200 --jitter 40 --loss 5   # 지연 시뮬레이터 (왕복 200ms, 손실 5%)
 cargo run -p terrive_client -- --screenshot shots # 창 없이 스크린샷만 저장
 ```
+
+## 계정과 저장
+
+- 클라이언트는 처음 실행할 때 무작위 계정 토큰을 만들어 사용자 데이터 폴더에 보관한다
+  (Windows `%APPDATA%\Terrive\profiles\default`). `--profile 이름`으로 계정을 나눠 쓸 수 있다.
+- 서버는 토큰의 SHA-256 해시로 계정을 찾는다. 토큰 원문은 저장하지 않는다.
+- 캐릭터 위치·생김새와 월드 시각은 접속 종료 때와 10초마다 저장된다.
+- 데이터베이스 작업은 별도 스레드에서 처리해서 게임 루프가 멈추지 않는다.
+
+PostgreSQL로 저장하려면:
+
+```
+docker run -d --name terrive-db -e POSTGRES_USER=terrive -e POSTGRES_PASSWORD=비밀번호 -e POSTGRES_DB=terrive -p 5432:5432 postgres:17
+cargo run -p terrive_server -- --db postgres://terrive:비밀번호@localhost/terrive
+```
+
+`--db`가 없으면 메모리에만 저장한다 (서버를 끄면 사라짐). 표는 처음 연결할 때 자동으로 만들어진다.
+
+> 현재 통신은 암호화되지 않는다. 토큰이 네트워크에서 엿보일 수 있으므로,
+> 공개 서버를 열기 전에 암호화된 접속(키 교환 + 패킷 암호화)을 넣어야 한다.
 
 ## 실시간 동기화
 

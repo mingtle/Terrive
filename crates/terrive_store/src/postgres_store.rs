@@ -1,0 +1,204 @@
+//! PostgreSQL 저장소.
+//!
+//! 접속 주소 예: postgres://terrive:비밀번호@localhost/terrive
+//! 처음 연결할 때 필요한 표를 만든다(마이그레이션). 이미 적용된 단계는 건너뛴다.
+
+use postgres::{Client, NoTls};
+use terrive_math::Vec3;
+
+use crate::{Account, CharacterRecord, Result, Store, TokenHash, WorldRecord};
+
+/// 순서대로 한 번씩 적용되는 스키마 변경. 이미 배포된 항목은 고치지 말고 뒤에 추가한다.
+const MIGRATIONS: &[&str] = &[
+    // 1: 계정, 캐릭터, 월드 상태
+    "CREATE TABLE accounts (
+        id          BIGSERIAL PRIMARY KEY,
+        token_hash  BYTEA NOT NULL UNIQUE,
+        name        TEXT NOT NULL DEFAULT '',
+        created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+        last_login  TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE TABLE characters (
+        account_id  BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        x           REAL NOT NULL,
+        y           REAL NOT NULL,
+        z           REAL NOT NULL,
+        yaw         REAL NOT NULL,
+        look        SMALLINT NOT NULL,
+        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE TABLE world_state (
+        id           INT PRIMARY KEY CHECK (id = 1),
+        day          BIGINT NOT NULL,
+        time_of_day  DOUBLE PRECISION NOT NULL
+    );",
+];
+
+pub struct PostgresStore {
+    client: Client,
+    url_for_log: String,
+}
+
+impl PostgresStore {
+    pub fn connect(url: &str) -> Result<Self> {
+        let mut client = Client::connect(url, NoTls)?;
+        migrate(&mut client)?;
+        Ok(Self {
+            client,
+            url_for_log: hide_password(url),
+        })
+    }
+}
+
+fn migrate(client: &mut Client) -> Result<()> {
+    client.batch_execute(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version     INT PRIMARY KEY,
+            applied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+        )",
+    )?;
+    for (i, sql) in MIGRATIONS.iter().enumerate() {
+        let version = i as i32 + 1;
+        let mut tx = client.transaction()?;
+        // 서버 여러 대가 동시에 켜져도 한 번만 적용되도록 잠근다
+        tx.batch_execute("LOCK TABLE schema_migrations IN EXCLUSIVE MODE")?;
+        let done = tx
+            .query_opt(
+                "SELECT 1 FROM schema_migrations WHERE version = $1",
+                &[&version],
+            )?
+            .is_some();
+        if !done {
+            tx.batch_execute(sql)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version) VALUES ($1)",
+                &[&version],
+            )?;
+            println!("[store] 마이그레이션 {version} 적용");
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// 로그에 비밀번호가 찍히지 않게 가린다
+fn hide_password(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "postgres".into();
+    };
+    match rest.rsplit_once('@') {
+        Some((user_info, host)) => {
+            let user = user_info.split(':').next().unwrap_or("");
+            format!("{scheme}://{user}:***@{host}")
+        }
+        None => format!("{scheme}://{rest}"),
+    }
+}
+
+impl Store for PostgresStore {
+    fn login(&mut self, token: &TokenHash, name: &str) -> Result<Account> {
+        let row = self.client.query_one(
+            "INSERT INTO accounts (token_hash, name) VALUES ($1, $2)
+             ON CONFLICT (token_hash) DO UPDATE
+               SET last_login = now(),
+                   name = CASE WHEN $2 = '' THEN accounts.name ELSE $2 END
+             RETURNING id, name",
+            &[&token.as_slice(), &name],
+        )?;
+        let id: i64 = row.get(0);
+        let name: String = row.get(1);
+        let character = self
+            .client
+            .query_opt(
+                "SELECT x, y, z, yaw, look FROM characters WHERE account_id = $1",
+                &[&id],
+            )?
+            .map(|r| CharacterRecord {
+                position: Vec3::new(r.get(0), r.get(1), r.get(2)),
+                yaw: r.get(3),
+                look: r.get::<_, i16>(4).clamp(0, 255) as u8,
+            });
+        Ok(Account {
+            id: id as u64,
+            name,
+            character,
+        })
+    }
+
+    fn save_character(&mut self, account: u64, c: &CharacterRecord) -> Result<()> {
+        self.client.execute(
+            "INSERT INTO characters (account_id, x, y, z, yaw, look) VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (account_id) DO UPDATE
+               SET x = $2, y = $3, z = $4, yaw = $5, look = $6, updated_at = now()",
+            &[
+                &(account as i64),
+                &c.position.x,
+                &c.position.y,
+                &c.position.z,
+                &c.yaw,
+                &(c.look as i16),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn load_world(&mut self) -> Result<Option<WorldRecord>> {
+        Ok(self
+            .client
+            .query_opt("SELECT day, time_of_day FROM world_state WHERE id = 1", &[])?
+            .map(|r| WorldRecord {
+                day: r.get::<_, i64>(0).max(0) as u64,
+                time_of_day: r.get(1),
+            }))
+    }
+
+    fn save_world(&mut self, w: &WorldRecord) -> Result<()> {
+        self.client.execute(
+            "INSERT INTO world_state (id, day, time_of_day) VALUES (1, $1, $2)
+             ON CONFLICT (id) DO UPDATE SET day = $1, time_of_day = $2",
+            &[&(w.day as i64), &w.time_of_day],
+        )?;
+        Ok(())
+    }
+
+    fn describe(&self) -> String {
+        format!("PostgreSQL ({})", self.url_for_log)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// TERRIVE_TEST_DATABASE_URL이 있을 때만 실제 데이터베이스로 검사한다 (CI의 PostgreSQL 작업).
+    fn test_url() -> Option<String> {
+        let url = std::env::var("TERRIVE_TEST_DATABASE_URL").ok();
+        if url.is_none() {
+            eprintln!("TERRIVE_TEST_DATABASE_URL 없음: PostgreSQL 검사를 건너뜀");
+        }
+        url
+    }
+
+    #[test]
+    fn contract() {
+        let Some(url) = test_url() else { return };
+        let mut store = PostgresStore::connect(&url).unwrap();
+        crate::check_store_contract(&mut store);
+    }
+
+    #[test]
+    fn migrations_are_idempotent() {
+        let Some(url) = test_url() else { return };
+        PostgresStore::connect(&url).unwrap();
+        PostgresStore::connect(&url).unwrap();
+    }
+
+    #[test]
+    fn password_is_hidden() {
+        assert_eq!(
+            hide_password("postgres://terrive:secret@db:5432/terrive"),
+            "postgres://terrive:***@db:5432/terrive"
+        );
+        assert_eq!(hide_password("nonsense"), "postgres");
+    }
+}

@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["postgres"]
+postgres = ["terrive_store/postgres"]
+
 [dependencies]
+terrive_store.workspace = true
 terrive_core.workspace = true
 terrive_shared.workspace = true
 terrive_math.workspace = true

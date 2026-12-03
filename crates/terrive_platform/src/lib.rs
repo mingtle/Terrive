@@ -1,6 +1,8 @@
 //! 창과 입력. winit은 이 크레이트 밖으로 노출하지 않는다.
 //! 나중에 OS API를 직접 쓰는 구현으로 바꿔도 게임 코드는 그대로 둔다.
 
+pub mod os;
+
 use std::error::Error;
 use std::sync::Arc;
 use std::time::Instant;

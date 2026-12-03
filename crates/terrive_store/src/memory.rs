@@ -1,0 +1,91 @@
+//! 메모리 저장소: 서버를 끄면 사라진다. 시험과 데이터베이스 없는 개발용.
+//! 복제(clone)하면 같은 내용을 공유하므로, 서버를 "다시 켜는" 시험도 할 수 있다.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use crate::{Account, CharacterRecord, Result, Store, TokenHash, WorldRecord};
+
+#[derive(Default)]
+struct Inner {
+    accounts: HashMap<TokenHash, (u64, String)>,
+    characters: HashMap<u64, CharacterRecord>,
+    world: Option<WorldRecord>,
+    next_id: u64,
+}
+
+#[derive(Clone, Default)]
+pub struct MemoryStore {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl MemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Store for MemoryStore {
+    fn login(&mut self, token: &TokenHash, name: &str) -> Result<Account> {
+        let mut inner = self.inner();
+        let next = inner.next_id + 1;
+        let (id, stored_name) = {
+            let entry = inner
+                .accounts
+                .entry(*token)
+                .or_insert((next, String::new()));
+            if !name.is_empty() {
+                entry.1 = name.to_string();
+            }
+            entry.clone()
+        };
+        if id == next {
+            inner.next_id = next;
+        }
+        Ok(Account {
+            id,
+            name: stored_name,
+            character: inner.characters.get(&id).copied(),
+        })
+    }
+
+    fn save_character(&mut self, account: u64, character: &CharacterRecord) -> Result<()> {
+        self.inner().characters.insert(account, *character);
+        Ok(())
+    }
+
+    fn load_world(&mut self) -> Result<Option<WorldRecord>> {
+        Ok(self.inner().world)
+    }
+
+    fn save_world(&mut self, world: &WorldRecord) -> Result<()> {
+        self.inner().world = Some(*world);
+        Ok(())
+    }
+
+    fn describe(&self) -> String {
+        "메모리 (서버를 끄면 사라짐)".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contract() {
+        crate::check_store_contract(&mut MemoryStore::new());
+    }
+
+    #[test]
+    fn clones_share_data() {
+        let mut a = MemoryStore::new();
+        let mut b = a.clone();
+        let acc = a.login(&[1; 32], "하나").unwrap();
+        assert_eq!(b.login(&[1; 32], "").unwrap().id, acc.id);
+    }
+}

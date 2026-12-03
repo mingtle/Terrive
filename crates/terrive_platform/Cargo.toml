@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 winit.workspace = true
 raw-window-handle.workspace = true
+getrandom.workspace = true

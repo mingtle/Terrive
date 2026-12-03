@@ -74,6 +74,12 @@ impl Writer {
         self.f32(v.x).f32(v.y).f32(v.z)
     }
 
+    /// 고정 길이 바이트 (길이는 양쪽이 미리 안다)
+    pub fn bytes(&mut self, v: &[u8]) -> &mut Self {
+        self.buf.extend_from_slice(v);
+        self
+    }
+
     /// 길이(u8) + UTF-8 바이트. 너무 길면 글자 경계에서 자른다.
     pub fn string(&mut self, s: &str) -> &mut Self {
         let mut end = s.len().min(MAX_STRING);
@@ -118,6 +124,11 @@ impl<'a> Reader<'a> {
         let bytes = self.buf.get(self.pos..self.pos + N)?;
         self.pos += N;
         bytes.try_into().ok()
+    }
+
+    /// 고정 길이 바이트 배열
+    pub fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take()
     }
 
     pub fn u8(&mut self) -> Option<u8> {
@@ -298,7 +309,8 @@ mod tests {
             .f32(-1.5)
             .f64(12345.678)
             .vec3(Vec3::new(1.0, 2.0, 3.0))
-            .string("테리브");
+            .string("테리브")
+            .bytes(&[9, 8, 7]);
         let mut r = Reader::new(w.as_bytes());
         assert_eq!(r.u8(), Some(7));
         assert_eq!(r.bool(), Some(true));
@@ -309,7 +321,9 @@ mod tests {
         assert_eq!(r.f64(), Some(12345.678));
         assert_eq!(r.vec3(), Some(Vec3::new(1.0, 2.0, 3.0)));
         assert_eq!(r.string().as_deref(), Some("테리브"));
+        assert_eq!(r.array::<3>(), Some([9, 8, 7]));
         assert!(r.is_empty());
+        assert_eq!(Reader::new(&[1, 2]).array::<3>(), None);
     }
 
     #[test]

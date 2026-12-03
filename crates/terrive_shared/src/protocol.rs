@@ -3,8 +3,8 @@
 //! 패킷 = MAGIC(u32) + 종류(u8) + 내용
 //!
 //! 접속 흐름:
-//!   클라이언트 → Hello (응답이 올 때까지 0.5초마다 재전송)
-//!   서버 → Welcome (클라이언트 번호, 내 엔티티, 월드 시드, 시각)
+//!   클라이언트 → Hello (응답이 올 때까지 0.5초마다 재전송. 계정 토큰 포함)
+//!   서버 → (저장소에서 계정·캐릭터를 불러온 뒤) Welcome (계정 번호, 내 엔티티, 월드 시드)
 //!   클라이언트 → Input (매 틱, 순번 붙은 최근 입력 여러 개를 겹쳐서. 패킷이 사라져도 다음 패킷이 채운다)
 //!   서버 → Snapshot (3틱마다, 주변 존재들의 상태와 "몇 번 입력까지 처리했는지". 여러 패킷으로 나뉠 수 있음)
 //!   클라이언트 → Bye (종료 시). 5초간 소식이 없으면 서버가 정리한다.
@@ -21,6 +21,8 @@ pub const TIMEOUT_SECS: f32 = 5.0;
 pub const MAX_PLAYERS: usize = 64;
 /// Input 패킷 하나에 겹쳐 담는 최근 입력 수
 pub const MAX_INPUTS_PER_PACKET: usize = 8;
+/// 계정 토큰 길이 (바이트)
+pub const TOKEN_LEN: usize = 32;
 
 const HEADER: usize = 5;
 const SNAPSHOT_HEADER: usize = 4 + 8 + 8 + 4 + 2;
@@ -34,6 +36,8 @@ pub enum ClientMsg {
     Hello {
         version: u32,
         name: String,
+        /// 이 기기에 저장된 계정 비밀 토큰. 서버는 해시만 보관한다.
+        token: [u8; TOKEN_LEN],
     },
     /// 순번이 이어지는 최근 입력들 (오래된 것부터)
     Input {
@@ -81,7 +85,8 @@ impl InputFrame {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServerMsg {
     Welcome {
-        client_id: u32,
+        /// 계정 번호 (다시 접속해도 같다)
+        client_id: u64,
         /// 서버 월드에서 내 캐릭터의 엔티티 번호
         entity: u64,
         world_seed: u64,
@@ -133,9 +138,13 @@ fn open(bytes: &[u8]) -> Option<(u8, Reader<'_>)> {
 impl ClientMsg {
     pub fn encode(&self) -> Vec<u8> {
         let w = match self {
-            ClientMsg::Hello { version, name } => {
+            ClientMsg::Hello {
+                version,
+                name,
+                token,
+            } => {
                 let mut w = header(1);
-                w.u32(*version).string(name);
+                w.u32(*version).string(name).bytes(token);
                 w
             }
             ClientMsg::Input { frames } => {
@@ -161,6 +170,7 @@ impl ClientMsg {
             1 => ClientMsg::Hello {
                 version: r.u32()?,
                 name: r.string()?,
+                token: r.array()?,
             },
             2 => {
                 let first = r.u32()?;
@@ -203,7 +213,7 @@ impl ServerMsg {
                 tick_rate,
             } => {
                 let mut w = header(1);
-                w.u32(*client_id)
+                w.u64(*client_id)
                     .u64(*entity)
                     .u64(*world_seed)
                     .u32(*tick_rate);
@@ -240,7 +250,7 @@ impl ServerMsg {
         let (kind, mut r) = open(bytes)?;
         let msg = match kind {
             1 => ServerMsg::Welcome {
-                client_id: r.u32()?,
+                client_id: r.u64()?,
                 entity: r.u64()?,
                 world_seed: r.u64()?,
                 tick_rate: r.u32()?,
@@ -333,6 +343,7 @@ mod tests {
             ClientMsg::Hello {
                 version: 1,
                 name: "민트".into(),
+                token: [7; TOKEN_LEN],
             },
             ClientMsg::Input {
                 frames: vec![

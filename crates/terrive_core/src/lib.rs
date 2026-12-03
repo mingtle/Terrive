@@ -3,6 +3,7 @@
 pub mod clock;
 pub mod ecs;
 pub mod rng;
+pub mod sha256;
 pub mod timestep;
 
 pub use clock::WorldClock;

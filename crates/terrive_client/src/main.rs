@@ -2,6 +2,7 @@ mod camera;
 mod character;
 mod components;
 mod environment;
+mod identity;
 mod input;
 mod local;
 mod net;
@@ -48,11 +49,13 @@ struct Client {
 }
 
 /// 실행 옵션:
-///   terrive_client [--server 주소:포트] [--name 이름] [--offline] [--screenshot 폴더]
+///   terrive_client [--server 주소:포트] [--name 이름] [--profile 계정이름] [--offline] [--screenshot 폴더]
 ///                  [--lag 왕복ms] [--jitter ms] [--loss %]   ← 지연 시뮬레이터 (시험용)
 struct Options {
     server: String,
     name: String,
+    /// 이 PC에 보관하는 계정 이름 (여러 계정을 나눠 쓸 때)
+    profile: String,
     offline: bool,
     conditions: Conditions,
     /// 지정하면 창을 띄우지 않고 이 폴더에 스크린샷만 저장하고 끝낸다
@@ -70,6 +73,7 @@ impl Options {
             server: value("--server")
                 .unwrap_or_else(|| format!("127.0.0.1:{}", terrive_shared::protocol::DEFAULT_PORT)),
             name: value("--name").unwrap_or_default(),
+            profile: value("--profile").unwrap_or_else(|| "default".into()),
             offline: args.iter().any(|a| a == "--offline"),
             conditions: Conditions::from_round_trip(
                 value("--lag").and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -91,15 +95,17 @@ impl Client {
         if options.offline {
             println!("[net] 오프라인 모드");
         } else {
-            match terrive_net::resolve(&options.server)
-                .and_then(|addr| NetClient::connect(addr, options.name.clone(), options.conditions))
-            {
+            let connect = identity::load_or_create(&options.profile).and_then(|token| {
+                let addr = terrive_net::resolve(&options.server)?;
+                NetClient::connect(addr, options.name.clone(), token, options.conditions)
+            });
+            match connect {
                 Ok(net) => {
                     println!("[net] 서버 {}에 접속 시도 중...", net.server());
                     world.insert_resource(net);
                 }
                 Err(e) => eprintln!(
-                    "[net] 서버 주소 오류 ({}): {e}. 오프라인으로 실행합니다.",
+                    "[net] 접속 준비 실패 ({}): {e}. 오프라인으로 실행합니다.",
                     options.server
                 ),
             }

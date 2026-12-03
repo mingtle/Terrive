@@ -1,6 +1,7 @@
 //! Terrive 서버: 월드의 최종 판정자.
 //!
-//! 사용법: terrive_server [--port 7777]
+//! 사용법: terrive_server [--port 7777] [--db postgres://사용자:비밀번호@주소/DB이름]
+//! --db 대신 환경 변수 TERRIVE_DATABASE_URL을 써도 된다. 둘 다 없으면 메모리에만 저장한다.
 
 mod game;
 
@@ -11,6 +12,7 @@ use terrive_core::FixedTimestep;
 use terrive_net::Endpoint;
 use terrive_shared::protocol::DEFAULT_PORT;
 use terrive_shared::{PROTOCOL_VERSION, TICK_RATE};
+use terrive_store::{MemoryStore, Store};
 
 fn main() {
     let port = parse_port().unwrap_or(DEFAULT_PORT);
@@ -25,7 +27,14 @@ fn main() {
         "[server] Terrive 서버 시작: UDP {port} (protocol v{PROTOCOL_VERSION}, {TICK_RATE} tick/s)"
     );
 
-    let mut server = game::Server::new(endpoint);
+    let store = match open_store() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[server] 저장소를 열 수 없습니다: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut server = game::Server::new(endpoint, store);
     let mut timestep = FixedTimestep::from_rate(TICK_RATE);
     let step = timestep.step();
     let tick_interval = Duration::from_secs_f64(step);
@@ -63,8 +72,28 @@ fn main() {
     }
 }
 
-fn parse_port() -> Option<u16> {
+fn arg(flag: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
-    let i = args.iter().position(|a| a == "--port")?;
-    args.get(i + 1)?.parse().ok()
+    let i = args.iter().position(|a| a == flag)?;
+    args.get(i + 1).cloned()
+}
+
+fn parse_port() -> Option<u16> {
+    arg("--port")?.parse().ok()
+}
+
+fn open_store() -> Result<Box<dyn Store>, String> {
+    let url = arg("--db").or_else(|| std::env::var("TERRIVE_DATABASE_URL").ok());
+    match url {
+        None => {
+            println!("[server] 데이터베이스 설정 없음: 메모리에만 저장합니다 (--db 참고)");
+            Ok(Box::new(MemoryStore::new()))
+        }
+        #[cfg(feature = "postgres")]
+        Some(url) => terrive_store::PostgresStore::connect(&url)
+            .map(|s| Box::new(s) as Box<dyn Store>)
+            .map_err(|e| e.to_string()),
+        #[cfg(not(feature = "postgres"))]
+        Some(_) => Err("이 서버는 PostgreSQL 기능 없이 빌드되었습니다".into()),
+    }
 }

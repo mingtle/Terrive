@@ -14,7 +14,9 @@ use terrive_shared::PROTOCOL_VERSION;
 use terrive_shared::components::{Motion, Transform};
 use terrive_shared::interpolation::{Sample, ServerClock};
 use terrive_shared::prediction::{Body, Predictor};
-use terrive_shared::protocol::{ClientMsg, EntityState, ServerMsg, Snapshot, TIMEOUT_SECS};
+use terrive_shared::protocol::{
+    ClientMsg, EntityState, ServerMsg, Snapshot, TIMEOUT_SECS, TOKEN_LEN,
+};
 
 use crate::components::{CharacterLook, Interpolated, LocalPlayer, Remote, WalkAnim};
 use crate::local::LocalSim;
@@ -28,7 +30,7 @@ const SENT_HISTORY: usize = 240;
 #[derive(Debug, Clone, PartialEq)]
 pub enum NetState {
     Connecting,
-    Connected { client_id: u32, players: usize },
+    Connected { client_id: u64, players: usize },
     Rejected(String),
 }
 
@@ -36,6 +38,7 @@ pub struct NetClient {
     endpoint: Endpoint,
     server: SocketAddr,
     name: String,
+    token: [u8; TOKEN_LEN],
     pub state: NetState,
     since_hello: f32,
     last_heard: Instant,
@@ -54,6 +57,7 @@ impl NetClient {
     pub fn connect(
         server: SocketAddr,
         name: String,
+        token: [u8; TOKEN_LEN],
         conditions: Conditions,
     ) -> std::io::Result<Self> {
         let bind = if server.is_ipv6() {
@@ -70,6 +74,7 @@ impl NetClient {
             endpoint,
             server,
             name,
+            token,
             state: NetState::Connecting,
             since_hello: HELLO_INTERVAL,
             last_heard: Instant::now(),
@@ -150,6 +155,7 @@ pub fn net_receive(world: &mut World, dt: f32) {
                 net.send(&ClientMsg::Hello {
                     version: PROTOCOL_VERSION,
                     name: net.name.clone(),
+                    token: net.token,
                 });
             }
         }
@@ -171,7 +177,7 @@ pub fn net_receive(world: &mut World, dt: f32) {
                     ..
                 } => {
                     if net.state == NetState::Connecting {
-                        println!("[net] 접속 완료: #{client_id} (서버 {})", net.server);
+                        println!("[net] 접속 완료: 계정 {client_id} (서버 {})", net.server);
                         if world_seed != terrive_shared::worldgen::WORLD_SEED {
                             eprintln!("[net] 경고: 서버 월드 시드가 다릅니다 ({world_seed})");
                         }

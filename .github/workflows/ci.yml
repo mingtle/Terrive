@@ -73,6 +73,31 @@ jobs:
           path: screenshots/*.png
           if-no-files-found: error
 
+  postgres:
+    name: PostgreSQL 저장 검사
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: terrive
+          POSTGRES_PASSWORD: terrive
+          POSTGRES_DB: terrive
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U terrive"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      TERRIVE_TEST_DATABASE_URL: postgres://terrive:terrive@localhost:5432/terrive
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 저장소 테스트 (실제 PostgreSQL)
+        run: cargo test -p terrive_store -- --nocapture
+
   licenses:
     name: 라이선스 검사
     runs-on: ubuntu-latest

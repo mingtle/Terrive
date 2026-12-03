@@ -1,6 +1,6 @@
 //! 서버 게임 상태: 접속 관리, 입력 반영, 시뮬레이션, 스냅샷 전송.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::Instant;
 
@@ -11,9 +11,15 @@ use terrive_net::Endpoint;
 use terrive_shared::components::{Collider, Motion, MoveInput, Mover, Transform};
 use terrive_shared::movement::movement_system;
 use terrive_shared::protocol::{
-    self, ClientMsg, EntityState, MAX_PLAYERS, ServerMsg, TIMEOUT_SECS,
+    self, ClientMsg, EntityState, InputFrame, MAX_PLAYERS, ServerMsg, TIMEOUT_SECS,
 };
-use terrive_shared::{PROTOCOL_VERSION, TICK_RATE, worldgen};
+use terrive_shared::{PROTOCOL_VERSION, SNAPSHOT_EVERY, TICK_RATE, worldgen};
+
+/// 클라이언트별로 쌓아 두는 입력 최대 수 (0.5초). 넘치면 오래된 것부터 버린다.
+const MAX_QUEUED_INPUTS: usize = 30;
+/// 입력이 이 틱 수보다 오래 끊기면 손을 뗀 것으로 보고 멈춘 입력으로 움직인다(중력 등).
+/// 그 전까지는 입력이 올 때까지 기다린다: 예측한 클라이언트와 결과를 정확히 맞추기 위해.
+const STARVE_TICKS: u32 = 15;
 
 /// 서버 쪽 플레이어 정보
 #[derive(Debug, Clone, Copy)]
@@ -24,9 +30,14 @@ struct Client {
     entity: Entity,
     name: String,
     last_heard: Instant,
-    last_input_seq: u32,
-    /// 다음 틱까지 받은 점프 입력 (패킷 사이에 눌렀다 뗀 것도 놓치지 않게)
-    pending_jump: bool,
+    /// 받은 입력 중 가장 최근 순번 (중복 제거용)
+    last_received_seq: u32,
+    /// 마지막으로 처리한 입력 순번 (스냅샷으로 알려준다)
+    ack: u32,
+    /// 아직 처리하지 않은 입력. 한 틱에 하나씩 꺼낸다.
+    inputs: VecDeque<InputFrame>,
+    /// 입력 없이 지나간 틱 수
+    starved: u32,
 }
 
 pub struct Server {
@@ -88,30 +99,22 @@ impl Server {
         }
         match msg {
             ClientMsg::Hello { version, name } => self.on_hello(from, version, name),
-            ClientMsg::Input {
-                seq,
-                dir_x,
-                dir_z,
-                run,
-                jump,
-            } => {
+            ClientMsg::Input { frames } => {
                 let Some(c) = self.clients.get_mut(&from) else {
                     return;
                 };
-                if seq <= c.last_input_seq && c.last_input_seq != 0 {
-                    return; // 늦게 도착한 옛 입력
-                }
-                c.last_input_seq = seq;
-                c.pending_jump |= jump;
-                let entity = c.entity;
-                // 길이 1을 넘는 방향은 1로 줄인다 (속도 핵 방지)
-                let mut direction = Vec3::new(dir_x, 0.0, dir_z);
-                if direction.length() > 1.0 {
-                    direction = direction.normalize();
-                }
-                if let Some(input) = self.world.get_mut::<MoveInput>(entity) {
-                    input.direction = direction;
-                    input.run = run;
+                for f in frames {
+                    if f.seq <= c.last_received_seq {
+                        continue; // 이미 받은 입력 (겹쳐 보낸 것)
+                    }
+                    c.last_received_seq = f.seq;
+                    if c.inputs.len() == MAX_QUEUED_INPUTS {
+                        // 너무 밀렸다: 오래된 입력은 처리한 셈 치고 버린다
+                        if let Some(old) = c.inputs.pop_front() {
+                            c.ack = old.seq;
+                        }
+                    }
+                    c.inputs.push_back(f);
                 }
             }
             ClientMsg::Bye => self.disconnect(from, "종료"),
@@ -152,7 +155,6 @@ impl Server {
         let entity = self.world.spawn_with((
             Transform::at(spawn),
             Mover::default(),
-            MoveInput::default(),
             Motion {
                 on_ground: true,
                 ..Default::default()
@@ -170,8 +172,10 @@ impl Server {
             entity,
             name,
             last_heard: Instant::now(),
-            last_input_seq: 0,
-            pending_jump: false,
+            last_received_seq: 0,
+            ack: 0,
+            inputs: VecDeque::new(),
+            starved: 0,
         };
         let welcome = welcome(&client);
         self.clients.insert(from, client);
@@ -199,15 +203,32 @@ impl Server {
             self.disconnect(addr, "응답 없음");
         }
 
+        // 클라이언트마다 입력 하나씩. 입력이 없으면 이번 틱은 그 캐릭터를 움직이지 않는다.
         for c in self.clients.values_mut() {
-            if let Some(input) = self.world.get_mut::<MoveInput>(c.entity) {
-                input.jump = c.pending_jump;
+            match c.inputs.pop_front() {
+                Some(frame) => {
+                    c.ack = frame.seq;
+                    c.starved = 0;
+                    self.world.insert(c.entity, frame.to_input());
+                }
+                None => {
+                    c.starved += 1;
+                    if c.starved > STARVE_TICKS {
+                        self.world.insert(c.entity, MoveInput::default());
+                    } else {
+                        self.world.remove::<MoveInput>(c.entity);
+                    }
+                }
             }
-            c.pending_jump = false;
         }
 
         self.world.resource_mut::<WorldClock>().advance(dt as f64);
         movement_system(&mut self.world, dt);
+    }
+
+    /// 스냅샷을 보낼 틱인지
+    pub fn snapshot_due(&self) -> bool {
+        self.tick.is_multiple_of(SNAPSHOT_EVERY)
     }
 
     /// 모든 클라이언트에게 현재 상태를 보낸다
@@ -235,7 +256,7 @@ impl Server {
                 self.tick,
                 clock.day(),
                 clock.time_of_day(),
-                c.last_input_seq,
+                c.ack,
                 &states,
             ) {
                 self.endpoint.send(*addr, &packet);
@@ -261,7 +282,10 @@ fn welcome(c: &Client) -> ServerMsg {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use terrive_shared::protocol::Snapshot;
+    use terrive_net::Conditions;
+    use terrive_shared::TICK_DT;
+    use terrive_shared::prediction::{Body, Predictor};
+    use terrive_shared::protocol::{MAX_INPUTS_PER_PACKET, Snapshot};
 
     /// 서버가 처리할 시간을 주며 클라이언트 쪽 패킷을 기다린다
     fn pump(server: &mut Server, client: &mut Endpoint) -> Vec<ServerMsg> {
@@ -287,100 +311,135 @@ mod tests {
         })
     }
 
-    #[test]
-    fn connect_move_and_leave() {
+    fn frame(seq: u32, dir_x: f32, dir_z: f32) -> InputFrame {
+        InputFrame {
+            seq,
+            dir_x,
+            dir_z,
+            run: false,
+            jump: false,
+        }
+    }
+
+    /// 새 서버와 접속한 클라이언트 하나. (서버, 서버 주소, 클라이언트, 내 엔티티)
+    fn connected() -> (Server, SocketAddr, Endpoint, Entity) {
         let mut server = Server::new(Endpoint::bind("127.0.0.1:0").unwrap());
         let server_addr = server.endpoint.local_addr().unwrap();
         let mut client = Endpoint::bind("127.0.0.1:0").unwrap();
-        let send = |c: &Endpoint, m: ClientMsg| c.send(server_addr, &m.encode());
-
-        // 접속
-        send(
-            &client,
-            ClientMsg::Hello {
+        client.send(
+            server_addr,
+            &ClientMsg::Hello {
                 version: PROTOCOL_VERSION,
                 name: "테스터".into(),
-            },
+            }
+            .encode(),
         );
         let msgs = pump(&mut server, &mut client);
         let Some(ServerMsg::Welcome { entity, .. }) = msgs.first().cloned() else {
             panic!("Welcome을 못 받음: {msgs:?}");
         };
-        assert_eq!(server.player_count(), 1);
-        let start_pos = server
-            .world
-            .get::<Transform>(Entity::from_bits(entity))
-            .unwrap()
-            .position;
+        (server, server_addr, client, Entity::from_bits(entity))
+    }
 
-        // +Z로 걷기
-        send(
-            &client,
-            ClientMsg::Input {
-                seq: 1,
-                dir_x: 0.0,
-                dir_z: 1.0,
-                run: false,
-                jump: false,
-            },
-        );
-        server.receive();
+    fn position(server: &Server, e: Entity) -> Vec3 {
+        server.world.get::<Transform>(e).unwrap().position
+    }
+
+    /// 보낸 패킷이 서버 소켓에 도착하도록 잠깐 기다렸다 받는다
+    fn deliver(server: &mut Server) {
         std::thread::sleep(Duration::from_millis(20));
         server.receive();
-        // 0.5초: 시작 지점 주변의 빈 공간 안에서만 움직이도록 짧게
-        for _ in 0..10 {
-            server.tick(0.05);
+    }
+
+    #[test]
+    fn connect_move_and_leave() {
+        let (mut server, server_addr, mut client, me) = connected();
+        assert_eq!(server.player_count(), 1);
+        let start = position(&server, me);
+
+        // +Z로 30틱(0.5초) 걷기. 입력은 8개씩 묶어 보낸다.
+        let frames: Vec<_> = (1..=30).map(|seq| frame(seq, 0.0, 1.0)).collect();
+        for chunk in frames.chunks(MAX_INPUTS_PER_PACKET) {
+            client.send(
+                server_addr,
+                &ClientMsg::Input {
+                    frames: chunk.to_vec(),
+                }
+                .encode(),
+            );
+        }
+        deliver(&mut server);
+        for _ in 0..30 {
+            server.tick(TICK_DT);
         }
         server.broadcast();
         let msgs = pump(&mut server, &mut client);
         let snap = snapshot(&msgs).expect("스냅샷을 못 받음");
-        assert_eq!(snap.ack_input, 1);
-        let me = snap
+        assert_eq!(snap.ack_input, 30);
+        let mine = snap
             .entities
             .iter()
-            .find(|e| e.id == entity)
+            .find(|e| e.id == me.to_bits())
             .expect("내 엔티티가 스냅샷에 없음");
-        let moved = me.position.z - start_pos.z;
+        let moved = mine.position.z - start.z;
         assert!(
-            (moved - 2.5).abs() < 0.1,
+            (moved - 2.5).abs() < 0.01,
             "서버가 입력대로 움직이지 않음: {moved}"
         );
 
         // 조작된 입력: 방향 길이 100 → 속도는 그대로여야 한다
-        send(
-            &client,
-            ClientMsg::Input {
-                seq: 2,
-                dir_x: 100.0,
-                dir_z: 0.0,
-                run: false,
-                jump: false,
-            },
+        client.send(
+            server_addr,
+            &ClientMsg::Input {
+                frames: vec![frame(31, 100.0, 0.0)],
+            }
+            .encode(),
         );
-        std::thread::sleep(Duration::from_millis(20));
-        server.receive();
-        let before = server
-            .world
-            .get::<Transform>(Entity::from_bits(entity))
-            .unwrap()
-            .position;
-        server.tick(0.05);
-        let after = server
-            .world
-            .get::<Transform>(Entity::from_bits(entity))
-            .unwrap()
-            .position;
+        deliver(&mut server);
+        let before = position(&server, me);
+        server.tick(TICK_DT);
+        let step = (position(&server, me) - before).length();
         assert!(
-            (after - before).length() <= Mover::default().walk_speed * 0.05 + 1e-3,
-            "속도 핵이 통함"
+            step <= Mover::default().walk_speed * TICK_DT + 1e-4,
+            "속도 조작이 통함: {step}"
         );
 
         // 퇴장
-        send(&client, ClientMsg::Bye);
-        std::thread::sleep(Duration::from_millis(20));
-        server.receive();
+        client.send(server_addr, &ClientMsg::Bye.encode());
+        deliver(&mut server);
         assert_eq!(server.player_count(), 0);
-        assert!(!server.world.is_alive(Entity::from_bits(entity)));
+        assert!(!server.world.is_alive(me));
+    }
+
+    #[test]
+    fn waits_for_late_inputs_and_ignores_duplicates() {
+        let (mut server, server_addr, client, me) = connected();
+        let start = position(&server, me);
+
+        // 입력이 아직 안 왔으면 움직이지 않고 기다린다
+        for _ in 0..5 {
+            server.tick(TICK_DT);
+        }
+        assert_eq!(position(&server, me), start);
+
+        // 늦게 온 입력 5개 + 같은 입력이 겹쳐 다시 온 패킷
+        let frames: Vec<_> = (1..=5).map(|seq| frame(seq, 1.0, 0.0)).collect();
+        for _ in 0..2 {
+            client.send(
+                server_addr,
+                &ClientMsg::Input {
+                    frames: frames.clone(),
+                }
+                .encode(),
+            );
+        }
+        deliver(&mut server);
+        for _ in 0..10 {
+            server.tick(TICK_DT);
+        }
+        let moved = position(&server, me).x - start.x;
+        let expect = 5.0 * Mover::default().walk_speed * TICK_DT;
+        assert!((moved - expect).abs() < 1e-4, "{moved} != {expect}");
     }
 
     #[test]
@@ -399,5 +458,86 @@ mod tests {
         let msgs = pump(&mut server, &mut client);
         assert!(matches!(msgs.first(), Some(ServerMsg::Reject { .. })));
         assert_eq!(server.player_count(), 0);
+    }
+
+    /// 지연·손실이 있는 진짜 UDP 위에서, 클라이언트 예측이 서버 판정과 일치하는지
+    #[test]
+    fn prediction_matches_server_under_lag() {
+        let (mut server, server_addr, mut client, me) = connected();
+        client.simulate(Conditions::from_round_trip(60, 20, 10.0));
+        let obstacles: Vec<(Vec3, f32)> = server
+            .world
+            .query2::<Transform, Collider>()
+            .map(|(_, t, c)| (t.position, c.radius))
+            .collect();
+        let mut predictor = Predictor::new(Body::at(position(&server, me)));
+
+        let mut last_seq = 0;
+        let mut worst_fix: f32 = 0.0;
+        let mut last_ack = 0;
+        for i in 0..240 {
+            // 앞 150틱은 이리저리 걷고 점프, 나머지는 가만히
+            let input = if i < 150 {
+                MoveInput {
+                    direction: Vec3::new((i as f32 * 0.07).sin(), 0.0, 1.0).normalize(),
+                    run: i > 80,
+                    jump: i % 40 == 10,
+                }
+            } else {
+                MoveInput::default()
+            };
+            last_seq = predictor.predict(input, &obstacles, TICK_DT).seq;
+            client.send(
+                server_addr,
+                &ClientMsg::Input {
+                    frames: predictor.unacked(MAX_INPUTS_PER_PACKET),
+                }
+                .encode(),
+            );
+
+            server.receive();
+            server.tick(TICK_DT);
+            if server.snapshot_due() {
+                server.broadcast();
+            }
+
+            while let Some((_, bytes)) = client.receive() {
+                let Some(ServerMsg::Snapshot(s)) = ServerMsg::decode(&bytes) else {
+                    continue;
+                };
+                let Some(st) = s.entities.iter().find(|e| e.id == me.to_bits()) else {
+                    continue;
+                };
+                if s.ack_input < last_ack {
+                    continue;
+                }
+                last_ack = s.ack_input;
+                let body = Body {
+                    transform: Transform::at(st.position).with_yaw(st.yaw),
+                    motion: Motion {
+                        vertical_speed: st.vertical_speed,
+                        ground_speed: st.ground_speed,
+                        on_ground: st.on_ground,
+                    },
+                };
+                let fix = predictor.reconcile(s.ack_input, body, &obstacles, TICK_DT);
+                worst_fix = worst_fix.max(fix.length());
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+
+        // 패킷 10%가 사라져도 겹쳐 보낸 입력 덕분에 서버는 마지막 입력까지 다 처리했다
+        let ack = server.clients.values().next().unwrap().ack;
+        assert!(
+            ack + 20 >= last_seq,
+            "서버가 입력을 놓침: {ack} / {last_seq}"
+        );
+        assert!(
+            worst_fix < 0.1,
+            "예측이 서버와 크게 어긋남: 최대 보정 {worst_fix}m"
+        );
+        // 가만히 서 있는 지금, 예측 위치와 서버 위치가 같다
+        let gap = (predictor.body.transform.position - position(&server, me)).length();
+        assert!(gap < 0.01, "최종 위치 차이 {gap}m");
     }
 }

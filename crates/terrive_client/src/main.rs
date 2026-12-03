@@ -3,6 +3,7 @@ mod character;
 mod components;
 mod environment;
 mod input;
+mod local;
 mod net;
 mod scenery;
 mod screenshot;
@@ -11,14 +12,15 @@ mod systems;
 use terrive_core::WorldClock;
 use terrive_core::ecs::{Schedule, World};
 use terrive_math::Vec3;
+use terrive_net::Conditions;
 use terrive_platform::{App, Event, Flow, Key, Window, WindowConfig};
 use terrive_render::{Draw, MeshData, MeshId, Renderer, Scene};
 use terrive_shared::components::{Motion, MoveInput, Mover, Transform};
-use terrive_shared::movement::movement_system;
 
 use camera::OrbitCamera;
 use components::{CharacterLook, LocalPlayer, WalkAnim};
 use input::Input;
+use local::LocalSim;
 use net::{NetClient, NetState};
 
 /// T를 누르고 있으면 시간이 이만큼 빨리 흐른다 (오프라인일 때만)
@@ -45,11 +47,14 @@ struct Client {
     exit: bool,
 }
 
-/// 실행 옵션: terrive_client [--server 주소:포트] [--name 이름] [--offline] [--screenshot 폴더]
+/// 실행 옵션:
+///   terrive_client [--server 주소:포트] [--name 이름] [--offline] [--screenshot 폴더]
+///                  [--lag 왕복ms] [--jitter ms] [--loss %]   ← 지연 시뮬레이터 (시험용)
 struct Options {
     server: String,
     name: String,
     offline: bool,
+    conditions: Conditions,
     /// 지정하면 창을 띄우지 않고 이 폴더에 스크린샷만 저장하고 끝낸다
     screenshot: Option<String>,
 }
@@ -66,6 +71,11 @@ impl Options {
                 .unwrap_or_else(|| format!("127.0.0.1:{}", terrive_shared::protocol::DEFAULT_PORT)),
             name: value("--name").unwrap_or_default(),
             offline: args.iter().any(|a| a == "--offline"),
+            conditions: Conditions::from_round_trip(
+                value("--lag").and_then(|v| v.parse().ok()).unwrap_or(0),
+                value("--jitter").and_then(|v| v.parse().ok()).unwrap_or(0),
+                value("--loss").and_then(|v| v.parse().ok()).unwrap_or(0.0),
+            ),
             screenshot: value("--screenshot"),
         }
     }
@@ -82,7 +92,7 @@ impl Client {
             println!("[net] 오프라인 모드");
         } else {
             match terrive_net::resolve(&options.server)
-                .and_then(|addr| NetClient::connect(addr, options.name.clone()))
+                .and_then(|addr| NetClient::connect(addr, options.name.clone(), options.conditions))
             {
                 Ok(net) => {
                     println!("[net] 서버 {}에 접속 시도 중...", net.server());
@@ -98,9 +108,8 @@ impl Client {
         let mut schedule = Schedule::new();
         schedule.add("net_receive", net::net_receive);
         schedule.add("player_input", systems::player_input);
-        schedule.add("movement", movement_system);
-        schedule.add("net_send", net::net_send);
-        schedule.add("remote_smoothing", net::remote_smoothing);
+        schedule.add("local_simulation", local::local_simulation);
+        schedule.add("remote_interpolation", net::remote_interpolation);
         schedule.add("walk_animation", systems::walk_animation);
         schedule.add("camera_follow", systems::camera_follow);
 
@@ -116,6 +125,7 @@ impl Client {
     }
 
     fn spawn_local_player(&mut self) {
+        self.world.insert_resource(LocalSim::new(Vec3::ZERO));
         self.world.spawn_with((
             Transform::at(Vec3::ZERO),
             Mover::default(),
@@ -154,7 +164,13 @@ impl Client {
         let status = match self.world.try_resource::<NetClient>().map(|n| &n.state) {
             None => "오프라인".to_string(),
             Some(NetState::Connecting) => "서버 접속 중...".to_string(),
-            Some(NetState::Connected { players, .. }) => format!("온라인 {players}명"),
+            Some(NetState::Connected { players, .. }) => {
+                let ping = self.world.resource::<NetClient>().ping_ms();
+                match ping {
+                    Some(ms) => format!("온라인 {players}명 · 핑 {:.0}ms", ms),
+                    None => format!("온라인 {players}명"),
+                }
+            }
             Some(NetState::Rejected(reason)) => format!("접속 거부: {reason}"),
         };
         let title = format!(

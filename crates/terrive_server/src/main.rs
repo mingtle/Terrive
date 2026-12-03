@@ -38,11 +38,11 @@ fn main() {
         last = now;
 
         server.receive();
-        for _ in 0..ticks.min(5) {
+        for _ in 0..ticks.min(10) {
             server.tick(step as f32);
-        }
-        if ticks > 0 {
-            server.broadcast();
+            if server.snapshot_due() {
+                server.broadcast();
+            }
         }
 
         let hour = server.clock().hour() as u32;

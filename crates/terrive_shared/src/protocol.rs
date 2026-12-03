@@ -5,18 +5,22 @@
 //! 접속 흐름:
 //!   클라이언트 → Hello (응답이 올 때까지 0.5초마다 재전송)
 //!   서버 → Welcome (클라이언트 번호, 내 엔티티, 월드 시드, 시각)
-//!   클라이언트 → Input (매 프레임, 순번 포함)
-//!   서버 → Snapshot (매 틱, 주변 존재들의 상태. 여러 패킷으로 나뉠 수 있음)
+//!   클라이언트 → Input (매 틱, 순번 붙은 최근 입력 여러 개를 겹쳐서. 패킷이 사라져도 다음 패킷이 채운다)
+//!   서버 → Snapshot (3틱마다, 주변 존재들의 상태와 "몇 번 입력까지 처리했는지". 여러 패킷으로 나뉠 수 있음)
 //!   클라이언트 → Bye (종료 시). 5초간 소식이 없으면 서버가 정리한다.
 
 use terrive_math::Vec3;
 use terrive_net::{MAX_PACKET, Reader, Writer};
+
+use crate::components::MoveInput;
 
 pub const MAGIC: u32 = 0x5452_5631; // "TRV1"
 pub const DEFAULT_PORT: u16 = 7777;
 /// 이 시간 동안 아무 패킷도 없으면 연결이 끊긴 것으로 본다
 pub const TIMEOUT_SECS: f32 = 5.0;
 pub const MAX_PLAYERS: usize = 64;
+/// Input 패킷 하나에 겹쳐 담는 최근 입력 수
+pub const MAX_INPUTS_PER_PACKET: usize = 8;
 
 const HEADER: usize = 5;
 const SNAPSHOT_HEADER: usize = 4 + 8 + 8 + 4 + 2;
@@ -31,15 +35,47 @@ pub enum ClientMsg {
         version: u32,
         name: String,
     },
+    /// 순번이 이어지는 최근 입력들 (오래된 것부터)
     Input {
-        seq: u32,
-        /// 월드 기준 수평 이동 방향 (x, z), 길이 0~1
-        dir_x: f32,
-        dir_z: f32,
-        run: bool,
-        jump: bool,
+        frames: Vec<InputFrame>,
     },
     Bye,
+}
+
+/// 한 틱의 입력
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InputFrame {
+    pub seq: u32,
+    /// 월드 기준 수평 이동 방향 (x, z), 길이 0~1
+    pub dir_x: f32,
+    pub dir_z: f32,
+    pub run: bool,
+    pub jump: bool,
+}
+
+impl InputFrame {
+    pub fn from_input(seq: u32, input: &MoveInput) -> Self {
+        Self {
+            seq,
+            dir_x: input.direction.x,
+            dir_z: input.direction.z,
+            run: input.run,
+            jump: input.jump,
+        }
+    }
+
+    /// 이동 규칙에 넣을 입력. 길이 1을 넘는 방향은 1로 줄인다 (속도 조작 방지).
+    pub fn to_input(&self) -> MoveInput {
+        let mut direction = Vec3::new(self.dir_x, 0.0, self.dir_z);
+        if direction.length() > 1.0 {
+            direction = direction.normalize();
+        }
+        MoveInput {
+            direction,
+            run: self.run,
+            jump: self.jump,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,15 +138,16 @@ impl ClientMsg {
                 w.u32(*version).string(name);
                 w
             }
-            ClientMsg::Input {
-                seq,
-                dir_x,
-                dir_z,
-                run,
-                jump,
-            } => {
+            ClientMsg::Input { frames } => {
+                debug_assert!(!frames.is_empty() && frames.len() <= MAX_INPUTS_PER_PACKET);
                 let mut w = header(2);
-                w.u32(*seq).f32(*dir_x).f32(*dir_z).bool(*run).bool(*jump);
+                w.u32(frames.first().map_or(0, |f| f.seq))
+                    .u8(frames.len() as u8);
+                for f in frames {
+                    w.f32(f.dir_x)
+                        .f32(f.dir_z)
+                        .u8(f.run as u8 | (f.jump as u8) << 1);
+                }
                 w
             }
             ClientMsg::Bye => header(3),
@@ -125,13 +162,30 @@ impl ClientMsg {
                 version: r.u32()?,
                 name: r.string()?,
             },
-            2 => ClientMsg::Input {
-                seq: r.u32()?,
-                dir_x: r.f32()?,
-                dir_z: r.f32()?,
-                run: r.bool()?,
-                jump: r.bool()?,
-            },
+            2 => {
+                let first = r.u32()?;
+                let count = r.u8()? as usize;
+                if count == 0 || count > MAX_INPUTS_PER_PACKET {
+                    return None;
+                }
+                let mut frames = Vec::with_capacity(count);
+                for i in 0..count {
+                    let dir_x = r.f32()?;
+                    let dir_z = r.f32()?;
+                    let flags = r.u8()?;
+                    if flags > 3 {
+                        return None;
+                    }
+                    frames.push(InputFrame {
+                        seq: first.checked_add(i as u32)?,
+                        dir_x,
+                        dir_z,
+                        run: flags & 1 != 0,
+                        jump: flags & 2 != 0,
+                    });
+                }
+                ClientMsg::Input { frames }
+            }
             3 => ClientMsg::Bye,
             _ => return None,
         };
@@ -281,11 +335,22 @@ mod tests {
                 name: "민트".into(),
             },
             ClientMsg::Input {
-                seq: 42,
-                dir_x: 0.6,
-                dir_z: -0.8,
-                run: true,
-                jump: false,
+                frames: vec![
+                    InputFrame {
+                        seq: 42,
+                        dir_x: 0.6,
+                        dir_z: -0.8,
+                        run: true,
+                        jump: false,
+                    },
+                    InputFrame {
+                        seq: 43,
+                        dir_x: 0.0,
+                        dir_z: 1.0,
+                        run: false,
+                        jump: true,
+                    },
+                ],
             },
             ClientMsg::Bye,
         ] {
@@ -324,6 +389,16 @@ mod tests {
         let mut bytes = ClientMsg::Bye.encode();
         bytes.push(0); // 뒤에 쓰레기
         assert_eq!(ClientMsg::decode(&bytes), None);
+        // 입력 개수 0개, 너무 많음
+        let mut w = Writer::new();
+        w.u32(MAGIC).u8(2).u32(1).u8(0);
+        assert_eq!(ClientMsg::decode(w.as_bytes()), None);
+        let mut w = Writer::new();
+        w.u32(MAGIC)
+            .u8(2)
+            .u32(1)
+            .u8(MAX_INPUTS_PER_PACKET as u8 + 1);
+        assert_eq!(ClientMsg::decode(w.as_bytes()), None);
         let truncated = &ServerMsg::Snapshot(Snapshot {
             tick: 1,
             day: 0,
@@ -333,6 +408,26 @@ mod tests {
         })
         .encode()[..20];
         assert_eq!(ServerMsg::decode(truncated), None);
+    }
+
+    #[test]
+    fn full_input_packet_fits_and_clamps() {
+        let frames: Vec<_> = (0..MAX_INPUTS_PER_PACKET as u32)
+            .map(|i| InputFrame {
+                seq: 100 + i,
+                dir_x: 100.0,
+                dir_z: 0.0,
+                run: false,
+                jump: false,
+            })
+            .collect();
+        let bytes = ClientMsg::Input { frames }.encode();
+        assert!(bytes.len() <= MAX_PACKET);
+        let Some(ClientMsg::Input { frames }) = ClientMsg::decode(&bytes) else {
+            panic!("디코드 실패");
+        };
+        assert_eq!(frames.last().unwrap().seq, 107);
+        assert!((frames[0].to_input().direction.length() - 1.0).abs() < 1e-6);
     }
 
     #[test]

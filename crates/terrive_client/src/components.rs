@@ -71,12 +71,11 @@ pub struct Remote {
     pub id: u64,
 }
 
-/// 서버가 알려준 최신 상태. 화면에서는 이 값을 향해 부드럽게 따라간다.
-#[derive(Debug, Clone, Copy)]
-pub struct NetTarget {
-    pub position: terrive_math::Vec3,
-    pub yaw: f32,
-    /// 마지막 갱신 후 지난 시간 (초). 오래되면 사라진 것으로 본다.
+/// 서버가 알려준 지난 상태들. 화면에는 약간 과거 시점을 매끄럽게 이어서 그린다.
+#[derive(Debug, Clone, Default)]
+pub struct Interpolated {
+    pub buffer: terrive_shared::interpolation::InterpolationBuffer,
+    /// 마지막 스냅샷 후 지난 시간 (초). 오래되면 사라진 것으로 본다.
     pub age: f32,
 }
 

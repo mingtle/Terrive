@@ -4,10 +4,17 @@
 //! 원칙: 네트워크에서 온 바이트는 절대 믿지 않는다.
 //! 읽기는 모두 `Option`을 돌려주고, 잘못된 패킷은 패닉 없이 버린다.
 
+mod lag;
+
+use std::cell::RefCell;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::time::Instant;
 
 use terrive_math::Vec3;
+
+pub use lag::Conditions;
+use lag::LagQueue;
 
 /// 인터넷 경로에서 쪼개지지 않는 안전한 UDP 패킷 크기
 pub const MAX_PACKET: usize = 1200;
@@ -179,6 +186,8 @@ impl<'a> Reader<'a> {
 pub struct Endpoint {
     socket: UdpSocket,
     buf: Box<[u8; 2048]>,
+    /// 지연 시뮬레이터 (보내는 쪽, 받는 쪽). 시험할 때만 켠다.
+    lag: Option<(RefCell<LagQueue>, LagQueue)>,
 }
 
 impl Endpoint {
@@ -189,7 +198,23 @@ impl Endpoint {
         Ok(Self {
             socket,
             buf: Box::new([0; 2048]),
+            lag: None,
         })
+    }
+
+    /// 지연 시뮬레이터를 켠다. 보내는 패킷과 받는 패킷 모두에 `conditions`가 적용된다.
+    pub fn simulate(&mut self, conditions: Conditions) {
+        if conditions.is_perfect() {
+            self.lag = None;
+            return;
+        }
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64);
+        self.lag = Some((
+            RefCell::new(LagQueue::new(conditions, seed)),
+            LagQueue::new(conditions, seed.rotate_left(17) ^ 0x9E37_79B9),
+        ));
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -199,11 +224,42 @@ impl Endpoint {
     /// 보내기 실패(상대가 없음 등)는 UDP 특성상 무시하고 false만 돌려준다.
     pub fn send(&self, to: SocketAddr, bytes: &[u8]) -> bool {
         debug_assert!(bytes.len() <= MAX_PACKET, "패킷이 너무 큼: {}", bytes.len());
+        if let Some((outgoing, _)) = &self.lag {
+            outgoing
+                .borrow_mut()
+                .push(to, bytes.to_vec(), Instant::now());
+            self.flush();
+            return true;
+        }
         self.socket.send_to(bytes, to).is_ok()
+    }
+
+    /// 지연 시뮬레이터에서 보낼 시간이 된 패킷을 실제로 보낸다. (`receive`도 이것을 부른다)
+    pub fn flush(&self) {
+        if let Some((outgoing, _)) = &self.lag {
+            let now = Instant::now();
+            while let Some((to, bytes)) = outgoing.borrow_mut().pop_due(now) {
+                let _ = self.socket.send_to(&bytes, to);
+            }
+        }
     }
 
     /// 지금 도착해 있는 패킷을 하나 꺼낸다. 없으면 None.
     pub fn receive(&mut self) -> Option<(SocketAddr, Vec<u8>)> {
+        if self.lag.is_none() {
+            return self.receive_raw();
+        }
+        self.flush();
+        let now = Instant::now();
+        while let Some(packet) = self.receive_raw() {
+            if let Some((_, incoming)) = &mut self.lag {
+                incoming.push(packet.0, packet.1, now);
+            }
+        }
+        self.lag.as_mut()?.1.pop_due(now)
+    }
+
+    fn receive_raw(&mut self) -> Option<(SocketAddr, Vec<u8>)> {
         loop {
             match self.socket.recv_from(&mut self.buf[..]) {
                 Ok((n, from)) => {
@@ -296,5 +352,28 @@ mod tests {
             assert!(start.elapsed().as_secs() < 2, "패킷이 오지 않음");
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn simulated_latency_on_loopback() {
+        let mut a = Endpoint::bind("127.0.0.1:0").unwrap();
+        let mut b = Endpoint::bind("127.0.0.1:0").unwrap();
+        b.simulate(Conditions {
+            latency: std::time::Duration::from_millis(60),
+            ..Default::default()
+        });
+        let a_addr = a.local_addr().unwrap();
+        let start = std::time::Instant::now();
+        b.send(a_addr, b"late");
+        loop {
+            b.flush();
+            if let Some((_, data)) = a.receive() {
+                assert_eq!(data, b"late");
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 2, "패킷이 오지 않음");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(start.elapsed() >= std::time::Duration::from_millis(60));
     }
 }

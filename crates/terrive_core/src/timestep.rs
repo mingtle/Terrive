@@ -18,6 +18,11 @@ impl FixedTimestep {
         self.step
     }
 
+    /// 다음 틱까지 얼마나 왔는지 (0.0 ~ 1.0). 틱 사이를 이어 그릴 때 쓴다.
+    pub fn alpha(&self) -> f64 {
+        (self.accumulator / self.step).clamp(0.0, 1.0)
+    }
+
     /// 경과 시간을 누적하고, 이번에 실행해야 할 틱 수를 돌려준다.
     pub fn accumulate(&mut self, dt: f64) -> u32 {
         self.accumulator += dt;

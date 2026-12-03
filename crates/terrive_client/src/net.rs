@@ -1,33 +1,29 @@
-//! 클라이언트 네트워크: 접속, 입력 전송, 스냅샷 반영, 다른 플레이어 표시.
+//! 클라이언트 네트워크: 접속, 스냅샷 반영, 다른 플레이어 보간.
 //!
-//! 3단계 방식:
-//! - 내 캐릭터는 바로 움직이고(로컬 예측), 서버 위치와 크게 어긋날 때만 보정한다.
-//! - 다른 플레이어는 서버가 알려준 위치를 향해 부드럽게 따라간다.
-//! (4단계에서 입력 순번 기반 재조정과 보간 버퍼로 정교하게 만든다.)
+//! - 내 캐릭터: local.rs가 예측해서 움직이고, 여기서는 서버 결과가 오면 재조정만 부른다.
+//! - 다른 플레이어: 받은 스냅샷을 보간 버퍼에 쌓고, 약 0.1초 과거 시점을 매끄럽게 이어 그린다.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::Instant;
 
 use terrive_core::WorldClock;
 use terrive_core::ecs::{Entity, World};
-use terrive_math::lerp_angle;
-use terrive_net::Endpoint;
+use terrive_net::{Conditions, Endpoint};
 use terrive_shared::PROTOCOL_VERSION;
-use terrive_shared::components::{Motion, MoveInput, Transform};
+use terrive_shared::components::{Motion, Transform};
+use terrive_shared::interpolation::{Sample, ServerClock};
+use terrive_shared::prediction::{Body, Predictor};
 use terrive_shared::protocol::{ClientMsg, EntityState, ServerMsg, Snapshot, TIMEOUT_SECS};
 
-use crate::components::{CharacterLook, LocalPlayer, NetTarget, Remote, WalkAnim};
+use crate::components::{CharacterLook, Interpolated, LocalPlayer, Remote, WalkAnim};
+use crate::local::LocalSim;
 
 const HELLO_INTERVAL: f32 = 0.5;
 /// 이 시간 동안 스냅샷에 안 나온 다른 플레이어는 지운다
 const REMOTE_STALE_SECS: f32 = 1.0;
-/// 내 위치가 서버와 이만큼 넘게 어긋나면 서버 위치로 옮긴다
-const SNAP_DISTANCE: f32 = 3.0;
-/// 멈춰 있을 때 이만큼 넘게 어긋나면 서버 위치로 천천히 맞춘다
-const SETTLE_DISTANCE: f32 = 0.05;
-/// 점프 입력을 이 시간 동안 계속 보낸다 (패킷이 하나 사라져도 점프가 먹히게)
-const JUMP_LATCH_SECS: f32 = 0.15;
+/// 핑 계산용으로 기억하는 보낸 입력 수
+const SENT_HISTORY: usize = 240;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum NetState {
@@ -43,31 +39,46 @@ pub struct NetClient {
     pub state: NetState,
     since_hello: f32,
     last_heard: Instant,
-    input_seq: u32,
-    jump_latch: f32,
     my_id: Option<u64>,
+    /// 내 캐릭터에 마지막으로 반영한 스냅샷 틱
+    my_last_tick: u32,
     remotes: HashMap<u64, Entity>,
+    clock: ServerClock,
+    /// (입력 순번, 보낸 시각): 서버가 그 입력을 처리했다고 알려오면 왕복 시간을 잰다
+    sent: VecDeque<(u32, Instant)>,
+    ping_ms: Option<f32>,
     bye_sent: bool,
 }
 
 impl NetClient {
-    pub fn connect(server: SocketAddr, name: String) -> std::io::Result<Self> {
+    pub fn connect(
+        server: SocketAddr,
+        name: String,
+        conditions: Conditions,
+    ) -> std::io::Result<Self> {
         let bind = if server.is_ipv6() {
             "[::]:0"
         } else {
             "0.0.0.0:0"
         };
+        let mut endpoint = Endpoint::bind(bind)?;
+        if !conditions.is_perfect() {
+            println!("[net] 지연 시뮬레이터: {conditions:?} (양방향)");
+            endpoint.simulate(conditions);
+        }
         Ok(Self {
-            endpoint: Endpoint::bind(bind)?,
+            endpoint,
             server,
             name,
             state: NetState::Connecting,
             since_hello: HELLO_INTERVAL,
             last_heard: Instant::now(),
-            input_seq: 0,
-            jump_latch: 0.0,
             my_id: None,
+            my_last_tick: 0,
             remotes: HashMap::new(),
+            clock: ServerClock::default(),
+            sent: VecDeque::new(),
+            ping_ms: None,
             bye_sent: false,
         })
     }
@@ -76,15 +87,47 @@ impl NetClient {
         self.server
     }
 
+    /// 입력이 서버에서 처리되어 돌아오기까지 걸린 시간 (서버 대기열 시간 포함)
+    pub fn ping_ms(&self) -> Option<f32> {
+        self.ping_ms
+    }
+
     pub fn say_goodbye(&mut self) {
         if matches!(self.state, NetState::Connected { .. }) && !self.bye_sent {
             self.endpoint.send(self.server, &ClientMsg::Bye.encode());
+            self.endpoint.flush();
             self.bye_sent = true;
         }
     }
 
-    fn send(&self, msg: &ClientMsg) {
+    pub fn send(&self, msg: &ClientMsg) {
         self.endpoint.send(self.server, &msg.encode());
+    }
+
+    pub fn note_input_sent(&mut self, seq: u32) {
+        if self.sent.back().is_some_and(|(s, _)| *s >= seq) {
+            return;
+        }
+        if self.sent.len() == SENT_HISTORY {
+            self.sent.pop_front();
+        }
+        self.sent.push_back((seq, Instant::now()));
+    }
+
+    fn measure_ping(&mut self, ack: u32) {
+        while let Some(&(seq, at)) = self.sent.front() {
+            if seq > ack {
+                break;
+            }
+            self.sent.pop_front();
+            if seq == ack {
+                let ms = at.elapsed().as_secs_f32() * 1000.0;
+                self.ping_ms = Some(match self.ping_ms {
+                    Some(p) => p + (ms - p) * 0.1,
+                    None => ms,
+                });
+            }
+        }
     }
 }
 
@@ -110,6 +153,7 @@ pub fn net_receive(world: &mut World, dt: f32) {
                 });
             }
         }
+        net.endpoint.flush();
 
         while let Some((from, bytes)) = net.endpoint.receive() {
             if from != net.server {
@@ -131,6 +175,12 @@ pub fn net_receive(world: &mut World, dt: f32) {
                         if world_seed != terrive_shared::worldgen::WORLD_SEED {
                             eprintln!("[net] 경고: 서버 월드 시드가 다릅니다 ({world_seed})");
                         }
+                        // 새 접속: 입력 순번을 처음부터 다시 센다
+                        if let Some(sim) = world.try_resource_mut::<LocalSim>() {
+                            sim.predictor = Predictor::new(sim.predictor.body);
+                        }
+                        net.sent.clear();
+                        net.my_last_tick = 0;
                     }
                     net.state = NetState::Connected {
                         client_id,
@@ -153,6 +203,8 @@ pub fn net_receive(world: &mut World, dt: f32) {
             eprintln!("[net] 서버 응답 없음. 다시 접속을 시도합니다.");
             net.state = NetState::Connecting;
             net.my_id = None;
+            net.clock.reset();
+            net.ping_ms = None;
             for (_, e) in net.remotes.drain() {
                 world.despawn(e);
             }
@@ -161,13 +213,21 @@ pub fn net_receive(world: &mut World, dt: f32) {
 }
 
 fn apply_snapshot(world: &mut World, net: &mut NetClient, s: &Snapshot) {
+    if !matches!(net.state, NetState::Connected { .. }) {
+        return;
+    }
     world.resource_mut::<WorldClock>().set(s.day, s.time_of_day);
+    net.clock.on_snapshot(s.tick);
 
     for state in &s.entities {
         if Some(state.id) == net.my_id {
-            reconcile_local(world, state);
+            if s.tick > net.my_last_tick {
+                net.my_last_tick = s.tick;
+                net.measure_ping(s.ack_input);
+                reconcile_local(world, s.ack_input, state);
+            }
         } else {
-            update_remote(world, net, state);
+            update_remote(world, net, s.tick, state);
         }
     }
     if let NetState::Connected { players, .. } = &mut net.state {
@@ -175,50 +235,55 @@ fn apply_snapshot(world: &mut World, net: &mut NetClient, s: &Snapshot) {
     }
 }
 
-/// 내 캐릭터: 서버와 크게 어긋났을 때만 맞춘다
-fn reconcile_local(world: &mut World, state: &EntityState) {
-    let Some((e, _)) = world.query::<LocalPlayer>().next() else {
-        return;
-    };
-    world.insert(e, CharacterLook::from_index(state.look));
-    let moving = world
-        .get::<MoveInput>(e)
-        .is_some_and(|i| i.direction.length() > 0.01);
-    let Some(t) = world.get_mut::<Transform>(e) else {
-        return;
-    };
-    let error = (state.position - t.position).length();
-    if error > SNAP_DISTANCE {
-        t.position = state.position;
-    } else if !moving && error > SETTLE_DISTANCE {
-        t.position = t.position.lerp(state.position, 0.2);
+fn body_of(state: &EntityState) -> Body {
+    Body {
+        transform: Transform::at(state.position).with_yaw(state.yaw),
+        motion: Motion {
+            vertical_speed: state.vertical_speed,
+            ground_speed: state.ground_speed,
+            on_ground: state.on_ground,
+        },
     }
 }
 
-/// 다른 플레이어: 처음 보면 만들고, 이미 있으면 목표 위치만 갱신
-fn update_remote(world: &mut World, net: &mut NetClient, state: &EntityState) {
-    let motion = Motion {
-        vertical_speed: state.vertical_speed,
-        ground_speed: state.ground_speed,
-        on_ground: state.on_ground,
-    };
-    let target = NetTarget {
+/// 내 캐릭터: 서버가 처리한 입력까지의 결과에서 다시 예측한다
+fn reconcile_local(world: &mut World, ack: u32, state: &EntityState) {
+    if let Some((e, _)) = world.query::<LocalPlayer>().next() {
+        world.insert(e, CharacterLook::from_index(state.look));
+    }
+    if world.try_resource::<LocalSim>().is_none() {
+        return;
+    }
+    world.resource_scope(|world, sim: &mut LocalSim| {
+        sim.reconcile(world, ack, body_of(state));
+    });
+}
+
+/// 다른 플레이어: 처음 보면 만들고, 이미 있으면 보간 버퍼에 추가
+fn update_remote(world: &mut World, net: &mut NetClient, tick: u32, state: &EntityState) {
+    let sample = Sample {
+        tick,
         position: state.position,
         yaw: state.yaw,
-        age: 0.0,
     };
+    let motion = body_of(state).motion;
     if let Some(&e) = net.remotes.get(&state.id) {
         if world.is_alive(e) {
-            world.insert(e, target);
+            if let Some(interp) = world.get_mut::<Interpolated>(e) {
+                interp.buffer.push(sample);
+                interp.age = 0.0;
+            }
             world.insert(e, motion);
             world.insert(e, CharacterLook::from_index(state.look));
             return;
         }
     }
+    let mut interp = Interpolated::default();
+    interp.buffer.push(sample);
     let e = world.spawn_with((
         Transform::at(state.position).with_yaw(state.yaw),
         motion,
-        target,
+        interp,
         WalkAnim::default(),
         CharacterLook::from_index(state.look),
         Remote { id: state.id },
@@ -226,48 +291,25 @@ fn update_remote(world: &mut World, net: &mut NetClient, state: &EntityState) {
     net.remotes.insert(state.id, e);
 }
 
-/// 내 입력을 서버로 보낸다
-pub fn net_send(world: &mut World, dt: f32) {
-    let Some(input) = world
-        .query2::<LocalPlayer, MoveInput>()
-        .map(|(_, _, i)| *i)
-        .next()
-    else {
-        return;
-    };
+/// 다른 플레이어를 보간 버퍼에서 꺼낸 위치로 옮기고, 오래 소식 없는 플레이어는 지운다
+pub fn remote_interpolation(world: &mut World, dt: f32) {
     let Some(net) = world.try_resource_mut::<NetClient>() else {
         return;
     };
-    if !matches!(net.state, NetState::Connected { .. }) {
-        return;
-    }
-    if input.jump {
-        net.jump_latch = JUMP_LATCH_SECS;
-    }
-    let jump = net.jump_latch > 0.0;
-    net.jump_latch = (net.jump_latch - dt).max(0.0);
-    net.input_seq = net.input_seq.wrapping_add(1).max(1);
-    net.send(&ClientMsg::Input {
-        seq: net.input_seq,
-        dir_x: input.direction.x,
-        dir_z: input.direction.z,
-        run: input.run,
-        jump,
-    });
-}
+    net.clock.advance(dt);
+    let render_tick = net.clock.render_tick();
 
-/// 다른 플레이어를 서버 위치로 부드럽게 옮기고, 오래 소식 없는 플레이어는 지운다
-pub fn remote_smoothing(world: &mut World, dt: f32) {
-    let t = 1.0 - (-15.0 * dt).exp();
     let mut stale = Vec::new();
-    for (e, transform, target) in world.query2_mut::<Transform, NetTarget>() {
-        target.age += dt;
-        if target.age > REMOTE_STALE_SECS {
+    for (e, transform, interp) in world.query2_mut::<Transform, Interpolated>() {
+        interp.age += dt;
+        if interp.age > REMOTE_STALE_SECS {
             stale.push(e);
             continue;
         }
-        transform.position = transform.position.lerp(target.position, t);
-        transform.yaw = lerp_angle(transform.yaw, target.yaw, t);
+        if let Some((position, yaw)) = render_tick.and_then(|t| interp.buffer.sample(t)) {
+            transform.position = position;
+            transform.yaw = yaw;
+        }
     }
     if stale.is_empty() {
         return;

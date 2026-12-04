@@ -24,6 +24,7 @@ mod skeleton;
 mod systems;
 mod terrain;
 mod textures;
+mod trees;
 mod vegetation;
 mod weather;
 
@@ -66,8 +67,10 @@ pub struct Meshes {
     pub grass_patches: [MeshId; 6],
     /// 들꽃 무리
     pub flower_patches: [MeshId; 3],
-    /// 잎이 달린 나무 갓 (지름 1)
-    pub leaf_crowns: [MeshId; 3],
+    /// 활엽수 (가지, 잎 카드)
+    pub broadleaf: [(MeshId, MeshId); 4],
+    /// 침엽수 (가지, 잎 카드)
+    pub conifers: [(MeshId, MeshId); 2],
 }
 
 impl Meshes {
@@ -86,8 +89,19 @@ impl Meshes {
             flower_patches: std::array::from_fn(|i| {
                 renderer.upload_mesh(&vegetation::flower_patch(0x666c_6f77 + i as u64))
             }),
-            leaf_crowns: std::array::from_fn(|i| {
-                renderer.upload_mesh(&vegetation::leaf_crown(0x6c65_6166 + i as u64))
+            broadleaf: std::array::from_fn(|i| {
+                let t = trees::broadleaf(0x7472_6565 + i as u64);
+                (
+                    renderer.upload_mesh(&t.wood),
+                    renderer.upload_mesh(&t.leaves),
+                )
+            }),
+            conifers: std::array::from_fn(|i| {
+                let t = trees::conifer(0x7069_6e65 + i as u64);
+                (
+                    renderer.upload_mesh(&t.wood),
+                    renderer.upload_mesh(&t.leaves),
+                )
             }),
         }
     }

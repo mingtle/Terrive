@@ -1,10 +1,13 @@
-//! 메시 데이터와 기본 도형. 정점 = 위치(3) + 법선(3) + 외곽선용 부드러운 법선(3) + 정점 색(3)
+//! 메시 데이터와 기본 도형. 정점 = 위치(3) + 법선(3) + 외곽선용 부드러운 법선(3) + 정점 색(3) + 텍스처 좌표(2)
 
 use std::collections::HashMap;
 
 use terrive_math::{Mat4, Vec3};
 
-pub(crate) const FLOATS_PER_VERTEX: usize = 12;
+pub(crate) const FLOATS_PER_VERTEX: usize = 14;
+
+/// 텍스처 좌표가 없는 정점 (셰이더가 위치로 펼친다)
+const NO_UV: [f32; 2] = [-1.0, -1.0];
 
 #[derive(Debug, Clone, Default)]
 pub struct MeshData {
@@ -12,6 +15,8 @@ pub struct MeshData {
     normals: Vec<Vec3>,
     /// 정점 색 (선형 RGB). 비어 있으면 모두 흰색. 그릴 때 물체 색과 곱한다.
     colors: Vec<[f32; 3]>,
+    /// 텍스처 좌표 (잎 카드처럼 그림을 오려 붙이는 것만). 비어 있으면 없음.
+    uvs: Vec<[f32; 2]>,
     pub(crate) indices: Vec<u32>,
 }
 
@@ -23,6 +28,19 @@ impl MeshData {
         }
         self.colors = colors;
         Ok(self)
+    }
+
+    /// 텍스처 좌표를 붙인다 (정점 수와 같아야 한다)
+    pub fn with_uvs(mut self, uvs: Vec<[f32; 2]>) -> Result<MeshData, String> {
+        if uvs.len() != self.positions.len() {
+            return Err("텍스처 좌표 수가 정점 수와 다름".into());
+        }
+        self.uvs = uvs;
+        Ok(self)
+    }
+
+    fn uv(&self, i: usize) -> [f32; 2] {
+        self.uvs.get(i).copied().unwrap_or(NO_UV)
     }
 
     fn color(&self, i: usize) -> [f32; 3] {
@@ -68,6 +86,7 @@ impl MeshData {
                 positions,
                 normals,
                 colors: Vec::new(),
+                uvs: Vec::new(),
                 indices,
             }),
             Some(_) => Err("법선 수가 정점 수와 다름".into()),
@@ -97,6 +116,11 @@ impl MeshData {
             self.colors.resize(self.positions.len(), [1.0; 3]);
             self.colors
                 .extend((0..other.positions.len()).map(|i| other.color(i)));
+        }
+        if !self.uvs.is_empty() || !other.uvs.is_empty() {
+            self.uvs.resize(self.positions.len(), NO_UV);
+            self.uvs
+                .extend((0..other.positions.len()).map(|i| other.uv(i)));
         }
         // 법선은 역행렬의 전치로 옮겨야 늘린 모양에서도 면에 수직이다
         let inv = transform.inverse().unwrap_or(Mat4::IDENTITY);
@@ -249,8 +273,10 @@ impl MeshData {
         for (i, (p, n)) in self.positions.iter().zip(&self.normals).enumerate() {
             let smooth = sums[&key(*p)].normalize();
             let c = self.color(i);
+            let uv = self.uv(i);
             out.extend_from_slice(&[
                 p.x, p.y, p.z, n.x, n.y, n.z, smooth.x, smooth.y, smooth.z, c[0], c[1], c[2],
+                uv[0], uv[1],
             ]);
         }
         out

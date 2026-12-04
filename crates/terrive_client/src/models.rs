@@ -72,8 +72,6 @@ const PEOPLE: [(&str, &[u8]); 12] = [
 ];
 const BUILDING_KIT: &[u8] = include_bytes!("../../../assets/models/building_kit.glb");
 const GRASS_TUFT: &[u8] = include_bytes!("../../../assets/models/grass_tuft.glb");
-const BUSH: &[u8] = include_bytes!("../../../assets/models/bush.glb");
-const BUSH_FLOWERS: &[u8] = include_bytes!("../../../assets/models/bush_flowers.glb");
 const FENCE: &[u8] = include_bytes!("../../../assets/models/fence.glb");
 const STEPPING_STONE: &[u8] = include_bytes!("../../../assets/models/stepping_stone.glb");
 
@@ -389,8 +387,9 @@ impl Models {
                 .collect(),
             building_kit: kit(renderer, "building_kit", BUILDING_KIT),
             grass_tuft: asset(renderer, "grass_tuft", GRASS_TUFT),
-            bush: asset(renderer, "bush", BUSH),
-            bush_flowers: asset(renderer, "bush_flowers", BUSH_FLOWERS),
+            // 덤불은 사진 잎 카드로 (trees.rs)
+            bush: leaf_bush(renderer, 0x6275_7368, [0.9, 1.0, 0.85]),
+            bush_flowers: leaf_bush(renderer, 0x666c_7772, [1.05, 1.0, 0.8]),
             fence: asset(renderer, "fence", FENCE),
             stepping_stone: asset(renderer, "stepping_stone", STEPPING_STONE),
             street_lamp: asset(renderer, "street_lamp", STREET_LAMP),
@@ -632,6 +631,22 @@ fn split_pieces(
     pieces
 }
 
+/// 잎 카드 덤불 (높이 약 1m)
+fn leaf_bush(renderer: &mut Renderer, seed: u64, tint: Rgb) -> Asset {
+    Asset {
+        parts: vec![Part {
+            mesh: renderer.upload_mesh(&crate::trees::bush(seed)),
+            local: Mat4::IDENTITY,
+            color: tint,
+            outline: false,
+            night: Default::default(),
+            surface: Surface::Foliage,
+            material: Material::Foliage,
+        }],
+        tint: Vec::new(),
+    }
+}
+
 fn asset(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Asset {
     match load_glb(bytes) {
         Ok(model) => {
@@ -671,8 +686,6 @@ mod tests {
             ("fish_stall", FISH_STALL),
             ("seed_stall", SEED_STALL),
             ("grass_tuft", GRASS_TUFT),
-            ("bush", BUSH),
-            ("bush_flowers", BUSH_FLOWERS),
             ("fence", FENCE),
             ("stepping_stone", STEPPING_STONE),
         ];

@@ -1,9 +1,8 @@
-//! 촘촘한 풀밭, 들꽃, 잎이 달린 나무 갓: 코드로 만드는 식물 메시.
+//! 촘촘한 풀밭, 들꽃: 코드로 만드는 식물 메시 (나무는 `trees.rs`).
 //!
 //! - 풀 조각: 2m 네모 안에 휘어진 풀잎 수십 장. 마을 잔디 위에 수천 조각을 깔아 (GPU 인스턴싱) 수십만 장이 된다.
 //!   풀잎은 양면이고 법선이 거의 위를 향해 땅과 같은 빛을 받는다 (풀밭이 땅에서 자연스럽게 솟은 것처럼).
 //! - 들꽃 조각: 가는 줄기 끝에 꽃잎 다섯 장. 색은 그릴 때 정한다.
-//! - 잎 갓: 둥근 속 덩어리를 작은 잎 수백 장이 덮어, 가장자리가 잎으로 들쭉날쭉하다.
 
 use std::f32::consts::TAU;
 
@@ -113,82 +112,6 @@ pub fn flower_patch(seed: u64) -> MeshData {
     b.build()
 }
 
-/// 잎 갓 (지름 1, 가운데 원점): 둥근 속과 겉을 덮은 작은 잎들
-pub fn leaf_crown(seed: u64) -> MeshData {
-    let mut rng = Rng::new(seed);
-    let b = Builder::default();
-    // 속 덩어리: 울퉁불퉁한 구 (잎 사이로 하늘이 비치지 않게)
-    let core = MeshData::sphere(14, 10);
-    let mut m = b.build_core(&core, &mut rng);
-    // 겉 잎: 구 표면 근처에 바깥을 보며 흩어진다
-    for _ in 0..520 {
-        let dir = loop {
-            let v = Vec3::new(
-                rng.range(-1.0, 1.0),
-                rng.range(-1.0, 1.0),
-                rng.range(-1.0, 1.0),
-            );
-            let l = v.length();
-            if l > 0.2 && l <= 1.0 {
-                break v * (1.0 / l);
-            }
-        };
-        // 아래쪽은 덜 덮인다
-        if dir.y < -0.5 && rng.next_f32() < 0.6 {
-            continue;
-        }
-        let center = dir * rng.range(0.40, 0.53);
-        let size = rng.range(0.07, 0.11);
-        // 잎 평면: 바깥 방향에서 조금씩 기운다
-        let tilt = norm(
-            dir + Vec3::new(
-                rng.range(-0.6, 0.6),
-                rng.range(-0.3, 0.6),
-                rng.range(-0.6, 0.6),
-            ),
-        );
-        let t = norm(if tilt.y.abs() < 0.95 {
-            Vec3::Y.cross(tilt)
-        } else {
-            Vec3::X
-        });
-        let s = tilt.cross(t);
-        let (u, v) = (t * size, s * (size * 0.55));
-        let n = norm(dir * 0.8 + tilt * 0.2);
-        m.quad2([center - u, center - v, center + u, center + v], n, n);
-    }
-    m.build()
-}
-
-impl Builder {
-    /// 속 덩어리 (반지름 0.42, 노이즈로 울퉁불퉁)
-    fn build_core(self, core: &MeshData, rng: &mut Rng) -> Builder {
-        let mut b = self;
-        let bumps: Vec<(Vec3, f32)> = (0..9)
-            .map(|_| {
-                let d = norm(Vec3::new(
-                    rng.range(-1.0, 1.0),
-                    rng.range(-0.6, 1.0),
-                    rng.range(-1.0, 1.0),
-                ));
-                (d, rng.range(0.05, 0.1))
-            })
-            .collect();
-        let base = b.positions.len() as u32;
-        for (p, n) in core.positions_and_normals() {
-            let d = norm(p);
-            let push: f32 = bumps
-                .iter()
-                .map(|(c, k)| k * d.dot(*c).max(0.0).powi(4))
-                .sum();
-            let r = 0.42 + push;
-            b.vertex(d * r, n);
-        }
-        b.indices.extend(core.index_list().iter().map(|i| base + i));
-        b
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,13 +122,6 @@ mod tests {
         let (lo, hi) = g.bounds().unwrap();
         assert!(lo.y >= -1e-4 && hi.y < 0.9, "{lo:?} {hi:?}");
         assert!(hi.x <= PATCH && lo.x >= -PATCH);
-        let c = leaf_crown(2);
-        let (lo, hi) = c.bounds().unwrap();
-        // 지름 1인 구 둘레에서 잎이 조금 삐져나올 뿐
-        let max = [hi.x, hi.y, hi.z, -lo.x, -lo.y, -lo.z]
-            .into_iter()
-            .fold(0.0f32, f32::max);
-        assert!(max < 0.7, "{lo:?} {hi:?}");
         let f = flower_patch(3);
         assert!(!f.index_list().is_empty());
     }

@@ -259,8 +259,8 @@ const OUTLINE_WIDTH: f32 = 0.0022;
 const NEAR: f32 = 0.1;
 const FAR: f32 = 2600.0;
 
-const MESH_ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
-    0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 9 => Float32x3
+const MESH_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+    0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 9 => Float32x3, 10 => Float32x2
 ];
 const INSTANCE_ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
     3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4
@@ -311,6 +311,8 @@ pub struct Renderer {
     globals_bind: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
     shadow_bind: wgpu::BindGroup,
+    /// 그림자 그리기용: 잎 모양 텍스처만
+    cutout_bind: wgpu::BindGroup,
     /// 재질 텍스처 배열: 색, 노멀, AO·거칠기
     material_textures: [wgpu::Texture; 3],
     shadow_pipeline: wgpu::RenderPipeline,
@@ -609,9 +611,45 @@ impl Renderer {
             bind_group_layouts: &[&bind_layout, &shadow_layout],
             push_constant_ranges: &[],
         });
+        // 그림자 그리기: 잎 카드의 뚫린 곳을 알려고 잎 모양(arm 텍스처)만 본다
+        let cutout_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cutout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let cutout_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cutout"),
+            layout: &cutout_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&material_views[2]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&material_sampler),
+                },
+            ],
+        });
         let depth_only_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shadow"),
-            bind_group_layouts: &[&bind_layout],
+            bind_group_layouts: &[&bind_layout, &cutout_layout],
             push_constant_ranges: &[],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -708,7 +746,13 @@ impl Renderer {
                 },
             }),
             multisample: Default::default(),
-            fragment: None,
+            // 잎 카드의 뚫린 곳은 그림자도 뚫는다 (색은 쓰지 않음)
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_shadow"),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
             multiview: None,
             cache: None,
         });
@@ -759,6 +803,7 @@ impl Renderer {
             globals_bind,
             shadow_view,
             shadow_bind,
+            cutout_bind,
             material_textures,
             shadow_pipeline,
             sky_pipeline,
@@ -1041,6 +1086,7 @@ impl Renderer {
             });
             if scene.lighting.shadow_strength > 0.0 {
                 pass.set_bind_group(0, &self.globals_bind, &[]);
+                pass.set_bind_group(1, &self.cutout_bind, &[]);
                 pass.set_pipeline(&self.shadow_pipeline);
                 pass.set_vertex_buffer(1, self.instances.slice(..));
                 for b in &self.shadow_batches {

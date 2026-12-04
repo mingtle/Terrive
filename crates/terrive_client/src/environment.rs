@@ -114,7 +114,7 @@ pub fn lighting(clock: &WorldClock) -> Lighting {
         sky_top: rgb(palette.sky_top),
         sky_horizon: rgb(palette.sky_horizon),
         ground_ambient: rgb(palette.ground_ambient),
-        fog_density: 0.0034,
+        fog_density: 0.0016,
         outline_color: [0.04, 0.04, 0.08],
         show_sun_disc: true,
         outlines: false,

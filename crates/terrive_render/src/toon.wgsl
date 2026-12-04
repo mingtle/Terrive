@@ -37,6 +37,7 @@ struct VIn {
     @location(7) color: vec4<f32>,
     @location(8) surface: vec4<f32>,   // x: 바람에 흔들림, y: 물, w: 재질 번호
     @location(9) vcolor: vec3<f32>,    // 정점 색 (물체 색에 곱함)
+    @location(10) uv: vec2<f32>,       // 텍스처 좌표 (음수면 없음: 위치로 펼친다)
 };
 
 // 장면 색과 함께 법선(xyz)·카메라까지 거리(w)를 적는다 (후처리의 구석 그늘·햇살·흐림용)
@@ -61,6 +62,7 @@ struct VOut {
     @location(6) local: vec3<f32>,
     @location(7) local_normal: vec3<f32>,
     @location(8) sway: f32,
+    @location(9) uv: vec2<f32>,
 };
 
 fn apply_fog(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
@@ -175,10 +177,28 @@ fn sun_visibility(world: vec3<f32>, n: vec3<f32>) -> f32 {
     return mix(1.0, sum / 9.0, inside * (1.0 - out_of_range));
 }
 
+struct ShadowOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) material: f32,
+};
+
 @vertex
-fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
+fn vs_shadow(v: VIn) -> ShadowOut {
     let world = place(v);
-    return g.light_view_proj * vec4<f32>(world, 1.0);
+    var o: ShadowOut;
+    o.clip = g.light_view_proj * vec4<f32>(world, 1.0);
+    o.uv = v.uv;
+    o.material = v.surface.w;
+    return o;
+}
+
+/// 잎 카드는 잎 모양대로만 그림자를 드리운다
+@fragment
+fn fs_shadow(i: ShadowOut) {
+    if (foliage_cut(i.material, i.uv)) {
+        discard;
+    }
 }
 
 // 늘린 모델의 법선: 축마다 늘린 만큼 나눠 준다 (회전·크기 행렬의 역전치와 같다)
@@ -203,6 +223,7 @@ fn vs_main(v: VIn) -> VOut {
     o.local = v.pos;
     o.local_normal = v.normal;
     o.sway = v.surface.x;
+    o.uv = v.uv;
     return o;
 }
 
@@ -218,12 +239,13 @@ struct Surf {
 // 재질마다: x 텍스처 한 장의 크기(m), y 펼치는 방식
 // (0: 위에서 내려다본 땅, 1: 면을 따라, 2: 세 방향 월드, 3: 세 방향 모델 좌표),
 // z 시차 매핑 깊이(m, 0이면 안 함: 높이 텍스처로 돌 사이 틈이 실제로 파여 보이게)
-const MAT_COUNT: i32 = 15;
-const MATS = array<vec3<f32>, 15>(
+const MAT_COUNT: i32 = 16;
+const FOLIAGE: i32 = 15;
+const MATS = array<vec3<f32>, 16>(
     vec3<f32>(1.0, 0.0, 0.0),
     vec3<f32>(2.6, 0.0, 0.0),     // 1 잔디 땅
     vec3<f32>(2.6, 0.0, 0.025),   // 2 흙
-    vec3<f32>(2.2, 0.0, 0.045),   // 3 돌길
+    vec3<f32>(2.2, 0.0, 0.03),    // 3 돌길
     vec3<f32>(2.2, 1.0, 0.0),     // 4 칠한 벽
     vec3<f32>(2.8, 1.0, 0.05),    // 5 기와
     vec3<f32>(1.4, 1.0, 0.008),   // 6 나무판
@@ -235,7 +257,16 @@ const MATS = array<vec3<f32>, 15>(
     vec3<f32>(0.10, 3.0, 0.0),    // 12 뜨개
     vec3<f32>(3.0, 0.0, 0.006),   // 13 아스팔트
     vec3<f32>(2.0, 0.0, 0.02),    // 14 보도블록
+    vec3<f32>(1.0, 4.0, 0.0),     // 15 잎 카드 (정점 텍스처 좌표)
 );
+
+/// 잎 카드의 뚫린 곳 (잎 모양 밖)
+fn foliage_cut(material: f32, uv: vec2<f32>) -> bool {
+    if (i32(round(material)) != FOLIAGE) {
+        return false;
+    }
+    return textureSampleLevel(mat_arm, mat_sampler, uv, FOLIAGE, 0.0).b < 0.5;
+}
 
 /// 시차 가림 매핑: 높이 텍스처(arm.b) 위를 시선 방향으로 걸어 들어가 실제로 보이는 텍스처 좌표를 찾는다.
 /// vt: 접선 공간 시선(표면 → 카메라, z가 면의 바깥), depth: 텍스처 좌표 단위 깊이
@@ -283,6 +314,8 @@ struct Grad {
     wy: vec3<f32>,
     lx: vec3<f32>,
     ly: vec3<f32>,
+    ux: vec2<f32>,
+    uy: vec2<f32>,
 };
 
 fn tex_at(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, layer: i32) -> Tex {
@@ -326,6 +359,14 @@ fn surface_of(i: VOut, n0: vec3<f32>, gr: Grad) -> Surf {
     let pdepth = parallax_depth(info, i.world);
     let view = normalize(g.camera_pos.xyz - i.world);
     var tx: Tex;
+    if (mode == 4) {
+        // 그림을 오려 붙인 카드: 정점의 텍스처 좌표 그대로
+        tx = tex_at(i.uv, gr.ux, gr.uy, id);
+        s.albedo = i.color * tx.albedo;
+        s.ao = tx.arm.x;
+        s.rough = clamp(tx.arm.y, 0.08, 1.0);
+        return s;
+    }
     if (mode == 0) {
         // 땅: 위에서 펼치고, 같은 무늬가 반복돼 보이지 않게 크게 돌린 두 번째 무늬와 섞는다
         var uv = vec2<f32>(p.x, -p.z);
@@ -415,11 +456,15 @@ fn sky_light(dir: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(i: VOut) -> FOut {
+    // 잎 카드는 잎 모양 밖을 뚫는다 (밉맵과 미분이 흐트러지지 않게 맨 앞에서)
+    let cut = foliage_cut(i.material, i.uv);
     var gr: Grad;
     gr.wx = dpdx(i.world);
     gr.wy = dpdy(i.world);
     gr.lx = dpdx(i.local);
     gr.ly = dpdy(i.local);
+    gr.ux = dpdx(i.uv);
+    gr.uy = dpdy(i.uv);
     var n = normalize(i.normal);
     let l = normalize(g.sun_dir.xyz);
     let view = normalize(g.camera_pos.xyz - i.world);
@@ -434,6 +479,18 @@ fn fs_main(i: VOut) -> FOut {
     }
 
     var s = surface_of(i, n, gr);
+    if (cut) {
+        discard;
+    }
+    // 카메라 바로 앞의 잎은 비워 시야를 가리지 않게 한다 (경계는 4x4 규칙 무늬로 부드럽게)
+    if (i32(round(i.material)) == FOLIAGE) {
+        let near = smoothstep(2.5, 5.0, distance(i.world, g.camera_pos.xyz));
+        let q = vec2<u32>(vec2<f32>(i.clip.xy)) % vec2<u32>(4u);
+        let bayer = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
+        if ((bayer[q.y * 4u + q.x] + 0.5) / 16.0 > near) {
+            discard;
+        }
+    }
     // 땅: 넓은 면의 큰 얼룩 (멀리서 같은 무늬가 반복돼 보이지 않게)
     if (n.y > 0.8 && i.world.y < 0.3 && i.water <= 0.0) {
         let big = fbm(i.world.xz * 0.035);
@@ -446,24 +503,71 @@ fn fs_main(i: VOut) -> FOut {
     // 빌딩 유리창: 벽면에 층·칸 격자. glass: 유리인 정도, lit: 밤에 켜진 창
     var glass = 0.0;
     var lit = 0.0;
+    var room = vec3<f32>(0.0);
     if (facade && abs(n.y) < 0.5) {
         let tw = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), n));
-        let u = dot(i.world, tw) / 3.0;
+        // 1층은 넓은 상점 유리, 위층은 사무실 창 (칸 3m x 층 3.6m)
+        let shop = i.world.y < 3.6;
+        let cw = select(3.0, 6.0, shop);
+        let u = dot(i.world, tw) / cw;
         let v = i.world.y / 3.6;
         let cu = fract(u);
         let cv = fract(v);
         // 창틀은 화면에서 너무 가늘어지지 않게 멀리서 흐리게
         let aa = clamp(length(gr.wx) * 0.6, 0.002, 0.08);
-        let wu = smoothstep(0.08 - aa, 0.08 + aa, cu) * (1.0 - smoothstep(0.92 - aa, 0.92 + aa, cu));
-        let wv = smoothstep(0.22 - aa, 0.22 + aa, cv) * (1.0 - smoothstep(0.94 - aa, 0.94 + aa, cv));
-        glass = wu * wv * step(0.8, i.world.y);
+        let u0 = select(0.08, 0.04, shop);
+        let v0 = select(0.22, 0.03, shop);
+        let v1 = select(0.94, 0.82, shop);
+        let wu = smoothstep(u0 - aa, u0 + aa, cu) * (1.0 - smoothstep(1.0 - u0 - aa, 1.0 - u0 + aa, cu));
+        let wv = smoothstep(v0 - aa, v0 + aa, cv) * (1.0 - smoothstep(v1 - aa, v1 + aa, cv));
+        glass = wu * wv * step(0.1, i.world.y);
         let cell = vec2<f32>(floor(u), floor(v));
         let h = hash2(cell + floor(i.world.xz * 0.02) * 7.0);
-        lit = glass * step(h, 0.45);
-        // 유리 안쪽: 창마다 살짝 다른 짙은 푸른 회색 (블라인드 높이도 다르다)
-        let inner = vec3<f32>(0.10, 0.13, 0.17) * (0.7 + 0.6 * hash2(cell * 1.7 + 3.1));
-        let blind = step(cv, 0.22 + 0.72 * (1.0 - hash2(cell + 9.0) * 0.5));
-        s.albedo = mix(s.albedo, mix(inner * 1.6, inner, blind), glass);
+        lit = glass * select(step(h, 0.45), 1.0, shop);
+        // 벽: 콘크리트 결 (창틀·벽 색은 게임이)
+        let wuv = vec2<f32>(dot(i.world, tw), i.world.y) / 2.6;
+        let wt = tex_at(wuv, vec2<f32>(dot(gr.wx, tw), gr.wx.y) / 2.6, vec2<f32>(dot(gr.wy, tw), gr.wy.y) / 2.6, 10);
+        s.albedo *= mix(wt.albedo * 1.15, vec3<f32>(1.0), glass);
+        s.n = normalize(mix(to_world(wt.tn, n, tw), n, glass));
+        // 창틀 안쪽 모서리 그늘 (유리가 벽보다 안으로 들어가 있다)
+        let edge = min(min(cu - u0, 1.0 - u0 - cu), min(cv - v0, v1 - cv));
+        s.ao *= mix(1.0, mix(0.55, 1.0, smoothstep(0.0, 0.05, edge)), glass);
+        // 유리 너머 방 (인테리어 매핑): 시선을 방 상자(폭 cw, 높이 3.6, 깊이 5m) 안으로 쏘아 벽·바닥·천장을 찾는다
+        let into = -normalize(g.camera_pos.xyz - i.world);
+        let r = vec3<f32>(dot(into, tw), into.y, max(dot(into, -n), 0.05));
+        let p0 = vec3<f32>(cu * cw, cv * 3.6, 0.0);
+        let room_size = vec3<f32>(cw, 3.6, 5.0);
+        let tx = select(-p0.x / min(r.x, -1e-4), (room_size.x - p0.x) / max(r.x, 1e-4), r.x > 0.0);
+        let ty = select(-p0.y / min(r.y, -1e-4), (room_size.y - p0.y) / max(r.y, 1e-4), r.y > 0.0);
+        let tz = room_size.z / r.z;
+        let t_hit = min(tx, min(ty, tz));
+        let hit = p0 + r * t_hit;
+        let tone = 0.75 + 0.5 * hash2(cell * 3.3 + 1.7);
+        var wall_c = vec3<f32>(0.78, 0.76, 0.72) * tone;
+        if (t_hit == ty) {
+            // 천장은 밝고 (형광등 줄), 바닥은 어둡다
+            wall_c = select(vec3<f32>(0.32, 0.29, 0.26) * tone, vec3<f32>(0.92, 0.92, 0.9), r.y > 0.0);
+            if (r.y > 0.0) {
+                wall_c += vec3<f32>(0.6) * step(0.8, fract(hit.z * 0.6));
+            }
+        } else if (t_hit == tz) {
+            // 안쪽 벽: 칸막이·책장 같은 가로 띠
+            wall_c = vec3<f32>(0.66, 0.64, 0.6) * tone;
+            wall_c *= 0.75 + 0.25 * step(0.4, fract(hit.y * 0.9 + hash2(cell) * 3.0));
+        }
+        // 깊을수록 바깥빛이 덜 닿는다
+        let reach = mix(1.0, 0.35, clamp(hit.z / room_size.z, 0.0, 1.0));
+        // 방 안은 창으로 든 하늘빛이 흰 벽에 퍼져 거의 무채색
+        let sky_in = sky_light(n);
+        let day_in = mix(vec3<f32>(dot(sky_in, vec3<f32>(0.3, 0.55, 0.15))), sky_in, 0.2) * 0.3 * reach;
+        // 밤: 하늘이 어두운 정도 (달빛도 sun_dir.w로 오므로 하늘 밝기로 본다)
+        let night = 1.0 - smoothstep(0.06, 0.2, dot(g.sky_top.rgb, vec3<f32>(0.3333)));
+        let lamp = vec3<f32>(1.0, 0.82, 0.58) * lit * night * select(0.5, 0.9, shop) * (0.6 + 0.4 * reach);
+        // 블라인드: 창마다 내려온 높이가 다르다 (상점은 없음)
+        let blind_y = select(1.0 - hash2(cell + 9.0) * 0.45, 1.0, shop);
+        let blind = step(blind_y, (cv - v0) / (v1 - v0));
+        room = mix(wall_c * (day_in + lamp), vec3<f32>(0.75, 0.74, 0.7) * (day_in * 0.9 + lamp * 0.7), blind);
+        s.albedo = mix(s.albedo, vec3<f32>(0.0), glass);
         s.rough = mix(s.rough, 0.04, glass);
     }
     let foliage = i.sway > 0.5;
@@ -566,10 +670,12 @@ fn fs_main(i: VOut) -> FOut {
     c += sky_light(r) * fr * ao * 0.9;
     // 유리: 하늘과 해가 비친다 (금속처럼 반사가 세다), 밤에는 켜진 창이 따뜻하게 빛난다
     if (glass > 0.0) {
-        let gf = mix(0.12, 1.0, pow(1.0 - ndv, 4.0));
-        c = mix(c, sky_light(r) * 0.9 + g.sun_color.rgb * ggx(ndh, 0.08) * 0.02 * ndl * shadow * g.sun_dir.w, gf * glass * 0.8);
-        let night = 1.0 - smoothstep(0.05, 0.45, g.sun_dir.w);
-        c += vec3<f32>(1.0, 0.78, 0.45) * lit * night * 1.6;
+        // 유리: 방이 비쳐 보이고, 비스듬히 볼수록 하늘이 거울처럼 비친다
+        c = mix(c, room, glass);
+        // 창마다 유리 기울기가 조금씩 달라 비친 하늘 밝기가 다르다
+        let pane = 0.75 + 0.4 * hash2(floor(i.world.xz * 0.33) + floor(i.world.y / 3.6) * 5.1);
+        let gf = mix(0.12, 0.85, pow(1.0 - ndv, 4.0));
+        c = mix(c, sky_light(r) * 0.9 * pane + g.sun_color.rgb * ggx(ndh, 0.08) * 0.02 * ndl * shadow * g.sun_dir.w, gf * glass);
     }
     // 옷감: 가장자리가 부드럽게 빛난다
     if (i.material > 10.5 && i.material < 12.5) {
@@ -611,6 +717,7 @@ fn vs_outline(v: VIn) -> VOut {
     o.local = v.pos;
     o.local_normal = v.normal;
     o.sway = 0.0;
+    o.uv = v.uv;
     return o;
 }
 

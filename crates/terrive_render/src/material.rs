@@ -40,6 +40,8 @@ pub enum Material {
     Asphalt,
     /// 보도블록
     Paving,
+    /// 잎 카드: 잔가지에 달린 잎 사진을 정점 텍스처 좌표로 오려 붙인다 (arm.b가 잎 모양, 그 밖은 뚫림)
+    Foliage,
     /// 피부: 텍스처 없이 부드럽게 빛이 스민다
     Skin,
     /// 풀잎·들꽃: 뿌리는 땅에 붙어 있고 끝만 흔들리며, 뿌리 쪽이 어둡다.
@@ -58,7 +60,7 @@ pub enum Material {
 pub const BLADE_DISTANCE: f32 = 55.0;
 
 impl Material {
-    pub const TEXTURED: [Material; 14] = [
+    pub const TEXTURED: [Material; 15] = [
         Material::Grass,
         Material::Dirt,
         Material::Cobble,
@@ -73,6 +75,7 @@ impl Material {
         Material::Knit,
         Material::Asphalt,
         Material::Paving,
+        Material::Foliage,
     ];
 
     /// 셰이더에 넘기는 번호 (재질 배열 칸 + 1, 0은 텍스처 없음). 피부는 텍스처 없는 특별 번호.
@@ -106,6 +109,7 @@ impl Material {
             Material::Knit => "knit",
             Material::Asphalt => "asphalt",
             Material::Paving => "paving",
+            Material::Foliage => "foliage",
             Material::Skin => "skin",
             Material::Blades => "blades",
             Material::Leaves => "leaves",

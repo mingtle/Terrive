@@ -28,7 +28,6 @@ const LEAF_GREENS: [Rgb; 4] = [
     [0.07, 0.19, 0.08],
     [0.20, 0.32, 0.07],
 ];
-const BLOSSOMS: [Rgb; 2] = [[0.95, 0.55, 0.68], [0.95, 0.75, 0.50]];
 const FLOWERS: [Rgb; 4] = [
     [1.00, 0.85, 0.20],
     [1.00, 0.45, 0.55],
@@ -38,19 +37,21 @@ const FLOWERS: [Rgb; 4] = [
 const TRUNK: Rgb = [0.85, 0.75, 0.65];
 const ROCK: Rgb = [0.95, 0.95, 0.95];
 
+// 실제 집처럼 차분한 색: 흰 회벽, 크림, 모래색, 옅은 회색, 옅은 세이지
 const WALLS: [Rgb; 5] = [
-    [0.93, 0.92, 0.86],
-    [1.00, 0.86, 0.70],
-    [0.72, 0.90, 0.80],
-    [0.98, 0.80, 0.82],
-    [0.80, 0.84, 1.00],
+    [0.95, 0.94, 0.90],
+    [0.93, 0.87, 0.76],
+    [0.84, 0.78, 0.68],
+    [0.80, 0.81, 0.80],
+    [0.80, 0.85, 0.78],
 ];
+// 지붕: 짙은 회색, 테라코타, 짙은 갈색, 청회색, 짙은 녹색
 const ROOFS: [Rgb; 5] = [
-    [0.35, 0.42, 0.55],
-    [0.85, 0.40, 0.30],
-    [0.25, 0.55, 0.55],
-    [0.95, 0.60, 0.25],
-    [0.45, 0.40, 0.75],
+    [0.30, 0.31, 0.33],
+    [0.72, 0.38, 0.26],
+    [0.36, 0.27, 0.22],
+    [0.34, 0.40, 0.46],
+    [0.26, 0.36, 0.30],
 ];
 const WINDOW: Rgb = [0.55, 0.80, 1.00];
 const DOOR: Rgb = [0.50, 0.32, 0.20];
@@ -738,81 +739,44 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
     }
 }
 
+/// 나무 메시(크기 1 = 높이 6.5m 안팎)를 지도의 나무 크기에 맞추는 비율
+const TREE_SCALE: f32 = 0.85;
+const LEAF_TINTS: [Rgb; 4] = [
+    [1.0, 1.0, 1.0],
+    [0.88, 1.0, 0.85],
+    [1.05, 1.02, 0.85],
+    [0.92, 0.96, 0.92],
+];
+const AUTUMN_TINTS: [Rgb; 2] = [[1.35, 1.05, 0.55], [1.4, 0.85, 0.5]];
+const CONIFER_TINT: Rgb = [0.55, 0.72, 0.6];
+
+/// 나무: 가지(나무껍질)와 잎 카드
+fn tree_parts(wood: MeshId, leaves: MeshId, scale: f32, tint: Rgb) -> Vec<Part> {
+    use terrive_render::Material;
+    vec![
+        part(wood, Vec3::ZERO, Vec3::splat(scale), TRUNK, false).material(Material::Bark),
+        part(leaves, Vec3::ZERO, Vec3::splat(scale), tint, false)
+            .surface(Surface::Foliage)
+            .material(Material::Foliage),
+    ]
+}
+
 fn prop_parts(prop: &Prop, meshes: &Meshes) -> Vec<Part> {
     let s = prop.size;
     match &prop.kind {
         PropKind::RoundTree { leaf, blossom } => {
-            let leaf = if *blossom {
-                BLOSSOMS[*leaf as usize % BLOSSOMS.len()]
+            // 사진 잎이라 색은 살짝만 바꾼다 (꽃나무 자리는 노랗게 물든 나무)
+            let tint = if *blossom {
+                AUTUMN_TINTS[*leaf as usize % AUTUMN_TINTS.len()]
             } else {
-                LEAF_GREENS[*leaf as usize % LEAF_GREENS.len()]
+                LEAF_TINTS[*leaf as usize % LEAF_TINTS.len()]
             };
-            let trunk_h = 1.6 * s;
-            let crown = 2.4 * s;
-            vec![
-                part(
-                    meshes.cube,
-                    Vec3::Y * (trunk_h * 0.5),
-                    Vec3::new(0.35 * s, trunk_h, 0.35 * s),
-                    TRUNK,
-                    true,
-                )
-                .material(terrive_render::Material::Bark),
-                // 잎 갓 셋이 겹쳐 둥근 나무 모양
-                part(
-                    meshes.leaf_crowns[0],
-                    Vec3::Y * (trunk_h + crown * 0.35),
-                    Vec3::splat(crown),
-                    leaf,
-                    false,
-                )
-                .surface(Surface::Foliage)
-                .material(terrive_render::Material::Leaves),
-                part(
-                    meshes.leaf_crowns[1],
-                    Vec3::new(crown * 0.35, trunk_h + crown * 0.15, 0.0),
-                    Vec3::splat(crown * 0.65),
-                    leaf,
-                    false,
-                )
-                .surface(Surface::Foliage)
-                .material(terrive_render::Material::Leaves),
-                part(
-                    meshes.leaf_crowns[2],
-                    Vec3::new(-crown * 0.28, trunk_h + crown * 0.2, crown * 0.18),
-                    Vec3::splat(crown * 0.6),
-                    leaf,
-                    false,
-                )
-                .surface(Surface::Foliage)
-                .material(terrive_render::Material::Leaves),
-            ]
+            let (wood, leaves) = meshes.broadleaf[*leaf as usize % meshes.broadleaf.len()];
+            tree_parts(wood, leaves, s * TREE_SCALE, tint)
         }
         PropKind::Pine { leaf } => {
-            let green = LEAF_GREENS[*leaf as usize % LEAF_GREENS.len()];
-            let mut parts = vec![
-                part(
-                    meshes.cube,
-                    Vec3::Y * (0.5 * s),
-                    Vec3::new(0.3 * s, s, 0.3 * s),
-                    TRUNK,
-                    true,
-                )
-                .material(terrive_render::Material::Bark),
-            ];
-            for (i, (w, h)) in [(2.2, 1.8), (1.7, 1.5), (1.1, 1.3)].into_iter().enumerate() {
-                parts.push(
-                    part(
-                        meshes.cone,
-                        Vec3::Y * (s * (0.8 + i as f32 * 0.95)),
-                        Vec3::new(w * s, h * s, w * s),
-                        green,
-                        true,
-                    )
-                    .surface(Surface::Foliage),
-                );
-            }
-            parts
+            let (wood, leaves) = meshes.conifers[*leaf as usize % meshes.conifers.len()];
+            tree_parts(wood, leaves, s * TREE_SCALE, CONIFER_TINT)
         }
         PropKind::Rock => vec![
             part(

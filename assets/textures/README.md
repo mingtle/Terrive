@@ -20,4 +20,6 @@ CC0이므로 출처 표시 의무 없이 자유롭게 쓰고 배포할 수 있�
 | `asphalt` | [asphalt_02](https://polyhaven.com/a/asphalt_02) |  |
 | `paving` | [brick_pavement_02](https://polyhaven.com/a/brick_pavement_02) |  |
 
+`foliage`(잎 카드)는 [island_tree_02](https://polyhaven.com/a/island_tree_02)의 잎 사진을 `tools/textures/foliage.py`로 오려 잔가지 넷을 그린 것이다 (arm의 B가 잎 모양).
+
 파일: `<재질>_albedo.jpg`(색), `<재질>_normal.jpg`(OpenGL 노멀), `<재질>_arm.jpg`(R: AO, G: 거칠기, B: 높이).

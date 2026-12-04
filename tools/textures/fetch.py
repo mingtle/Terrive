@@ -2,8 +2,8 @@
 
 사용: python tools/textures/fetch.py            (assets/textures에 저장)
 
-- 1k 원본을 받아 512로 줄인다 (게임 배포 크기를 줄이려고).
-- 재질마다 세 장: <이름>_albedo.jpg(색), <이름>_normal.jpg(OpenGL 노멀), <이름>_arm.jpg(R: AO, G: 거칠기).
+- 2k 원본을 받아 1024로 줄인다 (가까이서도 결이 보이게, 배포 크기는 적당히).
+- 재질마다 세 장: <이름>_albedo.jpg(색), <이름>_normal.jpg(OpenGL 노멀), <이름>_arm.jpg(R: AO, G: 거칠기, B: 높이).
 - "칠하는" 재질(벽, 지붕, 천)은 색을 빼고 밝기 무늬만 남긴다. 색은 게임이 건물·옷마다 칠한다.
 - 결과와 출처는 assets/textures/README.md에 적는다.
 
@@ -20,7 +20,8 @@ from PIL import Image, ImageOps, ImageStat
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 OUT = os.path.join(ROOT, "assets", "textures")
 CACHE = os.path.join(os.path.dirname(__file__), ".cache")
-SIZE = 512
+SIZE = 1024
+SOURCE = "2k"
 UA = {"User-Agent": "terrive-asset-tool"}
 
 # (게임 재질 이름, Poly Haven 에셋, 색을 빼고 게임이 칠하는지)
@@ -37,6 +38,8 @@ MATERIALS = [
     ("concrete", "concrete_wall_008", True),
     ("cloth", "denim_fabric", True),
     ("knit", "knitted_fleece", True),
+    ("asphalt", "asphalt_02", False),
+    ("paving", "brick_pavement_02", False),
 ]
 
 
@@ -57,7 +60,13 @@ def files(asset):
 
 
 def jpg(key, f):
-    return f[key]["1k"]["jpg"]["url"]
+    return f[key][SOURCE]["jpg"]["url"]
+
+
+def height_map(f):
+    """높이(Displacement): jpg가 없으면 png"""
+    d = f["Displacement"][SOURCE]
+    return ImageOps.grayscale(get((d.get("jpg") or d["png"])["url"]))
 
 
 # 무늬 세기 (1: 사진 그대로). 칠한 벽은 얼룩이 너무 지저분해 보이지 않게 줄인다.
@@ -94,20 +103,22 @@ def main():
         rough = ImageOps.grayscale(get(jpg("Rough", f)))
         ao = ImageOps.grayscale(get(jpg("AO", f))) if "AO" in f else Image.new("L", rough.size, 255)
         ao = ao.resize(rough.size)
-        save(Image.merge("RGB", (ao, rough, Image.new("L", rough.size, 0))), f"{name}_arm.jpg")
+        height = height_map(f).resize(rough.size) if "Displacement" in f else Image.new("L", rough.size, 128)
+        height = ImageOps.autocontrast(height, cutoff=0.5)
+        save(Image.merge("RGB", (ao, rough, height)), f"{name}_arm.jpg")
         rows.append((name, asset, tinted))
         print(f"[textures] {name} <- {asset}")
     if only:
         return
     with open(os.path.join(OUT, "README.md"), "w", encoding="utf-8") as out:
         out.write("# 재질 텍스처\n\n")
-        out.write("모두 [Poly Haven](https://polyhaven.com)의 CC0 텍스처를 `tools/textures/fetch.py`로 512 크기로 줄인 것이다.\n")
+        out.write("모두 [Poly Haven](https://polyhaven.com)의 CC0 텍스처를 `tools/textures/fetch.py`로 1024 크기로 줄인 것이다.\n")
         out.write("CC0이므로 출처 표시 의무 없이 자유롭게 쓰고 배포할 수 있다 (고마움의 표시로 적어 둔다).\n\n")
         out.write("| 게임 재질 | Poly Haven 에셋 | 비고 |\n|---|---|---|\n")
         for name, asset, tinted in rows:
             note = "색을 빼고 무늬만 (게임이 칠함)" if tinted else ""
             out.write(f"| `{name}` | [{asset}](https://polyhaven.com/a/{asset}) | {note} |\n")
-        out.write("\n파일: `<재질>_albedo.jpg`(색), `<재질>_normal.jpg`(OpenGL 노멀), `<재질>_arm.jpg`(R: AO, G: 거칠기).\n")
+        out.write("\n파일: `<재질>_albedo.jpg`(색), `<재질>_normal.jpg`(OpenGL 노멀), `<재질>_arm.jpg`(R: AO, G: 거칠기, B: 높이).\n")
 
 
 if __name__ == "__main__":

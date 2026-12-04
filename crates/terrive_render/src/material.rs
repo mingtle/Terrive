@@ -11,7 +11,7 @@ use zune_jpeg::zune_core::options::DecoderOptions;
 /// 재질 배열의 칸 수 (0번은 텍스처 없음)
 pub(crate) const MAX_MATERIALS: u32 = 16;
 /// 재질 텍스처 한 변 크기
-pub(crate) const TEXTURE_SIZE: u32 = 512;
+pub(crate) const TEXTURE_SIZE: u32 = 1024;
 
 /// 물체 표면의 재질. `Draw::color`가 텍스처 색에 곱해진다 (흰색이면 텍스처 그대로).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,6 +36,10 @@ pub enum Material {
     Cloth,
     /// 뜨개 (모자, 색은 게임이, 몸에 붙어 다님)
     Knit,
+    /// 아스팔트 (찻길)
+    Asphalt,
+    /// 보도블록
+    Paving,
     /// 피부: 텍스처 없이 부드럽게 빛이 스민다
     Skin,
     /// 풀잎·들꽃: 뿌리는 땅에 붙어 있고 끝만 흔들리며, 뿌리 쪽이 어둡다.
@@ -54,7 +58,7 @@ pub enum Material {
 pub const BLADE_DISTANCE: f32 = 55.0;
 
 impl Material {
-    pub const TEXTURED: [Material; 12] = [
+    pub const TEXTURED: [Material; 14] = [
         Material::Grass,
         Material::Dirt,
         Material::Cobble,
@@ -67,6 +71,8 @@ impl Material {
         Material::Concrete,
         Material::Cloth,
         Material::Knit,
+        Material::Asphalt,
+        Material::Paving,
     ];
 
     /// 셰이더에 넘기는 번호 (재질 배열 칸 + 1, 0은 텍스처 없음). 피부는 텍스처 없는 특별 번호.
@@ -98,6 +104,8 @@ impl Material {
             Material::Concrete => "concrete",
             Material::Cloth => "cloth",
             Material::Knit => "knit",
+            Material::Asphalt => "asphalt",
+            Material::Paving => "paving",
             Material::Skin => "skin",
             Material::Blades => "blades",
             Material::Leaves => "leaves",
@@ -112,7 +120,7 @@ pub struct MaterialImages<'a> {
     pub material: Material,
     pub albedo: &'a [u8],
     pub normal: &'a [u8],
-    /// R: AO, G: 거칠기
+    /// R: AO, G: 거칠기, B: 높이 (시차 매핑)
     pub arm: &'a [u8],
 }
 

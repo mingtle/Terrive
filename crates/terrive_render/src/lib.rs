@@ -253,7 +253,7 @@ impl Text {
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const GLOBALS_FLOATS: usize = 16 * 3 + 4 * 10;
 /// 해 그림자 지도 한 변 (텍셀)
-const SHADOW_SIZE: u32 = 2048;
+const SHADOW_SIZE: u32 = 4096;
 const INSTANCE_FLOATS: usize = 16 + 4 + 4;
 const OUTLINE_WIDTH: f32 = 0.0022;
 const NEAR: f32 = 0.1;

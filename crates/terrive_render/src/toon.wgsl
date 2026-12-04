@@ -216,22 +216,60 @@ struct Surf {
 };
 
 // 재질마다: x 텍스처 한 장의 크기(m), y 펼치는 방식
-// (0: 위에서 내려다본 땅, 1: 면을 따라, 2: 세 방향 월드, 3: 세 방향 모델 좌표)
-const MATS = array<vec2<f32>, 13>(
-    vec2<f32>(1.0, 0.0),
-    vec2<f32>(2.6, 0.0),   // 1 잔디 땅
-    vec2<f32>(2.6, 0.0),   // 2 흙
-    vec2<f32>(2.2, 0.0),   // 3 돌길
-    vec2<f32>(2.2, 1.0),   // 4 칠한 벽
-    vec2<f32>(2.8, 1.0),   // 5 기와
-    vec2<f32>(1.4, 1.0),   // 6 나무판
-    vec2<f32>(1.2, 2.0),   // 7 나무껍질
-    vec2<f32>(2.0, 2.0),   // 8 바위
-    vec2<f32>(2.6, 0.0),   // 9 모래
-    vec2<f32>(2.6, 1.0),   // 10 콘크리트
-    vec2<f32>(0.16, 3.0),  // 11 옷감
-    vec2<f32>(0.10, 3.0),  // 12 뜨개
+// (0: 위에서 내려다본 땅, 1: 면을 따라, 2: 세 방향 월드, 3: 세 방향 모델 좌표),
+// z 시차 매핑 깊이(m, 0이면 안 함: 높이 텍스처로 돌 사이 틈이 실제로 파여 보이게)
+const MAT_COUNT: i32 = 15;
+const MATS = array<vec3<f32>, 15>(
+    vec3<f32>(1.0, 0.0, 0.0),
+    vec3<f32>(2.6, 0.0, 0.0),     // 1 잔디 땅
+    vec3<f32>(2.6, 0.0, 0.025),   // 2 흙
+    vec3<f32>(2.2, 0.0, 0.045),   // 3 돌길
+    vec3<f32>(2.2, 1.0, 0.0),     // 4 칠한 벽
+    vec3<f32>(2.8, 1.0, 0.05),    // 5 기와
+    vec3<f32>(1.4, 1.0, 0.008),   // 6 나무판
+    vec3<f32>(1.2, 2.0, 0.0),     // 7 나무껍질
+    vec3<f32>(2.0, 2.0, 0.0),     // 8 바위
+    vec3<f32>(2.6, 0.0, 0.012),   // 9 모래
+    vec3<f32>(2.6, 1.0, 0.0),     // 10 콘크리트
+    vec3<f32>(0.16, 3.0, 0.0),    // 11 옷감
+    vec3<f32>(0.10, 3.0, 0.0),    // 12 뜨개
+    vec3<f32>(3.0, 0.0, 0.006),   // 13 아스팔트
+    vec3<f32>(2.0, 0.0, 0.02),    // 14 보도블록
 );
+
+/// 시차 가림 매핑: 높이 텍스처(arm.b) 위를 시선 방향으로 걸어 들어가 실제로 보이는 텍스처 좌표를 찾는다.
+/// vt: 접선 공간 시선(표면 → 카메라, z가 면의 바깥), depth: 텍스처 좌표 단위 깊이
+fn parallax(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, layer: i32, vt: vec3<f32>, depth: f32) -> vec2<f32> {
+    let z = max(vt.z, 0.25);
+    let steps = mix(18.0, 6.0, z);
+    let shift = vt.xy / z * depth;
+    let delta = shift / steps;
+    let step_d = 1.0 / steps;
+    var cur = uv;
+    var d = 0.0;
+    var surf = 1.0 - textureSampleGrad(mat_arm, mat_sampler, cur, layer, dx, dy).b;
+    var prev_surf = surf;
+    for (var k = 0; k < 18; k++) {
+        if (d >= surf || f32(k) >= steps) {
+            break;
+        }
+        prev_surf = surf;
+        cur -= delta;
+        d += step_d;
+        surf = 1.0 - textureSampleGrad(mat_arm, mat_sampler, cur, layer, dx, dy).b;
+    }
+    // 마지막 두 칸 사이를 직선으로 이어 정확한 만나는 곳을 찾는다 (계단 무늬 없애기)
+    let after = surf - d;
+    let before = prev_surf - (d - step_d);
+    let w = clamp(after / (after - before + 1e-5), 0.0, 1.0);
+    return mix(cur, cur + delta, w);
+}
+
+/// 카메라에서 멀면 시차 매핑을 끈다 (멀리선 차이가 안 보이고 비싸다)
+fn parallax_depth(info: vec3<f32>, world: vec3<f32>) -> f32 {
+    let fade = 1.0 - smoothstep(18.0, 35.0, distance(world, g.camera_pos.xyz));
+    return info.z / info.x * fade;
+}
 
 struct Tex {
     albedo: vec3<f32>,
@@ -277,7 +315,7 @@ fn surface_of(i: VOut, n0: vec3<f32>, gr: Grad) -> Surf {
     s.rough = 0.6;
     s.ao = 1.0;
     let id = i32(round(i.material));
-    if (id <= 0 || id >= 13) {
+    if (id <= 0 || id >= MAT_COUNT) {
         return s;
     }
     let info = MATS[id];
@@ -285,10 +323,16 @@ fn surface_of(i: VOut, n0: vec3<f32>, gr: Grad) -> Surf {
     let p = i.world / info.x;
     let px = gr.wx / info.x;
     let py = gr.wy / info.x;
+    let pdepth = parallax_depth(info, i.world);
+    let view = normalize(g.camera_pos.xyz - i.world);
     var tx: Tex;
     if (mode == 0) {
         // 땅: 위에서 펼치고, 같은 무늬가 반복돼 보이지 않게 크게 돌린 두 번째 무늬와 섞는다
-        let uv = vec2<f32>(p.x, -p.z);
+        var uv = vec2<f32>(p.x, -p.z);
+        if (pdepth > 0.0 && n0.y > 0.5) {
+            uv = parallax(uv, vec2<f32>(px.x, -px.z), vec2<f32>(py.x, -py.z), id,
+                          vec3<f32>(view.x, -view.z, view.y), pdepth);
+        }
         let dx = vec2<f32>(px.x, -px.z);
         let dy = vec2<f32>(py.x, -py.z);
         let a = tex_at(uv, dx, dy, id);
@@ -304,8 +348,13 @@ fn surface_of(i: VOut, n0: vec3<f32>, gr: Grad) -> Surf {
             t = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), n0));
         }
         let b = cross(n0, t);
-        let uv = vec2<f32>(dot(p, t), dot(p, b));
-        tx = tex_at(uv, vec2<f32>(dot(px, t), dot(px, b)), vec2<f32>(dot(py, t), dot(py, b)), id);
+        var uv = vec2<f32>(dot(p, t), dot(p, b));
+        let dx = vec2<f32>(dot(px, t), dot(px, b));
+        let dy = vec2<f32>(dot(py, t), dot(py, b));
+        if (pdepth > 0.0) {
+            uv = parallax(uv, dx, dy, id, vec3<f32>(dot(view, t), dot(view, b), dot(view, n0)), pdepth);
+        }
+        tx = tex_at(uv, dx, dy, id);
         s.n = to_world(tx.tn, n0, t);
     } else {
         // 세 방향에서 비춰 섞는다 (둥근 것)

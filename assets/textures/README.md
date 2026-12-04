@@ -1,6 +1,6 @@
 # 재질 텍스처
 
-모두 [Poly Haven](https://polyhaven.com)의 CC0 텍스처를 `tools/textures/fetch.py`로 512 크기로 줄인 것이다.
+모두 [Poly Haven](https://polyhaven.com)의 CC0 텍스처를 `tools/textures/fetch.py`로 1024 크기로 줄인 것이다.
 CC0이므로 출처 표시 의무 없이 자유롭게 쓰고 배포할 수 있다 (고마움의 표시로 적어 둔다).
 
 | 게임 재질 | Poly Haven 에셋 | 비고 |
@@ -17,5 +17,7 @@ CC0이므로 출처 표시 의무 없이 자유롭게 쓰고 배포할 수 있�
 | `concrete` | [concrete_wall_008](https://polyhaven.com/a/concrete_wall_008) | 색을 빼고 무늬만 (게임이 칠함) |
 | `cloth` | [denim_fabric](https://polyhaven.com/a/denim_fabric) | 색을 빼고 무늬만 (게임이 칠함) |
 | `knit` | [knitted_fleece](https://polyhaven.com/a/knitted_fleece) | 색을 빼고 무늬만 (게임이 칠함) |
+| `asphalt` | [asphalt_02](https://polyhaven.com/a/asphalt_02) |  |
+| `paving` | [brick_pavement_02](https://polyhaven.com/a/brick_pavement_02) |  |
 
-파일: `<재질>_albedo.jpg`(색), `<재질>_normal.jpg`(OpenGL 노멀), `<재질>_arm.jpg`(R: AO, G: 거칠기).
+파일: `<재질>_albedo.jpg`(색), `<재질>_normal.jpg`(OpenGL 노멀), `<재질>_arm.jpg`(R: AO, G: 거칠기, B: 높이).

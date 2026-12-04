@@ -87,20 +87,27 @@ fn fs_up(i: VOut) -> @location(0) vec4<f32> {
 }
 
 /// 밝은 곳만 부드럽게 눌러 하얗게 날아가지 않게 한다 (어두운 곳·중간은 그대로)
-fn shoulder(x: f32) -> f32 {
-    let k = 0.8;
-    if (x <= k) {
-        return x;
-    }
-    return k + (1.0 - k) * (1.0 - exp(-(x - k) / (1.0 - k)));
+// 영화식 톤 매핑 (ACES, Stephen Hill의 근사): 밝은 곳이 하얗게 날아가지 않고 부드럽게 눌리며,
+// 아주 밝은 색은 실제 필름처럼 흰색 쪽으로 바랜다. 어두운 곳은 살짝 눌러 깊이를 준다.
+fn rrt_odt(v: vec3<f32>) -> vec3<f32> {
+    let a = v * (v + 0.0245786) - 0.000090537;
+    let b = v * (0.983729 * v + 0.4329510) + 0.238081;
+    return a / b;
 }
 
 fn tonemap(c: vec3<f32>) -> vec3<f32> {
-    // 휘도로 누르고 색 비율은 살린다 (밝은 색이 회색으로 바래지 않게), 채널별 상한도 함께
-    let l = max(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-5);
-    let by_lum = c * (shoulder(l) / l);
-    let by_channel = vec3<f32>(shoulder(c.r), shoulder(c.g), shoulder(c.b));
-    return min(mix(by_channel, by_lum, 0.6), vec3<f32>(1.0));
+    // sRGB → ACES 입력 색공간, 다시 sRGB (열 순서로 적음)
+    let to_aces = mat3x3<f32>(
+        vec3<f32>(0.59719, 0.07600, 0.02840),
+        vec3<f32>(0.35458, 0.90834, 0.13383),
+        vec3<f32>(0.04823, 0.01566, 0.83777));
+    let from_aces = mat3x3<f32>(
+        vec3<f32>(1.60475, -0.10208, -0.00327),
+        vec3<f32>(-0.53108, 1.10813, -0.07276),
+        vec3<f32>(-0.07367, -0.00605, 1.07602));
+    // 이 곡선은 중간 밝기를 조금 어둡게 만들므로 미리 올려 기존 노출과 맞춘다
+    let x = to_aces * (c * 1.45);
+    return clamp(from_aces * rrt_odt(x), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // 작은 무늬 노이즈: 색 띠(밴딩)를 없앤다

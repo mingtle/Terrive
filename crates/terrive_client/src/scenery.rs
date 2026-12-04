@@ -474,7 +474,7 @@ fn spawn_streets(world: &mut World, map: &WorldMap, meshes: &Meshes) {
                 SIDEWALK_COLOR,
                 false,
             )
-            .material(Material::Concrete),
+            .material(Material::Paving),
             part(
                 meshes.quad,
                 Vec3::Y * 0.045,
@@ -482,7 +482,7 @@ fn spawn_streets(world: &mut World, map: &WorldMap, meshes: &Meshes) {
                 ASPHALT,
                 false,
             )
-            .material(Material::Concrete),
+            .material(Material::Asphalt),
         ];
         let (len, cross) = if along_x {
             (s.width(), s.depth())
@@ -885,8 +885,9 @@ const TOWER_COLORS: [Rgb; 6] = [
     [0.92, 0.91, 0.88],
     [0.68, 0.54, 0.44],
 ];
-const ASPHALT: Rgb = [0.17, 0.18, 0.19];
-const SIDEWALK_COLOR: Rgb = [0.80, 0.79, 0.76];
+// 사진 텍스처에 곱하는 색 (텍스처가 이미 제 색을 가지고 있다)
+const ASPHALT: Rgb = [0.62, 0.62, 0.64];
+const SIDEWALK_COLOR: Rgb = [0.85, 0.83, 0.80];
 const LANE_LINE: Rgb = [0.95, 0.82, 0.35];
 const ZEBRA: Rgb = [0.95, 0.95, 0.93];
 const SEA: Rgb = [0.16, 0.40, 0.58];

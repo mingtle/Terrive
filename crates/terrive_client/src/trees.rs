@@ -274,6 +274,48 @@ pub fn conifer(seed: u64) -> TreeMesh {
     }
 }
 
+/// 먼 숲의 나무 (원경용): 가지 없이 큰 잎 카드 수십 장만. 침엽수는 뾰족하게, 활엽수는 둥글게.
+/// 줄기는 따로 그린다. 크기 1 = 높이 약 7m.
+pub fn far_tree(seed: u64, conifer: bool) -> MeshData {
+    let mut rng = Rng::new(seed);
+    let mut anchors = Vec::new();
+    for _ in 0..30 {
+        let h = rng.range(0.0, 1.0);
+        let (y, r) = if conifer {
+            (1.5 + h * 5.3, (1.0 - h) * 2.0 + 0.2)
+        } else {
+            (
+                2.6 + h * 4.0,
+                (1.0 - (h * 2.0 - 1.0).powi(2)).sqrt() * 2.4 + 0.3,
+            )
+        };
+        let a = rng.range(0.0, TAU);
+        let at = Vec3::new(
+            a.cos() * r * rng.range(0.3, 1.0),
+            y,
+            a.sin() * r * rng.range(0.3, 1.0),
+        );
+        anchors.push(Anchor {
+            at,
+            dir: norm(Vec3::new(at.x, if conifer { -0.2 } else { 0.5 }, at.z)),
+        });
+    }
+    let (center, radii) = if conifer {
+        (Vec3::Y * 4.0, Vec3::new(2.2, 3.2, 2.2))
+    } else {
+        (Vec3::Y * 4.6, Vec3::new(2.7, 2.2, 2.7))
+    };
+    leaf_cards(
+        &mut rng,
+        &anchors,
+        center,
+        radii,
+        46,
+        2.2,
+        if conifer { 0.2 } else { 0.5 },
+    )
+}
+
 /// 덤불: 땅에서 바로 잔가지가 솟아 낮고 둥근 덩어리 (지름 약 1.4m, 높이 1m)
 pub fn bush(seed: u64) -> MeshData {
     let mut rng = Rng::new(seed);

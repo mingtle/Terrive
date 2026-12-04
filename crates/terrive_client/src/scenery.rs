@@ -499,6 +499,7 @@ fn spawn_streets(world: &mut World, map: &WorldMap, meshes: &Meshes) {
             };
             parts.push(part(meshes.quad, Vec3::Y * 0.055, size, LANE_LINE, false));
         }
+        parts.extend(crate::street_furniture::curb_parts(s, &map.streets, meshes));
         spawn_model(world, OUTDOOR, Transform::at(c), parts);
         // 횡단보도: 길 양 끝, 교차로 바로 앞
         for end in [-1.0f32, 1.0] {
@@ -593,6 +594,23 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
                     false,
                 )
                 .material(terrive_render::Material::Sand),
+                // 물가: 젖어서 짙은 모래, 밀려드는 하얀 물거품
+                part(
+                    meshes.quad,
+                    Vec3::new(0.0, 0.015, SEA_Z - 3.0),
+                    Vec3::new(half * 2.0 + 6.0, 1.0, 6.0),
+                    WET_SAND,
+                    false,
+                )
+                .material(terrive_render::Material::Sand),
+                part(
+                    meshes.quad,
+                    Vec3::new(0.0, 0.035, SEA_Z + 0.35),
+                    Vec3::new(half * 2.0 + 6.0, 1.0, 1.1),
+                    FOAM,
+                    false,
+                )
+                .surface(Surface::Water),
                 part(
                     meshes.quad,
                     Vec3::new(0.0, 0.03, SEA_Z + 1500.0),
@@ -604,24 +622,33 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
             ],
         );
     }
-    // 마을 밖 언덕과 먼 산, 언덕 위 숲
-    spawn_model(
-        world,
-        OUTDOOR,
+    // 마을 밖 언덕과 먼 산, 언덕 위 숲. 지형 메시는 월드 좌표라 부품 크기로 거리를 재면
+    // 마을 가운데에서 75m만 벗어나도 산이 사라진다: 늘 보이게 한다.
+    world.spawn_with((
         Transform::default(),
-        vec![
-            part(
-                meshes.terrain,
-                Vec3::ZERO,
-                Vec3::ONE,
-                crate::terrain::HILL_COLOR,
-                false,
-            )
-            .material(terrive_render::Material::Grass),
-        ],
-    );
+        Model {
+            parts: vec![
+                part(
+                    meshes.terrain,
+                    Vec3::ZERO,
+                    Vec3::ONE,
+                    crate::terrain::HILL_COLOR,
+                    false,
+                )
+                .material(terrive_render::Material::Grass),
+            ],
+        },
+        InZone(OUTDOOR),
+        crate::components::ViewRange(100_000.0),
+    ));
+    // 먼 숲은 산 위에 있어 멀리서도 보여야 한다 (크기는 메시에 있어 부품 크기로는 거리를 못 잰다)
     for (at, parts) in crate::terrain::forest(meshes) {
-        spawn_model(world, OUTDOOR, Transform::at(at), parts);
+        world.spawn_with((
+            Transform::at(at),
+            Model { parts },
+            InZone(OUTDOOR),
+            crate::components::ViewRange(2500.0),
+        ));
     }
     let models = world.try_resource::<Models>();
     let lamp = models
@@ -638,8 +665,34 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
         .iter()
         .map(|f| (*f, furniture_parts(f, meshes, models)))
         .collect();
+    // 마을 돌길은 옛 가로등, 도시 차도 옆은 팔이 차도로 뻗은 가로등
+    let city_lamp = crate::street_furniture::city_lamp_parts(meshes);
     for p in &map.lamps {
-        spawn_model(world, OUTDOOR, Transform::at(*p), lamp.clone());
+        match crate::street_furniture::lamp_yaw(*p, &map.streets) {
+            Some(yaw) => spawn_model(
+                world,
+                OUTDOOR,
+                Transform {
+                    position: *p,
+                    yaw,
+                    ..Transform::at(*p)
+                },
+                city_lamp.clone(),
+            ),
+            None => spawn_model(world, OUTDOOR, Transform::at(*p), lamp.clone()),
+        }
+    }
+    for item in &map.street_items {
+        spawn_model(
+            world,
+            OUTDOOR,
+            Transform {
+                position: item.position,
+                yaw: item.yaw,
+                ..Transform::at(item.position)
+            },
+            crate::street_furniture::item_parts(item, meshes),
+        );
     }
     spawn_streets(world, map, meshes);
     for (i, r) in map.roads.iter().enumerate() {
@@ -663,7 +716,19 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
     }
     for prop in &map.props {
         let transform = Transform::at(prop.position).with_yaw(prop.yaw);
-        spawn_model(world, OUTDOOR, transform, prop_parts(prop, meshes));
+        let parts = prop_parts(prop, meshes);
+        // 나무는 크기가 메시에 있어 부품 크기로 거리를 재면 너무 가까이서 사라진다
+        let tree = matches!(
+            prop.kind,
+            PropKind::RoundTree { .. } | PropKind::Pine { .. }
+        );
+        let range = crate::components::view_range(&parts).max(if tree { 420.0 } else { 0.0 });
+        world.spawn_with((
+            transform,
+            Model { parts },
+            InZone(OUTDOOR),
+            crate::components::ViewRange(range),
+        ));
     }
     let kit = world
         .try_resource::<Models>()
@@ -854,7 +919,10 @@ const ASPHALT: Rgb = [0.62, 0.62, 0.64];
 const SIDEWALK_COLOR: Rgb = [0.85, 0.83, 0.80];
 const LANE_LINE: Rgb = [0.95, 0.82, 0.35];
 const ZEBRA: Rgb = [0.95, 0.95, 0.93];
-const SEA: Rgb = [0.16, 0.40, 0.58];
+// 바다: 깊은 청록 (하늘이 비쳐 더 푸르게 보인다)
+const SEA: Rgb = [0.05, 0.2, 0.26];
+const WET_SAND: Rgb = [0.62, 0.56, 0.48];
+const FOAM: Rgb = [0.92, 0.94, 0.95];
 const BEACH_SAND: Rgb = [1.08, 0.98, 0.80];
 
 /// 도시 빌딩: 유리창이 줄지은 벽(셰이더가 층·칸을 그린다), 높으면 위층이 들어간다.

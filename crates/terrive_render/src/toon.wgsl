@@ -239,9 +239,9 @@ struct Surf {
 // 재질마다: x 텍스처 한 장의 크기(m), y 펼치는 방식
 // (0: 위에서 내려다본 땅, 1: 면을 따라, 2: 세 방향 월드, 3: 세 방향 모델 좌표),
 // z 시차 매핑 깊이(m, 0이면 안 함: 높이 텍스처로 돌 사이 틈이 실제로 파여 보이게)
-const MAT_COUNT: i32 = 16;
+const MAT_COUNT: i32 = 17;
 const FOLIAGE: i32 = 15;
-const MATS = array<vec3<f32>, 16>(
+const MATS = array<vec3<f32>, 17>(
     vec3<f32>(1.0, 0.0, 0.0),
     vec3<f32>(2.6, 0.0, 0.0),     // 1 잔디 땅
     vec3<f32>(2.6, 0.0, 0.025),   // 2 흙
@@ -258,6 +258,7 @@ const MATS = array<vec3<f32>, 16>(
     vec3<f32>(3.0, 0.0, 0.006),   // 13 아스팔트
     vec3<f32>(2.0, 0.0, 0.02),    // 14 보도블록
     vec3<f32>(1.0, 4.0, 0.0),     // 15 잎 카드 (정점 텍스처 좌표)
+    vec3<f32>(2.0, 1.0, 0.012),   // 16 벽돌
 );
 
 /// 잎 카드의 뚫린 곳 (잎 모양 밖)
@@ -428,6 +429,47 @@ fn surface_of(i: VOut, n0: vec3<f32>, gr: Grad) -> Surf {
     return s;
 }
 
+// ---------------------------------------------------------------- 만화풍 (셀) 셰이딩
+
+const TOON_SKIN: i32 = 110;
+const TOON_HAIR: i32 = 111;
+const TOON_CLOTH: i32 = 112;
+
+/// 애니메이션 작화 같은 명암: 빛과 그늘이 딱 끊기는 두 단(가장 밝은 곳은 세 번째 단),
+/// 그늘은 푸른 보랏빛(피부는 붉은 기), 머리카락에는 천사 고리 같은 띠 윤기, 실루엣 가장자리에 얇은 빛.
+/// 그림자 지도도 같은 경계로 끊어 배경의 실사 빛과 한 화면에 어울리게 한다.
+fn toon_shade(i: VOut, n: vec3<f32>, l: vec3<f32>, view: vec3<f32>, kind: i32) -> vec3<f32> {
+    let base = i.color;
+    let sun = g.sun_color.rgb * g.sun_dir.w;
+    let amb = sky_light(vec3<f32>(0.0, 1.0, 0.0));
+    let ndl = dot(n, l);
+    // 그림자 지도는 빛 쪽으로 띄워 읽는다: 제 머리·팔이 얼굴에 지저분한 그림자 줄을 긋지 않게
+    // (나무·건물 그늘처럼 큰 그림자는 그대로 받는다)
+    let vis = mix(1.0, sun_visibility(i.world + l * 0.45, i.normal), g.params.w);
+    // 피부는 경계가 아주 조금 부드럽다
+    let soft = select(0.03, 0.12, kind == TOON_SKIN);
+    let lit = smoothstep(0.0, soft, ndl) * smoothstep(0.4, 0.6, vis);
+    let shade_tint = select(vec3<f32>(0.6, 0.6, 0.86), vec3<f32>(0.9, 0.66, 0.7), kind == TOON_SKIN);
+    let light_c = base * (sun * 2.1 + amb * 0.45);
+    let shadow_c = base * shade_tint * (amb * 1.05 + sun * 0.45);
+    var c = mix(shadow_c, light_c, lit);
+    // 세 번째 단: 빛을 정면으로 받는 곳
+    c += base * sun * 0.25 * smoothstep(0.82, 0.86, ndl) * lit;
+    if (kind == TOON_HAIR) {
+        // 천사 고리: 결과 수직인 띠를 딱 끊어 그린다
+        let tdir = normalize(cross(n, vec3<f32>(0.0, 1.0, 0.0)) + vec3<f32>(0.0, 0.001, 0.0));
+        let along = cross(n, tdir);
+        let th = dot(along, normalize(l + view));
+        let band = smoothstep(0.955, 0.965, sqrt(max(1.0 - th * th, 0.0)));
+        c += mix(base, vec3<f32>(1.0), 0.55) * band * (0.35 + 0.65 * lit) * (sun * 0.9 + amb * 0.3);
+    }
+    // 림 라이트: 실루엣 가장자리 (해 쪽은 더 밝게)
+    let rim = smoothstep(0.66, 0.7, 1.0 - max(dot(n, view), 0.0));
+    let rim_side = 0.35 + 0.65 * max(dot(n, l), 0.0);
+    c += (sun * 0.8 + amb * 0.35) * rim * rim_side * select(0.45, 0.25, kind == TOON_SKIN);
+    return c;
+}
+
 // ---------------------------------------------------------------- 빛 (PBR)
 
 fn ggx(ndh: f32, rough: f32) -> f32 {
@@ -469,13 +511,26 @@ fn fs_main(i: VOut) -> FOut {
     let l = normalize(g.sun_dir.xyz);
     let view = normalize(g.camera_pos.xyz - i.world);
     let t = g.extra.x;
+    let mid = i32(round(i.material));
+
+    // 만화풍 사람: 실사 빛 대신 셀 셰이딩 (구석 그늘을 받지 않게 법선을 비운다)
+    if (mid >= TOON_SKIN && mid <= TOON_CLOTH) {
+        let tc = toon_shade(i, n, l, view, mid);
+        return FOut(vec4<f32>(apply_fog(tc, i.world), 1.0),
+                    vec4<f32>(vec3<f32>(0.0), distance(i.world, g.camera_pos.xyz)));
+    }
 
     // 물: 잔물결로 법선을 흔든다
     if (i.water > 0.0) {
         let p = i.world.xz;
+        // 큰 너울 + 잔물결 (멀수록 잔물결은 흐려져 반짝이지 않게)
+        let far = smoothstep(25.0, 250.0, distance(i.world, g.camera_pos.xyz));
+        let swell_x = sin(p.x * 0.23 + p.y * 0.11 + t * 0.8) * 0.6 + sin(p.x * 0.57 - p.y * 0.31 + t * 1.1) * 0.35;
+        let swell_z = cos(p.y * 0.19 - p.x * 0.07 + t * 0.6) * 0.6 + cos(p.y * 0.61 + p.x * 0.27 + t * 1.3) * 0.35;
         let wx = sin(p.x * 1.9 + t * 1.3) * 0.5 + sin(p.x * 4.3 - p.y * 2.1 + t * 2.2) * 0.3;
         let wz = cos(p.y * 2.3 - t * 1.1) * 0.5 + cos(p.y * 3.7 + p.x * 1.7 + t * 1.9) * 0.3;
-        n = normalize(n + vec3<f32>(wx, 0.0, wz) * 0.12 * i.water);
+        let bump = vec3<f32>(swell_x, 0.0, swell_z) * 0.1 + vec3<f32>(wx, 0.0, wz) * 0.1 * (1.0 - far);
+        n = normalize(n + bump * i.water);
     }
 
     var s = surface_of(i, n, gr);
@@ -499,7 +554,8 @@ fn fs_main(i: VOut) -> FOut {
     }
     let blades = i.material > BLADES - 0.5 && i.material < BLADES + 0.5;
     let facade = i.material > 103.5 && i.material < 104.5;
-    let skin = i.material > 50.0 && !blades && !facade;
+    let skin = mid == 100;
+    let metal = mid == 105;
     // 빌딩 유리창: 벽면에 층·칸 격자. glass: 유리인 정도, lit: 밤에 켜진 창
     var glass = 0.0;
     var lit = 0.0;
@@ -574,6 +630,10 @@ fn fs_main(i: VOut) -> FOut {
     if (skin) {
         s.rough = 0.5;
     }
+    if (metal) {
+        // 칠한 금속: 매끈하고, 반사에 제 색이 묻어난다
+        s.rough = 0.32;
+    }
     if (foliage) {
         s.rough = 0.7;
     }
@@ -636,10 +696,12 @@ fn fs_main(i: VOut) -> FOut {
         // 피부: 빛이 살 속으로 스며 경계가 부드럽고 살짝 붉다
         diffuse_ndl = max((ndl_raw + 0.45) / 1.45, 0.0);
     }
-    let f0 = vec3<f32>(0.04);
+    // 금속은 반사가 제 색이고 퍼지는 빛이 거의 없다 (반쯤 금속: 칠이 얇게 덮인 것)
+    let f0 = select(vec3<f32>(0.04), s.albedo * 0.6 + 0.04, metal);
+    let diffuse_k = select(1.0, 0.45, metal);
     let f = fresnel(max(dot(h, view), 0.0), f0);
     let spec = ggx(ndh, s.rough) * smith(ndv, ndl, s.rough) * f / (4.0 * ndv * max(ndl, 1e-3) + 1e-3);
-    var c = (s.albedo * (1.0 - f) / 3.14159 * diffuse_ndl * 3.14159 + spec * ndl) * sun * shadow;
+    var c = (s.albedo * diffuse_k * (1.0 - f) / 3.14159 * diffuse_ndl * 3.14159 + spec * ndl) * sun * shadow;
     if (skin) {
         let scatter = max(diffuse_ndl - ndl, 0.0);
         c += s.albedo * vec3<f32>(1.0, 0.5, 0.4) * scatter * sun * 0.15 * shadow;
@@ -664,7 +726,7 @@ fn fs_main(i: VOut) -> FOut {
     // 접지 그늘: 벽·줄기·사람 발치가 땅에 닿는 곳
     let upright = 1.0 - smoothstep(0.5, 0.85, n.y);
     ao *= mix(1.0, mix(0.72, 1.0, smoothstep(0.0, 0.7, i.world.y)), upright);
-    c += s.albedo * ambient * ao;
+    c += s.albedo * diffuse_k * ambient * ao;
     let r = reflect(-view, n);
     let fr = fresnel(ndv, f0) * (1.0 - s.rough) * (1.0 - s.rough);
     c += sky_light(r) * fr * ao * 0.9;
@@ -684,8 +746,9 @@ fn fs_main(i: VOut) -> FOut {
 
     // 물: 하늘이 비치고, 햇빛이 반짝인다
     if (i.water > 0.0) {
-        let fres = pow(1.0 - ndv, 3.0);
-        c = mix(c, sky_light(r) * 1.05, fres * 0.6 * i.water);
+        // 물의 프레넬: 내려다보면 물빛, 멀리 비스듬히 보면 하늘이 거울처럼
+        let fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+        c = mix(c, sky_light(r) * 1.05, clamp(fres * 0.9 + 0.08, 0.0, 1.0) * i.water);
         c += g.sun_color.rgb * pow(ndh, 400.0) * 6.0 * shadow * g.sun_dir.w * i.water;
     }
 
@@ -705,7 +768,9 @@ fn vs_outline(v: VIn) -> VOut {
     var world = vec4<f32>(sway((model * vec4<f32>(v.pos, 1.0)).xyz, v.pos.y, v.surface.x), 1.0);
     let n = model_normal(model, v.smooth_normal);
     let dist = clamp(distance(world.xyz, g.camera_pos.xyz), 2.0, 60.0);
-    world = vec4<f32>(world.xyz + n * g.params.y * dist, 1.0);
+    // 만화풍 사람은 선이 또렷하게 두 배 굵다
+    let width = select(1.0, 2.2, v.surface.w > 109.5);
+    world = vec4<f32>(world.xyz + n * g.params.y * width * dist, 1.0);
     var o: VOut;
     o.clip = g.view_proj * world;
     o.world = world.xyz;

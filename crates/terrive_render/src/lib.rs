@@ -1153,7 +1153,11 @@ impl Renderer {
 
             pass.set_pipeline(&self.outline_pipeline);
             let outlines = scene.lighting.outlines;
-            for b in self.camera_batches.iter().filter(|b| b.outline && outlines) {
+            for b in self
+                .camera_batches
+                .iter()
+                .filter(|b| b.toon || (b.outline && outlines))
+            {
                 let m = &self.meshes[b.mesh];
                 pass.set_vertex_buffer(0, m.vertices.slice(..));
                 pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);

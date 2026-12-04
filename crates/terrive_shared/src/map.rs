@@ -384,6 +384,8 @@ pub struct WorldMap {
     pub streets: Vec<Rect>,
     /// 가로등 (마을 + 도시)
     pub lamps: Vec<Vec3>,
+    /// 길가 물건 (벤치, 쓰레기통, 세워 둔 차)
+    pub street_items: Vec<crate::city::StreetItem>,
     pub furniture: Vec<Furniture>,
     pub seats: Vec<Seat>,
     pub shops: Vec<Shop>,
@@ -726,6 +728,9 @@ impl WorldMap {
         outdoor.boxes = buildings.iter().map(|b| b.footprint).collect();
         let fences: Vec<Fence> = buildings.iter().flat_map(|b| b.yard_fences()).collect();
         outdoor.boxes.extend(fences.iter().map(|f| f.collider()));
+        outdoor
+            .boxes
+            .extend(city.street_items.iter().map(|i| i.collider()));
         // 연못과 매점 가판대에는 들어갈 수 없다
         outdoor.circles.push((pond, crate::play::POND_RADIUS));
         outdoor
@@ -804,6 +809,7 @@ impl WorldMap {
             roads,
             streets,
             lamps,
+            street_items: city.street_items.clone(),
             furniture,
             seats,
             shops,

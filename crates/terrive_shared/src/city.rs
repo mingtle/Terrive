@@ -84,7 +84,51 @@ pub struct City {
     pub lamps: Vec<Vec3>,
     /// 가로수 (큰길 보도)
     pub street_trees: Vec<Vec3>,
+    /// 길가 물건: 벤치, 쓰레기통, 세워 둔 차
+    pub street_items: Vec<StreetItem>,
 }
+
+/// 길가 물건의 종류
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreetItemKind {
+    /// 보도 벤치 (차도를 바라본다)
+    Bench,
+    /// 쓰레기통
+    Bin,
+    /// 길가에 세워 둔 차 (색 번호)
+    Car(u8),
+}
+
+/// 길가 물건 하나. yaw 0이면 물건의 앞(+z)이 남쪽. 차는 길이 방향이 x축(yaw 0, PI)이거나 z축.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StreetItem {
+    pub kind: StreetItemKind,
+    pub position: Vec3,
+    pub yaw: f32,
+}
+
+impl StreetItem {
+    /// 지나갈 수 없는 상자 (길을 따라 놓여 축에 나란하다)
+    pub fn collider(&self) -> Rect {
+        let (long, short) = match self.kind {
+            StreetItemKind::Bench => (1.8, 0.7),
+            StreetItemKind::Bin => (0.6, 0.6),
+            StreetItemKind::Car(_) => (CAR_LENGTH, CAR_WIDTH),
+        };
+        // yaw가 0이나 PI면 물건의 가로(x)가 길이 방향
+        let along_x = self.yaw.sin().abs() < 0.5;
+        let (w, d) = if along_x {
+            (long, short)
+        } else {
+            (short, long)
+        };
+        Rect::centered(self.position.x, self.position.z, w, d)
+    }
+}
+
+/// 세워 둔 차 크기 (m)
+pub const CAR_LENGTH: f32 = 4.4;
+pub const CAR_WIDTH: f32 = 1.85;
 
 /// 정해진 수로 0..1 값 (자리마다 같은 값)
 fn hash(a: i32, b: i32, k: u32) -> f32 {
@@ -256,7 +300,131 @@ pub fn build() -> City {
     let on_street = |p: &Vec3| streets.iter().any(|s| s.grow(0.3).contains(p.x, p.z));
     city.lamps.retain(|p| !on_street(p));
     city.street_trees.retain(|p| !on_street(p));
+    street_items(&mut city);
     city
+}
+
+/// 길가 물건: 차도 가장자리에 세워 둔 차, 보도의 벤치와 쓰레기통.
+/// 길 끝(교차로와 횡단보도) 근처와 가로등·가로수·건물 문 앞은 비운다.
+fn street_items(city: &mut City) {
+    let doors: Vec<Vec3> = city
+        .buildings
+        .iter()
+        .map(|b| Vec3::new(b.door_x, 0.0, b.door_z()))
+        .collect();
+    let mut items = Vec::new();
+    for (k, s) in city.streets.iter().enumerate() {
+        let along_x = s.width() > s.depth();
+        let (len, cross) = if along_x {
+            (s.width(), s.depth())
+        } else {
+            (s.depth(), s.width())
+        };
+        // 길 위의 한 점: 길이 방향 t(0..len), 가로 방향 off(길 가운데에서)
+        let at = |t: f32, off: f32| {
+            let c = s.center();
+            if along_x {
+                Vec3::new(s.min_x + t, 0.0, c.z + off)
+            } else {
+                Vec3::new(c.x + off, 0.0, s.min_z + t)
+            }
+        };
+        let margin = cross + 10.0;
+        // 길이 방향이 x면 yaw 0, z면 PI/2 (side에 따라 반대로)
+        let yaw_along = |side: f32| {
+            let base = if along_x {
+                0.0
+            } else {
+                std::f32::consts::FRAC_PI_2
+            };
+            if side > 0.0 {
+                base
+            } else {
+                base + std::f32::consts::PI
+            }
+        };
+        // 차: 양쪽 차도 가장자리 (7m 칸마다 가끔)
+        for side in [-1.0f32, 1.0] {
+            let mut t = margin;
+            let mut slot = 0;
+            while t < len - margin {
+                let h = hash(k as i32, slot, 0xca75 + (side > 0.0) as u32);
+                if h < 0.32 {
+                    let color = (hash(k as i32, slot, 0xc010) * 8.0) as u8;
+                    items.push(StreetItem {
+                        kind: StreetItemKind::Car(color),
+                        position: at(t, side * (cross / 2.0 - CAR_WIDTH / 2.0 - 0.35)),
+                        yaw: yaw_along(side),
+                    });
+                }
+                t += 7.0;
+                slot += 1;
+            }
+        }
+        // 벤치와 쓰레기통: 상가·도심·해변 보도 (차도 쪽 가장자리를 등지고 건물 쪽을 본다)
+        let district = district_at(s.center().x, s.center().z);
+        if !matches!(
+            district,
+            District::Downtown | District::Market | District::Beach
+        ) {
+            continue;
+        }
+        for side in [-1.0f32, 1.0] {
+            let mut t = margin + 6.0;
+            let mut slot = 0;
+            while t < len - margin {
+                if hash(k as i32, slot, 0xbe7c + (side > 0.0) as u32) < 0.55 {
+                    let off = side * (cross / 2.0 + SIDEWALK - 0.75);
+                    // 벤치는 보도 건물 쪽에 놓여 앞(+z)이 차도를 본다
+                    let bench_yaw = if along_x {
+                        if side > 0.0 {
+                            std::f32::consts::PI
+                        } else {
+                            0.0
+                        }
+                    } else if side > 0.0 {
+                        -std::f32::consts::FRAC_PI_2
+                    } else {
+                        std::f32::consts::FRAC_PI_2
+                    };
+                    items.push(StreetItem {
+                        kind: StreetItemKind::Bench,
+                        position: at(t, off),
+                        yaw: bench_yaw,
+                    });
+                    items.push(StreetItem {
+                        kind: StreetItemKind::Bin,
+                        position: at(t + 1.7, off),
+                        yaw: bench_yaw,
+                    });
+                }
+                t += 26.0;
+                slot += 1;
+            }
+        }
+    }
+    let lamps = city.lamps.clone();
+    let trees = city.street_trees.clone();
+    let streets = city.streets.clone();
+    items.retain(|item| {
+        let p = item.position;
+        let r = item.collider().grow(0.6);
+        let near = |q: &Vec3| r.contains(q.x, q.z);
+        let car = matches!(item.kind, StreetItemKind::Car(_));
+        // 차는 다른 길(교차로) 위에 서지 않는다
+        let crossing = car
+            && streets
+                .iter()
+                .filter(|o| !o.contains(p.x, p.z))
+                .any(|o| o.grow(2.0).contains(p.x, p.z));
+        !crossing
+            && !lamps.iter().any(near)
+            && !trees.iter().any(near)
+            && !doors
+                .iter()
+                .any(|d| (d.x - p.x).abs() < 4.0 && (d.z - p.z).abs() < 4.0)
+    });
+    city.street_items = items;
 }
 
 /// 도심 블록: 네 귀퉁이에 높은 빌딩 (가운데에 가까울수록 높다)
@@ -394,6 +562,37 @@ fn houses(city: &mut City, b: Rect, i: i32, j: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 길가 물건: 차는 차도 위, 벤치·쓰레기통은 보도 위, 건물과 겹치지 않는다
+    #[test]
+    fn street_items_sit_on_streets_and_sidewalks() {
+        let city = build();
+        let cars = city
+            .street_items
+            .iter()
+            .filter(|i| matches!(i.kind, StreetItemKind::Car(_)))
+            .count();
+        assert!(cars > 50, "차 {cars}대");
+        for item in &city.street_items {
+            let p = item.position;
+            let car = matches!(item.kind, StreetItemKind::Car(_));
+            let on = |grow: f32| city.streets.iter().any(|s| s.grow(grow).contains(p.x, p.z));
+            if car {
+                assert!(on(0.0), "차가 차도 밖: {p:?}");
+            } else {
+                assert!(on(SIDEWALK) && !on(0.0), "보도 밖: {p:?}");
+            }
+            let r = item.collider();
+            for b in &city.buildings {
+                let f = b.footprint;
+                let overlap = r.min_x < f.max_x
+                    && r.max_x > f.min_x
+                    && r.min_z < f.max_z
+                    && r.max_z > f.min_z;
+                assert!(!overlap, "건물과 겹침: {p:?}");
+            }
+        }
+    }
 
     fn overlaps(a: Rect, b: Rect) -> bool {
         a.min_x < b.max_x && b.min_x < a.max_x && a.min_z < b.max_z && b.min_z < a.max_z

@@ -114,7 +114,8 @@ pub fn mesh() -> MeshData {
 
 /// 언덕 위 숲: 소나무와 둥근 나무 (월드 좌표, 한 그루씩 부품 묶음)
 pub fn forest(meshes: &Meshes) -> Vec<(Vec3, Vec<Part>)> {
-    const GREENS: [Rgb; 3] = [[0.10, 0.24, 0.09], [0.14, 0.30, 0.10], [0.08, 0.20, 0.11]];
+    // 사진 잎에 곱하는 색: 멀리서 짙은 숲빛
+    const GREENS: [Rgb; 3] = [[0.62, 0.78, 0.62], [0.72, 0.85, 0.66], [0.55, 0.7, 0.6]];
     let mut rng = Rng::new(0x666f_7265_7374);
     let mut out = Vec::new();
     while out.len() < 3600 {
@@ -129,25 +130,29 @@ pub fn forest(meshes: &Meshes) -> Vec<(Vec3, Vec<Part>)> {
             continue;
         }
         let at = Vec3::new(x, height(x, z) - 0.3, z);
-        let s = rng.range(1.6, 3.2);
+        let s = rng.range(0.6, 1.1);
         let green = GREENS[rng.next_u64() as usize % GREENS.len()];
+        // 높은 곳은 침엽수, 낮은 곳은 활엽수가 많다
+        let conifer = rng.next_f32() < 0.35 + height(x, z) / 120.0;
+        let kind = if conifer { 0 } else { 2 } + (rng.next_u64() % 2) as usize;
+        let yaw = rng.range(0.0, std::f32::consts::TAU);
         let trunk = Part {
-            mesh: meshes.cube,
-            local: Mat4::from_trs(Vec3::Y * s * 0.6, 0.0, Vec3::new(0.3 * s, 1.2 * s, 0.3 * s)),
-            color: [0.35, 0.26, 0.2],
+            mesh: meshes.cylinder,
+            local: Mat4::from_trs(Vec3::Y * s * 1.6, 0.0, Vec3::new(0.3 * s, 3.2 * s, 0.3 * s)),
+            color: [0.35, 0.28, 0.22],
             outline: false,
             night: Default::default(),
             surface: terrive_render::Surface::Solid,
-            material: terrive_render::Material::Plain,
+            material: terrive_render::Material::Bark,
         };
         let crown = Part {
-            mesh: meshes.cone,
-            local: Mat4::from_trs(Vec3::Y * s * 2.2, 0.0, Vec3::new(2.3 * s, 3.6 * s, 2.3 * s)),
+            mesh: meshes.far_trees[kind],
+            local: Mat4::from_trs(Vec3::ZERO, yaw, Vec3::splat(s)),
             color: green,
             outline: false,
             night: Default::default(),
             surface: terrive_render::Surface::Foliage,
-            material: terrive_render::Material::Plain,
+            material: terrive_render::Material::Foliage,
         };
         out.push((at, vec![trunk, crown]));
     }

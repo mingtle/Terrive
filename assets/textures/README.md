@@ -13,12 +13,13 @@ CC0이므로 출처 표시 의무 없이 자유롭게 쓰고 배포할 수 있�
 | `wood` | [wood_planks](https://polyhaven.com/a/wood_planks) |  |
 | `bark` | [bark_willow_02](https://polyhaven.com/a/bark_willow_02) |  |
 | `rock` | [mossy_rock](https://polyhaven.com/a/mossy_rock) |  |
-| `sand` | [coast_sand_01](https://polyhaven.com/a/coast_sand_01) |  |
+| `sand` | [dense_sand](https://polyhaven.com/a/dense_sand) |  |
 | `concrete` | [concrete_wall_008](https://polyhaven.com/a/concrete_wall_008) | 색을 빼고 무늬만 (게임이 칠함) |
 | `cloth` | [denim_fabric](https://polyhaven.com/a/denim_fabric) | 색을 빼고 무늬만 (게임이 칠함) |
 | `knit` | [knitted_fleece](https://polyhaven.com/a/knitted_fleece) | 색을 빼고 무늬만 (게임이 칠함) |
-| `asphalt` | [asphalt_02](https://polyhaven.com/a/asphalt_02) |  |
+| `asphalt` | [asphalt_04](https://polyhaven.com/a/asphalt_04) |  |
 | `paving` | [brick_pavement_02](https://polyhaven.com/a/brick_pavement_02) |  |
+| `brick` | [brick_wall_02](https://polyhaven.com/a/brick_wall_02) |  |
 
 `foliage`(잎 카드)는 [island_tree_02](https://polyhaven.com/a/island_tree_02)의 잎 사진을 `tools/textures/foliage.py`로 오려 잔가지 넷을 그린 것이다 (arm의 B가 잎 모양).
 

@@ -180,10 +180,11 @@ fn draw_rigged(
             mesh: rp.part.mesh,
             transform: bones[rp.bone.index()] * feature * rp.part.local,
             color,
-            outline: rp.part.outline,
+            // 만화풍: 몸 덩어리에는 외곽선, 눈·입 같은 얼굴 그림에는 없음
+            outline: rp.feature == Feature::None,
             glow: 0.0,
             surface: rp.part.surface,
-            material: rp.part.material,
+            material: toon_material(rp.part.material, rp.feature),
         });
     }
 
@@ -456,6 +457,16 @@ fn arm_angles(pose: Pose, side: f32, time: f32, walk_swing: f32) -> (f32, f32) {
         Pose::Sit => (0.1, -0.7),
         // 두 손으로 낚싯대를 앞에 쥔다
         Pose::Fish => (0.05, -1.05),
+    }
+}
+
+/// 사람 재질을 만화풍(셀) 재질로: 피부·머리카락·나머지(옷, 모자, 신발, 얼굴 그림)
+fn toon_material(m: terrive_render::Material, feature: Feature) -> terrive_render::Material {
+    use terrive_render::Material;
+    match m {
+        Material::Skin if feature == Feature::None => Material::ToonSkin,
+        Material::Hair => Material::ToonHair,
+        _ => Material::ToonCloth,
     }
 }
 

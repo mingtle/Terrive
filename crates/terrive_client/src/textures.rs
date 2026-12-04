@@ -30,6 +30,7 @@ fn all() -> Vec<MaterialImages<'static>> {
         material!(Material::Asphalt, "asphalt"),
         material!(Material::Paving, "paving"),
         material!(Material::Foliage, "foliage"),
+        material!(Material::Brick, "brick"),
     ]
 }
 

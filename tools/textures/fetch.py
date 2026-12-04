@@ -34,12 +34,13 @@ MATERIALS = [
     ("wood", "wood_planks", False),
     ("bark", "bark_willow_02", False),
     ("rock", "mossy_rock", False),
-    ("sand", "coast_sand_01", False),
+    ("sand", "dense_sand", False),
     ("concrete", "concrete_wall_008", True),
     ("cloth", "denim_fabric", True),
     ("knit", "knitted_fleece", True),
-    ("asphalt", "asphalt_02", False),
+    ("asphalt", "asphalt_04", False),
     ("paving", "brick_pavement_02", False),
+    ("brick", "brick_wall_02", False),
 ]
 
 

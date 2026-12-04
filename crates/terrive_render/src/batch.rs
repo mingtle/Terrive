@@ -80,6 +80,8 @@ pub(crate) struct Batch {
     pub first: u32,
     pub count: u32,
     pub outline: bool,
+    /// 만화풍 재질: 외곽선 설정과 상관없이 외곽선을 그린다
+    pub toon: bool,
 }
 
 /// `draws` 가운데 `keep`을 통과하고 보이는 것의 번호를 메시·외곽선 순으로 `order`에 더하고,
@@ -104,7 +106,7 @@ pub(crate) fn build(
     }
     let key = |i: &u32| {
         let d = &draws[*i as usize];
-        (d.mesh.0, d.outline)
+        (d.mesh.0, d.outline, d.material.is_toon())
     };
     order[start..].sort_unstable_by_key(key);
     for (at, i) in order.iter().enumerate().skip(start) {
@@ -113,6 +115,7 @@ pub(crate) fn build(
             Some(b)
                 if b.mesh == d.mesh.0
                     && b.outline == d.outline
+                    && b.toon == d.material.is_toon()
                     && (b.first + b.count) as usize == at =>
             {
                 b.count += 1
@@ -122,6 +125,7 @@ pub(crate) fn build(
                 first: at as u32,
                 count: 1,
                 outline: d.outline,
+                toon: d.material.is_toon(),
             }),
         }
     }

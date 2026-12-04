@@ -9,7 +9,7 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 /// 재질 배열의 칸 수 (0번은 텍스처 없음)
-pub(crate) const MAX_MATERIALS: u32 = 16;
+pub(crate) const MAX_MATERIALS: u32 = 20;
 /// 재질 텍스처 한 변 크기
 pub(crate) const TEXTURE_SIZE: u32 = 1024;
 
@@ -42,6 +42,14 @@ pub enum Material {
     Paving,
     /// 잎 카드: 잔가지에 달린 잎 사진을 정점 텍스처 좌표로 오려 붙인다 (arm.b가 잎 모양, 그 밖은 뚫림)
     Foliage,
+    /// 벽돌 벽 (사진 색 그대로)
+    Brick,
+    /// 칠한 금속 (가로등, 벤치 다리, 차): 텍스처 없이 매끈하고 색이 반사에 묻어난다
+    Metal,
+    /// 만화풍(셀) 셰이딩: 사람의 피부·머리카락·옷. 명암이 두세 단으로 딱 끊기고 외곽선이 늘 그려진다.
+    ToonSkin,
+    ToonHair,
+    ToonCloth,
     /// 피부: 텍스처 없이 부드럽게 빛이 스민다
     Skin,
     /// 풀잎·들꽃: 뿌리는 땅에 붙어 있고 끝만 흔들리며, 뿌리 쪽이 어둡다.
@@ -60,7 +68,15 @@ pub enum Material {
 pub const BLADE_DISTANCE: f32 = 55.0;
 
 impl Material {
-    pub const TEXTURED: [Material; 15] = [
+    /// 만화풍(셀) 재질: 외곽선이 늘 그려진다
+    pub fn is_toon(self) -> bool {
+        matches!(
+            self,
+            Material::ToonSkin | Material::ToonHair | Material::ToonCloth
+        )
+    }
+
+    pub const TEXTURED: [Material; 16] = [
         Material::Grass,
         Material::Dirt,
         Material::Cobble,
@@ -76,6 +92,7 @@ impl Material {
         Material::Asphalt,
         Material::Paving,
         Material::Foliage,
+        Material::Brick,
     ];
 
     /// 셰이더에 넘기는 번호 (재질 배열 칸 + 1, 0은 텍스처 없음). 피부는 텍스처 없는 특별 번호.
@@ -87,6 +104,10 @@ impl Material {
             Material::Leaves => 102.0,
             Material::Hair => 103.0,
             Material::Facade => 104.0,
+            Material::Metal => 105.0,
+            Material::ToonSkin => 110.0,
+            Material::ToonHair => 111.0,
+            Material::ToonCloth => 112.0,
             m => (Self::TEXTURED.iter().position(|t| *t == m).unwrap() + 1) as f32,
         }
     }
@@ -110,6 +131,11 @@ impl Material {
             Material::Asphalt => "asphalt",
             Material::Paving => "paving",
             Material::Foliage => "foliage",
+            Material::Brick => "brick",
+            Material::Metal => "metal",
+            Material::ToonSkin => "toon_skin",
+            Material::ToonHair => "toon_hair",
+            Material::ToonCloth => "toon_cloth",
             Material::Skin => "skin",
             Material::Blades => "blades",
             Material::Leaves => "leaves",

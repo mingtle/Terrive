@@ -232,6 +232,7 @@ mod tests {
             roads: Vec::new(),
             streets: Vec::new(),
             lamps: Vec::new(),
+            street_items: Vec::new(),
             furniture: Vec::new(),
             seats: vec![crate::map::Seat {
                 zone: OUTDOOR,

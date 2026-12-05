@@ -67,7 +67,7 @@ const CONNECT_WAIT: Duration = Duration::from_secs(8);
 /// 도움말이 바뀌는 간격
 const TIP_EVERY: f32 = 3.5;
 
-const TIPS: [&str; 8] = [
+const TIPS: [&str; 9] = [
     "I 가방 · 물건을 끌어 창 밖에 놓으면 바닥에 내려놓아요",
     "바닥에 놓인 물건은 누구나 F로 주울 수 있어요",
     "P 내 정보 · O 사람들 · J 수첩",
@@ -76,6 +76,7 @@ const TIPS: [&str; 8] = [
     "F로 앉기 · 가게 · 집 · 낚시 · 줍기",
     "1 · 2 · 3 손 흔들기 · 박수 · 춤",
     "M 큰 지도 · Esc 메뉴에서 조작 키를 바꿀 수 있어요",
+    "F11 또는 Alt+Enter로 전체 화면 · Esc 메뉴 → 화면 · 화질",
 ];
 
 pub struct Loading {

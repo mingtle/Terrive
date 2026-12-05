@@ -98,6 +98,29 @@ enum Hot {
     Map,
     UseSelected,
     DropSelected,
+    /// 내려놓기 확인 창
+    Ask(AskHot),
+    /// 확인 창이 떠 있을 때 나머지 화면 (누르면 아무 일 없이 막는다)
+    Modal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AskHot {
+    Minus,
+    Plus,
+    Set(u32),
+    Confirm,
+    Cancel,
+}
+
+/// 내려놓기 전에 묻는 중: 몇 개를 내려놓을지
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Ask {
+    item: ItemId,
+    max: u32,
+    count: u32,
+    /// 숫자 키로 새로 입력하는 중 (첫 숫자가 값을 바꾼다)
+    typing: bool,
 }
 
 impl Hot {
@@ -114,10 +137,10 @@ impl Hot {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
     Use(ItemId),
-    /// 바닥에 내려놓기 (one이면 하나, 아니면 그 칸 전부)
+    /// 바닥에 내려놓기
     Drop {
         item: ItemId,
-        one: bool,
+        count: u32,
     },
     /// 가게·집 창의 n번째 줄
     Choose(Kind, usize),
@@ -165,6 +188,10 @@ pub struct Windows {
     pub menu_requested: bool,
     pub map_requested: bool,
     last_click: Option<(usize, Instant)>,
+    /// 물건별 개수 (서버가 알려 준 가방)
+    counts: Vec<(ItemId, u32)>,
+    /// 내려놓기 확인 창
+    ask: Option<Ask>,
     path: Option<PathBuf>,
     screen: (f32, f32),
 }
@@ -184,6 +211,8 @@ impl Default for Windows {
             menu_requested: false,
             map_requested: false,
             last_click: None,
+            counts: Vec::new(),
+            ask: None,
             path: None,
             screen: (1280.0, 720.0),
         }
@@ -332,6 +361,17 @@ impl Windows {
 
     /// 가방 칸을 서버가 알려 준 물건에 맞춘다: 없어진 물건은 칸을 비우고, 새 물건은 빈 칸 맨 앞에
     pub fn sync_slots(&mut self, have: &[(ItemId, u32)]) {
+        self.counts = have.to_vec();
+        // 묻는 중인 물건이 줄었으면 최대 개수를 맞추고, 없어졌으면 창을 닫는다
+        if let Some(ask) = &mut self.ask {
+            match have.iter().find(|(i, _)| *i == ask.item) {
+                Some((_, n)) => {
+                    ask.max = *n;
+                    ask.count = ask.count.min(*n).max(1);
+                }
+                None => self.ask = None,
+            }
+        }
         for s in &mut self.slots {
             if let Some(item) = s
                 && !have.iter().any(|(i, _)| i == item)
@@ -364,6 +404,99 @@ impl Windows {
     /// n번 칸(0부터)의 물건 (숫자 키로 쓰기)
     pub fn slot_item(&self, n: usize) -> Option<ItemId> {
         self.slots.get(n).copied().flatten()
+    }
+
+    fn count_of(&self, item: ItemId) -> u32 {
+        self.counts
+            .iter()
+            .find(|(i, _)| *i == item)
+            .map_or(0, |(_, n)| *n)
+    }
+
+    /// 내려놓기: Shift면 하나를 바로. 여러 개이거나 귀한 물건이면 몇 개를 내려놓을지 묻는다
+    fn request_drop(&mut self, item: ItemId, shift: bool) {
+        let have = self.count_of(item).max(1);
+        if shift || (have == 1 && !item_art::precious(item)) {
+            self.commands.push(Command::Drop { item, count: 1 });
+        } else {
+            self.ask = Some(Ask {
+                item,
+                max: have,
+                // 귀한 물건은 하나부터, 흔한 물건은 전부부터
+                count: if item_art::precious(item) { 1 } else { have },
+                typing: true,
+            });
+        }
+    }
+
+    /// 내려놓기 확인 창이 떠 있는지 (키 입력을 이 창이 받는다)
+    pub fn asking(&self) -> bool {
+        self.ask.is_some()
+    }
+
+    fn ask_confirm(&mut self) {
+        if let Some(a) = self.ask.take() {
+            self.commands.push(Command::Drop {
+                item: a.item,
+                count: a.count.clamp(1, a.max),
+            });
+        }
+    }
+
+    fn ask_adjust(&mut self, by: i64) {
+        if let Some(a) = &mut self.ask {
+            a.count = (a.count as i64 + by).clamp(1, a.max as i64) as u32;
+            a.typing = false;
+        }
+    }
+
+    /// 확인 창 키: ←→ (↑↓) 개수, 숫자 입력, Enter 내려놓기, Esc 그만두기
+    pub fn ask_key(&mut self, key: terrive_platform::Key) {
+        use terrive_platform::Key;
+        let digit = [
+            Key::Digit0,
+            Key::Digit1,
+            Key::Digit2,
+            Key::Digit3,
+            Key::Digit4,
+            Key::Digit5,
+            Key::Digit6,
+            Key::Digit7,
+            Key::Digit8,
+            Key::Digit9,
+        ]
+        .iter()
+        .position(|k| *k == key);
+        match key {
+            Key::Enter => self.ask_confirm(),
+            Key::Escape => self.ask = None,
+            Key::Left | Key::Down | Key::A | Key::S => self.ask_adjust(-1),
+            Key::Right | Key::Up | Key::D | Key::W => self.ask_adjust(1),
+            Key::Backspace => {
+                if let Some(a) = &mut self.ask {
+                    a.count = (a.count / 10).max(1);
+                    a.typing = false;
+                }
+            }
+            _ => {
+                if let (Some(d), Some(a)) = (digit, &mut self.ask) {
+                    let next = if a.typing {
+                        d as u32
+                    } else {
+                        a.count * 10 + d as u32
+                    };
+                    a.count = next.clamp(1, a.max);
+                    a.typing = false;
+                }
+            }
+        }
+    }
+
+    /// 확인 창 위에서 바퀴: 개수를 바꾼다
+    pub fn ask_scroll(&mut self, lines: f32) {
+        if lines != 0.0 {
+            self.ask_adjust(if lines > 0.0 { 1 } else { -1 });
+        }
     }
 
     fn hot_at(&self, at: (f32, f32)) -> Option<Hot> {
@@ -446,10 +579,22 @@ impl Windows {
                     }
                     Hot::DropSelected => {
                         if let Some(item) = self.selected.and_then(|i| self.slots[i]) {
-                            self.commands.push(Command::Drop { item, one: shift });
+                            self.request_drop(item, shift);
                         }
                     }
-                    Hot::Body(_) => {}
+                    Hot::Ask(a) => match a {
+                        AskHot::Minus => self.ask_adjust(-1),
+                        AskHot::Plus => self.ask_adjust(1),
+                        AskHot::Set(n) => {
+                            if let Some(ask) = &mut self.ask {
+                                ask.count = n.clamp(1, ask.max);
+                                ask.typing = false;
+                            }
+                        }
+                        AskHot::Confirm => self.ask_confirm(),
+                        AskHot::Cancel => self.ask = None,
+                    },
+                    Hot::Body(_) | Hot::Modal => {}
                 }
                 true
             }
@@ -473,7 +618,7 @@ impl Windows {
                             // 다른 창이나 단추 위: 그대로 둔다
                             Some(_) => {}
                             // 세상 위: 바닥에 내려놓는다
-                            None => self.commands.push(Command::Drop { item, one: shift }),
+                            None => self.request_drop(item, shift),
                         }
                     }
                     true
@@ -505,7 +650,7 @@ impl Windows {
             return cursor::GRAB;
         }
         match self.hot_at(self.cursor) {
-            Some(Hot::Body(_)) | None => cursor::ARROW,
+            Some(Hot::Body(_) | Hot::Modal) | None => cursor::ARROW,
             Some(Hot::Slot(i)) if self.slots[i].is_none() => cursor::ARROW,
             Some(_) => cursor::POINT,
         }
@@ -604,6 +749,121 @@ impl Windows {
         }
         let top = out.layer();
         self.drag_ghost(wallet, top);
+        if self.ask.is_some() {
+            let layer = out.layer();
+            self.ask_dialog(layer);
+        }
+    }
+
+    /// 내려놓기 확인 창: 가운데 작은 카드 (나머지 화면은 살짝 어둡게 막는다)
+    fn ask_dialog(&mut self, out: &mut Overlay) {
+        let Some(ask) = self.ask else { return };
+        let (sw, sh) = self.screen;
+        out.panels
+            .push(Panel::new(0.0, 0.0, sw, sh, [0.0, 0.0, 0.0, 0.35]));
+        self.hots.push((Rect::new(0.0, 0.0, sw, sh), Hot::Modal));
+        let many = ask.max > 1;
+        let (w, h) = (340.0, if many { 238.0 } else { 178.0 });
+        let (x, y) = ((sw - w) / 2.0, (sh - h) / 2.0 - 30.0);
+        ui::card(out, x, y, w, h);
+        let mark = out.icon(
+            item_art::icon(ask.item),
+            x + 34.0,
+            y + 34.0,
+            30.0,
+            item_art::color(ask.item),
+        );
+        mark.outline = Some(([0.0, 0.0, 0.0, 0.45], 1.2));
+        let name = item_art::name(ask.item);
+        ui::label_at(out, name, x + 58.0, y + 26.0, 17.0, ui::CREAM, (0.0, 0.5));
+        ui::label_at(
+            out,
+            if many {
+                "몇 개를 바닥에 내려놓을까요?"
+            } else {
+                "정말 바닥에 내려놓을까요?"
+            },
+            x + 58.0,
+            y + 46.0,
+            12.0,
+            ui::DIM,
+            (0.0, 0.5),
+        );
+        ui::ornament(out, x + 18.0, y + 66.0, w - 36.0, ui::alpha(ui::GOLD, 0.45));
+        let mut cy = y + 82.0;
+        if many {
+            // [-]  12 / 20  [+]
+            let mid = x + w / 2.0;
+            for (label, hot, bx) in [
+                ("-", AskHot::Minus, mid - 92.0),
+                ("+", AskHot::Plus, mid + 60.0),
+            ] {
+                let r = Rect::new(bx, cy, 32.0, 32.0);
+                ui::pill(out, label, r.x, r.y, r.w, r.h, self.hovered(r));
+                self.hots.push((r, Hot::Ask(hot)));
+            }
+            out.panels.push(
+                Panel::new(mid - 52.0, cy, 104.0, 32.0, ui::alpha(ui::INK, 0.9))
+                    .round(8.0)
+                    .border(ui::alpha(ui::GOLD, 0.6), 1.0),
+            );
+            ui::label_at(
+                out,
+                ask.count.to_string(),
+                mid - 6.0,
+                cy + 16.0,
+                17.0,
+                ui::GOLD,
+                (1.0, 0.5),
+            );
+            ui::label_at(
+                out,
+                format!("/ {}", ask.max),
+                mid,
+                cy + 16.0,
+                12.0,
+                ui::DIM,
+                (0.0, 0.5),
+            );
+            cy += 42.0;
+            // 빠른 고르기: 하나 · 절반 · 전부
+            let presets = [
+                ("하나", 1),
+                ("절반", ask.max.div_ceil(2)),
+                ("전부", ask.max),
+            ];
+            for (n, (label, value)) in presets.into_iter().enumerate() {
+                let r = Rect::new(x + w / 2.0 - 117.0 + n as f32 * 80.0, cy, 74.0, 26.0);
+                let on = ask.count == value;
+                ui::pill(out, label, r.x, r.y, r.w, r.h, on || self.hovered(r));
+                self.hots.push((r, Hot::Ask(AskHot::Set(value))));
+            }
+            cy += 36.0;
+        }
+        let note = if item_art::precious(ask.item) {
+            "귀한 물건이에요 · 바닥 물건은 누구나 줍고, 10분 뒤 사라져요"
+        } else {
+            "바닥 물건은 누구나 주울 수 있고, 10분 뒤 사라져요"
+        };
+        ui::label_at(out, note, x + w / 2.0, cy + 8.0, 11.0, ui::DIM, (0.5, 0.5));
+        let by = y + h - 46.0;
+        for (n, (label, hot)) in [("내려놓기", AskHot::Confirm), ("그만두기", AskHot::Cancel)]
+            .into_iter()
+            .enumerate()
+        {
+            let r = Rect::new(x + w / 2.0 - 124.0 + n as f32 * 128.0, by, 120.0, 30.0);
+            ui::pill(out, label, r.x, r.y, r.w, r.h, self.hovered(r));
+            self.hots.push((r, Hot::Ask(hot)));
+        }
+        ui::label_at(
+            out,
+            "Enter 내려놓기 · Esc 그만두기",
+            x + w / 2.0,
+            y + h - 8.0,
+            10.0,
+            ui::alpha(ui::DIM, 0.8),
+            (0.5, 0.5),
+        );
     }
 
     /// 오른쪽 위: 코인과 단추들 (메뉴·지도·가방·수첩·사람들·내 정보)
@@ -1361,11 +1621,26 @@ mod tests {
             w.commands,
             vec![Command::Drop {
                 item: items::COFFEE,
-                one: true
+                count: 1
             }]
         );
+        // Shift 없이 놓으면 몇 개를 내려놓을지 묻는다 (커피 2개: 처음엔 전부)
+        w.commands.clear();
+        drag(&mut w, from, (5.0, 600.0), false);
+        assert!(w.asking() && w.commands.is_empty());
+        w.ask_key(terrive_platform::Key::Left);
+        w.ask_key(terrive_platform::Key::Enter);
+        assert_eq!(
+            w.commands,
+            vec![Command::Drop {
+                item: items::COFFEE,
+                count: 1
+            }]
+        );
+        assert!(!w.asking());
         // 창 안의 빈 곳에 놓으면 아무 일도 없다
         w.commands.clear();
+        w.last_click = None;
         let body = w.hots[0].0;
         drag(&mut w, from, (body.x + 4.0, body.y + 4.0), false);
         assert!(w.commands.is_empty());
@@ -1408,5 +1683,55 @@ mod tests {
         assert!(w.close_top());
         assert!(!w.any_open());
         assert!(!w.close_top());
+    }
+
+    #[test]
+    fn asking_how_many_to_drop() {
+        let mut w = bag_open();
+        w.sync_slots(&[
+            (items::COOKIE, 12),
+            (items::GOLDEN_CARP, 1),
+            (items::COFFEE, 1),
+        ]);
+        // 흔한 물건 하나는 묻지 않는다
+        w.request_drop(items::COFFEE, false);
+        assert_eq!(
+            w.commands.pop(),
+            Some(Command::Drop {
+                item: items::COFFEE,
+                count: 1
+            })
+        );
+        // 귀한 물건은 하나여도 묻는다
+        w.request_drop(items::GOLDEN_CARP, false);
+        assert!(w.asking());
+        w.ask_key(terrive_platform::Key::Escape);
+        assert!(!w.asking() && w.commands.is_empty());
+        // 숫자로 입력: 12개 중 7개, 넘치면 최대
+        w.request_drop(items::COOKIE, false);
+        w.ask_key(terrive_platform::Key::Digit7);
+        w.ask_key(terrive_platform::Key::Enter);
+        assert_eq!(
+            w.commands.pop(),
+            Some(Command::Drop {
+                item: items::COOKIE,
+                count: 7
+            })
+        );
+        w.request_drop(items::COOKIE, false);
+        w.ask_key(terrive_platform::Key::Digit9);
+        w.ask_key(terrive_platform::Key::Digit9);
+        w.ask_key(terrive_platform::Key::Enter);
+        assert_eq!(
+            w.commands.pop(),
+            Some(Command::Drop {
+                item: items::COOKIE,
+                count: 12
+            })
+        );
+        // 묻는 동안 다 써 버리면 창이 닫힌다
+        w.request_drop(items::COOKIE, false);
+        w.sync_slots(&[(items::GOLDEN_CARP, 1)]);
+        assert!(!w.asking());
     }
 }

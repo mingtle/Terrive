@@ -13,6 +13,9 @@ pub(crate) struct GpuTimer {
     period_ns: f32,
     /// 마지막으로 잰 단계별 시간 (ms)
     pub last: Vec<(&'static str, f32)>,
+    /// 평균을 내려고 모으는 단계별 합 (ms)과 프레임 수
+    sums: Vec<(&'static str, f32)>,
+    samples: u32,
 }
 
 /// 켤 수 있으면 요청할 기능
@@ -55,6 +58,8 @@ impl GpuTimer {
             labels: Vec::new(),
             period_ns: queue.get_timestamp_period(),
             last: Vec::new(),
+            sums: Vec::new(),
+            samples: 0,
         })
     }
 
@@ -103,5 +108,27 @@ impl GpuTimer {
         }
         self.read.unmap();
         self.labels.clear();
+        // 평균: 단계 이름이 같을 때만 더한다 (바뀌면 새로 모은다)
+        let same = self.sums.len() == self.last.len()
+            && self.sums.iter().zip(&self.last).all(|(a, b)| a.0 == b.0);
+        if !same {
+            self.sums = self.last.iter().map(|(l, _)| (*l, 0.0)).collect();
+            self.samples = 0;
+        }
+        for (s, (_, ms)) in self.sums.iter_mut().zip(&self.last) {
+            s.1 += ms;
+        }
+        self.samples += 1;
+    }
+
+    /// 지난번 부른 뒤로 모은 단계별 평균 (ms). 부르면 다시 모은다
+    pub fn take_average(&mut self) -> Vec<(&'static str, f32)> {
+        let n = self.samples.max(1) as f32;
+        let out = self.sums.iter().map(|(l, s)| (*l, s / n)).collect();
+        for s in &mut self.sums {
+            s.1 = 0.0;
+        }
+        self.samples = 0;
+        out
     }
 }

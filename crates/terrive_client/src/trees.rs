@@ -16,6 +16,35 @@ use terrive_render::MeshData;
 pub struct TreeMesh {
     pub wood: MeshData,
     pub leaves: MeshData,
+    /// 멀리서 쓰는 잎: 같은 자리에 더 적고 큰 카드 (가까운 단계부터)
+    pub leaves_lod: [MeshData; 2],
+}
+
+/// 먼 거리 잎 단계: (카드 수 비율, 카드 크기 배율)
+const LEAF_LODS: [(f32, f32); 2] = [(0.55, 1.3), (0.3, 1.7)];
+
+/// 같은 잎 자리에 카드를 줄이고 키운 단계들
+fn leaf_lods(
+    seed: u64,
+    anchors: &[Anchor],
+    center: Vec3,
+    radii: Vec3,
+    count: usize,
+    size: f32,
+    lift: f32,
+) -> [MeshData; 2] {
+    LEAF_LODS.map(|(k, grow)| {
+        let mut rng = Rng::new(seed ^ 0x10d0_10d0 ^ (k.to_bits() as u64));
+        leaf_cards(
+            &mut rng,
+            anchors,
+            center,
+            radii,
+            ((count as f32 * k) as usize).max(8),
+            size * grow,
+            lift,
+        )
+    })
 }
 
 #[derive(Default)]
@@ -234,6 +263,7 @@ pub fn broadleaf(seed: u64) -> TreeMesh {
     TreeMesh {
         wood: wood.build(),
         leaves,
+        leaves_lod: leaf_lods(seed, &anchors, center, radii, 420, 1.3, 0.55),
     }
 }
 
@@ -271,6 +301,7 @@ pub fn conifer(seed: u64) -> TreeMesh {
     TreeMesh {
         wood: wood.build(),
         leaves,
+        leaves_lod: leaf_lods(seed, &anchors, center, radii, 260, 0.85, 0.2),
     }
 }
 
@@ -399,6 +430,9 @@ mod tests {
             let (lo, hi) = t.leaves.bounds().unwrap();
             // 잎은 줄기 위에 달린다 (아래 가지 끝 잎 카드가 조금 처질 뿐 땅에 닿지 않는다)
             assert!(hi.y > 4.0 && lo.y > 0.1, "{lo:?} {hi:?}");
+            // 먼 단계는 점점 가볍다
+            let n = [&t.leaves, &t.leaves_lod[0], &t.leaves_lod[1]].map(|m| m.vertex_count());
+            assert!(n[0] > n[1] && n[1] > n[2] && n[2] > 0, "{n:?}");
         }
     }
 }

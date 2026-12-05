@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use terrive_platform::Key;
 use terrive_render::{Anchor, Icon, Overlay, Panel, ShapeKind, Text};
 
+use crate::graphics::{Graphics, Setting};
 use crate::ui;
 
 /// 바꿀 수 있는 동작
@@ -130,6 +131,7 @@ pub fn reserved(key: Key) -> bool {
             | Key::Enter
             | Key::Backspace
             | Key::F3
+            | Key::F11
             | Key::Other
             | Key::Digit0
             | Key::Digit1
@@ -242,6 +244,7 @@ pub enum Page {
     Closed,
     Main,
     Keys,
+    Graphics,
 }
 
 /// 메뉴에서 고른 결과
@@ -252,9 +255,10 @@ pub enum MenuResult {
     Quit,
 }
 
-const MAIN_ITEMS: [&str; 5] = [
+const MAIN_ITEMS: [&str; 6] = [
     "계속하기",
     "조작 키 바꾸기",
+    "화면 · 화질",
     "마우스 감도",
     "마우스 위아래 뒤집기",
     "게임 끝내기",
@@ -270,9 +274,20 @@ pub struct Menu {
     cursor: (f32, f32),
     /// 마지막으로 그린 항목 자리 (마우스로 고르기)
     rows: Vec<(f32, f32, f32, f32)>,
+    /// 화질 설정 (메뉴에서 바꾸면 저장한다)
+    pub graphics: Graphics,
+    /// 지금 쓰는 MSAA (설정과 다르면 "다시 켜면 적용")
+    pub msaa_now: u32,
 }
 
 impl Menu {
+    pub fn with_graphics(graphics: Graphics) -> Self {
+        Self {
+            graphics,
+            ..Default::default()
+        }
+    }
+
     pub fn is_open(&self) -> bool {
         self.page != Page::Closed
     }
@@ -289,6 +304,7 @@ impl Menu {
             Page::Main => MAIN_ITEMS.len(),
             // 동작들 + 기본값으로 + 돌아가기
             Page::Keys => Control::ALL.len() + 2,
+            Page::Graphics => Setting::ALL.len() + 2,
         }
     }
 
@@ -299,6 +315,9 @@ impl Menu {
         } else if self.page == Page::Keys {
             self.page = Page::Main;
             self.selected = 1;
+        } else if self.page == Page::Graphics {
+            self.page = Page::Main;
+            self.selected = 2;
         } else {
             self.page = Page::Closed;
             return MenuResult::Resume;
@@ -378,7 +397,12 @@ impl Menu {
                     self.selected = 0;
                     MenuResult::None
                 }
-                2 => {
+                2 if step == 0 => {
+                    self.page = Page::Graphics;
+                    self.selected = 0;
+                    MenuResult::None
+                }
+                3 => {
                     let d = if step == 0 { 1 } else { step };
                     let mut s = bindings.sensitivity + d as f32 * 0.1;
                     if step == 0 && s > 3.0 {
@@ -388,14 +412,35 @@ impl Menu {
                     bindings.save();
                     MenuResult::None
                 }
-                3 => {
+                4 => {
                     bindings.invert_y = !bindings.invert_y;
                     bindings.save();
                     MenuResult::None
                 }
-                4 if step == 0 => MenuResult::Quit,
+                5 if step == 0 => MenuResult::Quit,
                 _ => MenuResult::None,
             },
+            Page::Graphics => {
+                let n = Setting::ALL.len();
+                if self.selected < n {
+                    self.graphics.step(
+                        Setting::ALL[self.selected],
+                        if step == 0 { 1 } else { step },
+                    );
+                    self.graphics.save();
+                } else if step != 0 {
+                } else if self.selected == n {
+                    self.graphics = Graphics {
+                        fps_cap: self.graphics.fps_cap,
+                        ..Graphics::default()
+                    };
+                    self.graphics.save();
+                } else {
+                    self.page = Page::Main;
+                    self.selected = 2;
+                }
+                MenuResult::None
+            }
             Page::Keys => {
                 if step != 0 {
                     return MenuResult::None;
@@ -436,8 +481,9 @@ impl Menu {
                 .enumerate()
                 .map(|(i, s)| {
                     let value = match i {
-                        2 => format!("◀  {:.1}  ▶", bindings.sensitivity),
-                        3 => (if bindings.invert_y {
+                        2 => self.graphics.value(Setting::Preset, self.msaa_now),
+                        3 => format!("◀  {:.1}  ▶", bindings.sensitivity),
+                        4 => (if bindings.invert_y {
                             "켜짐"
                         } else {
                             "꺼짐"
@@ -458,6 +504,19 @@ impl Menu {
                         bindings.key(*c).name().to_string()
                     };
                     (c.label().to_string(), key)
+                })
+                .chain([
+                    ("기본값으로 되돌리기".to_string(), String::new()),
+                    ("돌아가기".to_string(), String::new()),
+                ])
+                .collect(),
+            Page::Graphics => Setting::ALL
+                .iter()
+                .map(|s| {
+                    (
+                        s.label().to_string(),
+                        format!("◀  {}  ▶", self.graphics.value(*s, self.msaa_now)),
+                    )
                 })
                 .chain([
                     ("기본값으로 되돌리기".to_string(), String::new()),
@@ -493,6 +552,7 @@ impl Menu {
         let icons = [
             Icon::Play,
             Icon::Keyboard,
+            Icon::Gear,
             Icon::Mouse,
             Icon::Swap,
             Icon::Power,
@@ -587,12 +647,20 @@ impl Menu {
         let panel_w = 820.0f32.min(w - 32.0);
         let col_w = (panel_w - 48.0 - gap) / 2.0;
         let head = 70.0;
-        let panel_h = head + row_h * per_col as f32 + 58.0 + 40.0;
+        let panel_h = head + row_h * per_col as f32 + 58.0 + 14.0;
         let x0 = (w - panel_w) / 2.0;
         let y0 = ((h - panel_h) / 2.0).max(12.0);
         ui::card(out, x0, y0, panel_w, panel_h);
-        let hh = ui::card_header(out, Icon::Keyboard, "조작 키 바꾸기", x0, y0, panel_w);
-        let sub = if self.waiting {
+        let graphics = self.page == Page::Graphics;
+        let (icon, title) = if graphics {
+            (Icon::Gear, "화면 · 화질")
+        } else {
+            (Icon::Keyboard, "조작 키 바꾸기")
+        };
+        let hh = ui::card_header(out, icon, title, x0, y0, panel_w);
+        let sub = if graphics {
+            "←→ 또는 Enter로 바꾸기 · F11·Alt+Enter 전체 화면 · 화질을 낮추면 가벼워요"
+        } else if self.waiting {
             "바꿀 키를 누르세요 · Esc 취소"
         } else {
             "고른 뒤 Enter · 같은 키를 쓰던 동작과는 서로 바뀌어요"
@@ -644,7 +712,21 @@ impl Menu {
                     color,
                     (0.0, 0.5),
                 );
-                if self.waiting && selected {
+                if graphics {
+                    ui::label_at(
+                        out,
+                        value.clone(),
+                        rx + rw - 12.0,
+                        ry + rh / 2.0,
+                        12.0,
+                        if selected {
+                            ui::GOLD
+                        } else {
+                            ui::alpha(ui::CREAM, 0.85)
+                        },
+                        (1.0, 0.5),
+                    );
+                } else if self.waiting && selected {
                     ui::label_at(
                         out,
                         value.clone(),

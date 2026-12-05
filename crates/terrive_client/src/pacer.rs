@@ -27,7 +27,14 @@ pub struct Pacer {
     /// 다음 프레임을 시작할 때
     deadline: Option<Instant>,
     pub enabled: bool,
+    /// 프레임 상한 (fps, 0 = 화면 주사율)
+    pub cap: u32,
+    /// 창이 뒤에 있으면 아주 느리게 그린다 (노트북이 덜 뜨겁게)
+    pub background: bool,
 }
+
+/// 창이 뒤에 있을 때 빠르기 (fps)
+const BACKGROUND_FPS: f64 = 15.0;
 
 impl Pacer {
     pub fn new(refresh_hz: f64) -> Self {
@@ -39,11 +46,31 @@ impl Pacer {
             headroom: 0.0,
             deadline: None,
             enabled: true,
+            cap: 0,
+            background: false,
         }
     }
 
+    /// 상한·창 상태가 허락하는 가장 짧은 간격 (주사 몇 번에 한 번)
+    fn min_divisor(&self) -> u32 {
+        let cap = if self.background {
+            BACKGROUND_FPS
+        } else if self.cap > 0 {
+            self.cap as f64
+        } else {
+            return 1;
+        };
+        // 60Hz에 30이면 2, 144Hz에 60이면 3 (상한보다 빨라지지 않게 올림)
+        ((self.refresh / cap) - 0.05).ceil().max(1.0) as u32
+    }
+
+    /// 간격 (주사 몇 번에 한 번): 프레임 시간으로 고른 것과 상한 중 느린 쪽
+    fn effective_divisor(&self) -> u32 {
+        self.divisor.max(self.min_divisor())
+    }
+
     fn period(&self) -> f64 {
-        self.divisor as f64 / self.refresh
+        self.effective_divisor() as f64 / self.refresh
     }
 
     /// 화면에 보이는 간격과 거의 같으면 그 간격을 그대로 쓴다 (움직임이 프레임마다 똑같이 나아가게)
@@ -58,7 +85,7 @@ impl Pacer {
 
     /// 지금 목표 빠르기 (fps)
     pub fn target_fps(&self) -> f64 {
-        self.refresh / self.divisor as f64
+        self.refresh / self.effective_divisor() as f64
     }
 
     /// 프레임을 시작할 때: 이번 프레임을 화면에 낼 시각 (앞 프레임에서 정확히 한 간격 뒤).
@@ -95,6 +122,7 @@ impl Pacer {
 
     fn choose(&mut self, last: f64) {
         let refresh_period = 1.0 / self.refresh;
+        // 상한 때문에 기다린 프레임도 '느린 프레임'으로 보지 않게 busy만 본다
         // 최근 프레임의 90%가 들어가는 가장 짧은 간격
         let mut sorted = self.busy.clone();
         sorted.sort_by(|a, b| a.total_cmp(b));
@@ -144,5 +172,20 @@ mod tests {
         assert_eq!(p.divisor, 3);
         feed(&mut p, 0.005, 2000);
         assert_eq!(p.divisor, 1);
+    }
+
+    #[test]
+    fn caps_and_background_slow_down() {
+        let mut p = Pacer::new(144.0);
+        assert_eq!(p.target_fps(), 144.0);
+        p.cap = 60;
+        assert_eq!(p.target_fps(), 48.0, "144Hz에서 60 상한: 주사 3번에 한 번");
+        let mut p = Pacer::new(60.0);
+        p.cap = 30;
+        assert_eq!(p.target_fps(), 30.0);
+        p.cap = 60;
+        assert_eq!(p.target_fps(), 60.0);
+        p.background = true;
+        assert_eq!(p.target_fps(), 15.0);
     }
 }

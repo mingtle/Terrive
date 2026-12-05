@@ -128,6 +128,12 @@ pub struct Mat4 {
     pub cols: [[f32; 4]; 4],
 }
 
+impl Default for Mat4 {
+    fn default() -> Self {
+        Mat4::IDENTITY
+    }
+}
+
 impl Mat4 {
     pub const IDENTITY: Mat4 = Mat4 {
         cols: [

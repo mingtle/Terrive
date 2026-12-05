@@ -155,6 +155,8 @@ pub struct Meadow {
     /// 칸마다 풀이 자라는지 (n × n)
     open: Vec<bool>,
     n: i32,
+    /// 풀잎이 보이는 거리 배율 (화질 설정)
+    pub reach: f32,
 }
 
 /// 칸 번호로 정하는 0..1 값
@@ -226,7 +228,11 @@ impl Meadow {
             }
         }
         let _ = map;
-        Self { open, n }
+        Self {
+            open,
+            n,
+            reach: 1.0,
+        }
     }
 
     /// 이 자리에 풀이 자라는지
@@ -241,7 +247,7 @@ impl Meadow {
     /// 카메라 둘레의 풀 조각과 들꽃
     pub fn draws(&self, eye: Vec3, meshes: &crate::Meshes, out: &mut Vec<terrive_render::Draw>) {
         use crate::vegetation::PATCH;
-        let reach = terrive_render::BLADE_DISTANCE + 4.0;
+        let reach = terrive_render::BLADE_DISTANCE * self.reach.clamp(0.4, 1.0) + 4.0;
         let ci = ((eye.x + WORLD_HALF) / PATCH) as i32;
         let cj = ((eye.z + WORLD_HALF) / PATCH) as i32;
         let r = (reach / PATCH).ceil() as i32 + 1;

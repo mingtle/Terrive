@@ -158,6 +158,80 @@ impl Perf {
     }
 }
 
+/// GPU 단계별 시간 한 줄 (합계 포함)
+pub fn gpu_line(gpu: &[(&'static str, f32)]) -> String {
+    let total: f32 = gpu.iter().map(|(_, ms)| ms).sum();
+    let parts: Vec<String> = gpu.iter().map(|(l, ms)| format!("{l} {ms:.2}")).collect();
+    format!("{} · 합 {total:.2}", parts.join(" · "))
+}
+
+/// 벤치마크 전체 기록: 프레임 시간 분포와 GPU 단계별 평균 (데우는 2초는 뺀다)
+#[derive(Default)]
+pub struct BenchLog {
+    frames: Vec<f32>,
+    seconds: u32,
+    gpu: Vec<(&'static str, f32)>,
+    gpu_seconds: u32,
+    /// 움직이지 않는 그림자를 다시 그린 프레임 수
+    redraws: u32,
+}
+
+impl BenchLog {
+    const WARMUP: u32 = 2;
+
+    pub fn frame(&mut self, ms: f32) {
+        if self.seconds >= Self::WARMUP {
+            self.frames.push(ms);
+        }
+    }
+
+    pub fn shadow_redraw(&mut self, redraw: bool) {
+        if redraw && self.seconds >= Self::WARMUP {
+            self.redraws += 1;
+        }
+    }
+
+    pub fn second(&mut self, _summary: &Summary, gpu: &[(&'static str, f32)]) {
+        self.seconds += 1;
+        if self.seconds <= Self::WARMUP || gpu.is_empty() {
+            return;
+        }
+        if self.gpu.len() != gpu.len() {
+            self.gpu = gpu.iter().map(|(l, _)| (*l, 0.0)).collect();
+            self.gpu_seconds = 0;
+        }
+        for (s, (_, ms)) in self.gpu.iter_mut().zip(gpu) {
+            s.1 += ms;
+        }
+        self.gpu_seconds += 1;
+    }
+
+    /// 끝에 찍을 줄들: 프레임 중간값·95%·99%·최악, GPU 단계별 평균
+    pub fn report(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.frames.is_empty() {
+            let mut f = self.frames.clone();
+            f.sort_by(f32::total_cmp);
+            let at = |q: f32| f[((f.len() - 1) as f32 * q).round() as usize];
+            out.push(format!(
+                "프레임 ms: 중간 {:.2} · 95% {:.2} · 99% {:.2} · 최악 {:.2} ({}프레임, 그림자 다시 그림 {})",
+                at(0.5),
+                at(0.95),
+                at(0.99),
+                f[f.len() - 1],
+                f.len(),
+                self.redraws
+            ));
+        }
+        if self.gpu_seconds > 0 {
+            let n = self.gpu_seconds as f32;
+            let avg: Vec<(&'static str, f32)> = self.gpu.iter().map(|(l, s)| (*l, s / n)).collect();
+            out.push(format!("GPU ms 평균: {}", gpu_line(&avg)));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

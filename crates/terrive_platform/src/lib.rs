@@ -37,6 +37,17 @@ pub struct CursorImage {
     pub hot_y: u16,
 }
 
+/// 화면 모드
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayMode {
+    /// 테두리와 제목 줄이 있는 창
+    Windowed,
+    /// 테두리 없이 화면을 꽉 채운 창 (다른 창으로 빨리 넘어간다)
+    Borderless,
+    /// 전체 화면 (화면을 독차지한다. 안 되면 테두리 없는 창으로)
+    Fullscreen,
+}
+
 /// Terrive 창. 복제해도 같은 창을 가리킨다.
 #[derive(Clone)]
 pub struct Window(Arc<winit::window::Window>, Arc<Cursors>);
@@ -75,6 +86,50 @@ impl Window {
     /// 화면 배율 (글자·커서 크기)
     pub fn scale_factor(&self) -> f64 {
         self.0.scale_factor()
+    }
+
+    /// 화면 모드를 바꾼다. 창 모드면 `size`(실제 픽셀) 크기로, 화면 가운데에 둔다
+    /// (화면보다 크면 화면에 들어가게 줄인다)
+    pub fn set_display_mode(&self, mode: DisplayMode, size: (u32, u32)) {
+        use winit::window::Fullscreen;
+        let w = &self.0;
+        let monitor = w.current_monitor().or_else(|| w.primary_monitor());
+        match mode {
+            DisplayMode::Windowed => {
+                w.set_fullscreen(None);
+                w.set_decorations(true);
+                let _ = w.request_inner_size(winit::dpi::PhysicalSize::new(size.0, size.1));
+                // 화면보다 크면 줄이고, 가운데로
+                if let Some(m) = &monitor {
+                    let (mw, mh) = (m.size().width as f64, m.size().height as f64);
+                    let (ww, wh) = (size.0 as f64, size.1 as f64);
+                    if ww > mw * 0.95 || wh > mh * 0.9 {
+                        let k = (mw * 0.9 / ww).min(mh * 0.85 / wh);
+                        let _ = w.request_inner_size(winit::dpi::PhysicalSize::new(ww * k, wh * k));
+                    }
+                    let p = m.position();
+                    let (ww, wh) = (ww.min(mw * 0.9), wh.min(mh * 0.85));
+                    w.set_outer_position(winit::dpi::PhysicalPosition::new(
+                        p.x + ((mw - ww) / 2.0) as i32,
+                        p.y + ((mh - wh) / 2.0 - 20.0).max(0.0) as i32,
+                    ));
+                }
+            }
+            DisplayMode::Borderless => w.set_fullscreen(Some(Fullscreen::Borderless(monitor))),
+            DisplayMode::Fullscreen => {
+                // 화면 해상도 그대로, 주사율이 가장 높은 모드
+                let best = monitor.as_ref().and_then(|m| {
+                    let size = m.size();
+                    m.video_modes()
+                        .filter(|v| v.size() == size)
+                        .max_by_key(|v| (v.refresh_rate_millihertz(), v.bit_depth()))
+                });
+                match best {
+                    Some(v) => w.set_fullscreen(Some(Fullscreen::Exclusive(v))),
+                    None => w.set_fullscreen(Some(Fullscreen::Borderless(monitor))),
+                }
+            }
+        }
     }
 
     pub fn set_title(&self, title: &str) {

@@ -103,6 +103,12 @@ pub fn describe(id: ItemId) -> &'static str {
     }
 }
 
+/// 귀한 물건 (하나여도 내려놓기 전에 한 번 더 묻는다)
+pub fn precious(id: ItemId) -> bool {
+    it::item(id).is_some_and(|d| d.furniture.is_some())
+        || matches!(id, it::GOLDEN_CARP | it::TROUT | it::FISHING_ROD)
+}
+
 pub fn name(id: ItemId) -> &'static str {
     it::item(id).map_or("물건", |d| d.name)
 }

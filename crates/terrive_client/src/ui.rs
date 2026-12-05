@@ -50,8 +50,11 @@ pub fn label_at(
     out.texts[i].pivot = pivot;
 }
 
-/// 글자 폭 어림 (한글 1em, 영숫자 0.55em)
+/// 글자 폭 (px): 렌더러 글꼴로 잰다. 글꼴을 아직 읽지 않았으면 어림 (한글 1em, 영숫자 0.55em)
 pub fn text_width(text: &str, size: f32) -> f32 {
+    if let Some((w, _)) = terrive_render::text_size(text, size, None) {
+        return w;
+    }
     text.chars()
         .map(|c| {
             if c.is_ascii() {

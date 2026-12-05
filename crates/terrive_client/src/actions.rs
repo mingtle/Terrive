@@ -356,14 +356,14 @@ pub fn player_actions(world: &mut World, dt: f32) {
                 request,
                 item,
             })),
-            Command::Drop { item, one } => {
+            Command::Drop { item, count } => {
                 let have = world
                     .resource::<WalletView>()
                     .items
                     .iter()
                     .find(|(i, _)| *i == item)
                     .map_or(0, |(_, n)| *n);
-                let count = if one { have.min(1) } else { have };
+                let count = count.min(have);
                 if count > 0 {
                     requests.push(Box::new(move |request| ClientMsg::Drop {
                         request,

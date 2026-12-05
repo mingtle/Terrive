@@ -3,6 +3,7 @@
 //! ab_glyph는 이 파일 밖으로 노출하지 않는다.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use ab_glyph::{Font, FontRef, ScaleFont, VariableFont};
 
@@ -43,6 +44,7 @@ impl GlyphCache {
         let mut font = FontRef::try_from_slice(font_data).map_err(|e| e.to_string())?;
         // 가변 글꼴이 아니면 아무 일도 하지 않는다
         font.set_variation(b"wght", WEIGHT);
+        let _ = MEASURE.set(font.clone());
         let mut pixels = vec![0; (ATLAS_SIZE * ATLAS_SIZE) as usize];
         crate::icons::bake(&mut pixels);
         Ok(Self {
@@ -160,6 +162,39 @@ pub(crate) struct Layout {
     pub height: f32,
 }
 
+/// 글자 크기만 재는 글꼴 (그리지 않고 어디서나 잰다). 처음 글꼴을 정할 때 함께 정한다
+static MEASURE: OnceLock<FontRef<'static>> = OnceLock::new();
+
+/// 글을 그렸을 때의 (폭, 높이) px. `layout`과 같은 규칙으로 잰다. 글꼴이 아직 없으면 None
+pub fn measure(text: &str, size: f32, max_width: Option<f32>) -> Option<(f32, f32)> {
+    let font = MEASURE.get()?;
+    let px = size.round().clamp(4.0, 200.0);
+    let scaled = font.as_scaled(px);
+    let line_h = scaled.ascent() - scaled.descent() + scaled.line_gap();
+    let (mut x, mut line, mut width) = (0.0f32, 0usize, 0.0f32);
+    for c in text.chars() {
+        if c == '\n' {
+            line += 1;
+            x = 0.0;
+            continue;
+        }
+        let advance = scaled.h_advance(font.glyph_id(c));
+        if let Some(max) = max_width
+            && x > 0.0
+            && x + advance > max
+        {
+            line += 1;
+            x = 0.0;
+            if c == ' ' {
+                continue;
+            }
+        }
+        x += advance;
+        width = width.max(x);
+    }
+    Some((width, (line + 1) as f32 * line_h))
+}
+
 /// 줄바꿈(\n, 최대 폭)을 처리해 글자 자리를 정한다
 pub(crate) fn layout(
     cache: &mut GlyphCache,
@@ -202,5 +237,30 @@ pub(crate) fn layout(
         glyphs,
         width,
         height: (line + 1) as f32 * line_h,
+    }
+}
+
+#[cfg(test)]
+mod measure_tests {
+    use super::*;
+
+    #[test]
+    fn measuring_matches_layout() {
+        let data: &'static [u8] = include_bytes!("../../../assets/fonts/NotoSansKR-VF.ttf");
+        let mut cache = GlyphCache::new(data).unwrap();
+        for (text, size, max) in [
+            ("가방 · 11 / 24칸", 13.0, None),
+            ("Terrive", 64.0, None),
+            (
+                "물건을 끌어 바닥에 놓으면 누구나 주울 수 있어요",
+                12.0,
+                Some(150.0),
+            ),
+        ] {
+            let lay = layout(&mut cache, text, size, max);
+            let (w, h) = measure(text, size, max).unwrap();
+            assert!((w - lay.width).abs() < 0.01, "{text}: {w} {}", lay.width);
+            assert!((h - lay.height).abs() < 0.01);
+        }
     }
 }

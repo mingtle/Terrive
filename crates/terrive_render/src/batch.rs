@@ -96,35 +96,69 @@ fn rank(d: &Draw) -> u8 {
     }
 }
 
+/// 먼 거리 단순화: 메시마다 (이 거리부터, 바꿔 그릴 메시) 단계들
+pub(crate) struct Lod<'a> {
+    pub eye: Vec3,
+    pub levels: &'a [Vec<(f32, usize)>],
+    /// 거리 배율 (작을수록 가까이에서부터 단순화)
+    pub scale: f32,
+}
+
+impl Lod<'_> {
+    #[cfg(test)]
+    pub const NONE: Lod<'static> = Lod {
+        eye: Vec3::ZERO,
+        levels: &[],
+        scale: 1.0,
+    };
+
+    fn mesh(&self, mesh: usize, center: Vec3) -> usize {
+        let Some(levels) = self.levels.get(mesh).filter(|l| !l.is_empty()) else {
+            return mesh;
+        };
+        let d = center - self.eye;
+        let d2 = d.dot(d);
+        levels
+            .iter()
+            .rev()
+            .find(|(at, _)| d2 > (at * self.scale) * (at * self.scale))
+            .map_or(mesh, |(_, m)| *m)
+    }
+}
+
 pub(crate) fn build(
     draws: &[Draw],
     bounds: &[Bounds],
     frustum: &Frustum,
     keep: impl Fn(&Draw) -> bool,
+    lod: &Lod,
     order: &mut Vec<u32>,
     batches: &mut Vec<Batch>,
 ) {
-    let start = order.len();
+    // (그릴 메시, draws 번호)
+    let mut picked: Vec<(u32, u32)> = Vec::new();
     for (i, d) in draws.iter().enumerate() {
         if !keep(d) {
             continue;
         }
         let (center, radius) = bounds[d.mesh.0].transformed(&d.transform);
         if frustum.sees(center, radius) {
-            order.push(i as u32);
+            picked.push((lod.mesh(d.mesh.0, center) as u32, i as u32));
         }
     }
     // 그리는 순서: 건물·사람·물건 → 풀·잎 → 땅·물 (넓고 비싼 땅이 앞의 것에 가려진 곳은 깊이 검사로 건너뛴다)
-    let key = |i: &u32| {
+    picked.sort_unstable_by_key(|(mesh, i)| {
         let d = &draws[*i as usize];
-        (rank(d), d.mesh.0, d.outline, d.material.is_toon())
-    };
-    order[start..].sort_unstable_by_key(key);
-    for (at, i) in order.iter().enumerate().skip(start) {
+        (rank(d), *mesh, d.outline, d.material.is_toon())
+    });
+    let start = order.len();
+    for (k, (mesh, i)) in picked.iter().enumerate() {
+        let at = start + k;
+        order.push(*i);
         let d = &draws[*i as usize];
         match batches.last_mut() {
             Some(b)
-                if b.mesh == d.mesh.0
+                if b.mesh == *mesh as usize
                     && b.outline == d.outline
                     && b.toon == d.material.is_toon()
                     && (b.first + b.count) as usize == at =>
@@ -132,7 +166,7 @@ pub(crate) fn build(
                 b.count += 1
             }
             _ => batches.push(Batch {
-                mesh: d.mesh.0,
+                mesh: *mesh as usize,
                 first: at as u32,
                 count: 1,
                 outline: d.outline,
@@ -197,6 +231,7 @@ mod tests {
             &[unit, unit],
             &camera(),
             |_| true,
+            &Lod::NONE,
             &mut order,
             &mut batches,
         );
@@ -217,6 +252,7 @@ mod tests {
             &[unit, unit],
             &camera(),
             |d| !d.outline,
+            &Lod::NONE,
             &mut order,
             &mut batches,
         );
@@ -235,5 +271,41 @@ mod tests {
         let (c, r) = b.transformed(&m);
         assert!((c.x - 3.0).abs() < 1e-5 && (c.y - 2.0).abs() < 1e-5);
         assert!((r - 4.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn far_things_use_simpler_meshes() {
+        let unit = Bounds {
+            center: Vec3::ZERO,
+            radius: 0.9,
+        };
+        let draws = [draw(0, 0.0, false), {
+            let mut d = draw(0, 0.0, false);
+            d.transform = Mat4::from_translation(Vec3::new(0.0, 0.0, -60.0));
+            d
+        }];
+        let levels = vec![vec![(30.0, 1usize)], Vec::new()];
+        let lod = Lod {
+            eye: Vec3::ZERO,
+            levels: &levels,
+            scale: 1.0,
+        };
+        let (mut order, mut batches) = (Vec::new(), Vec::new());
+        build(
+            &draws,
+            &[unit, unit],
+            &camera(),
+            |_| true,
+            &lod,
+            &mut order,
+            &mut batches,
+        );
+        let mut meshes: Vec<usize> = batches.iter().map(|b| b.mesh).collect();
+        meshes.sort();
+        assert_eq!(
+            meshes,
+            vec![0, 1],
+            "가까운 것은 그대로, 먼 것은 단순한 메시"
+        );
     }
 }

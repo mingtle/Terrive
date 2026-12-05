@@ -310,10 +310,22 @@ pub fn draw(world: &World, zone: ZoneId, screen: (f32, f32), out: &mut Overlay) 
             (0.0, 0.5),
         );
         ui::ornament(out, 24.0, 70.0, w - 48.0, ui::alpha(ui::GOLD, 0.35));
-        // 닫기
-        let kw = ui::text_width("닫기", 14.0);
-        ui::label_at(out, "닫기", w - 28.0, 40.0, 14.0, ui::DIM, (1.0, 0.5));
-        ui::keycap(out, "M", w - 28.0 - kw - 34.0, 29.0, 14.0);
+        // 닫기 (오른쪽 위는 단추 줄이 차지하므로 아래 가운데)
+        let kw = ui::text_width("닫기", 13.0);
+        let cap = ui::text_width("M", 13.0) + 13.0 * 0.9;
+        let cap = cap.max(13.0 * 1.55);
+        let total = cap + 6.0 + kw;
+        let x0 = w / 2.0 - total / 2.0;
+        ui::keycap(out, "M", x0, h - 30.0, 13.0);
+        ui::label_at(
+            out,
+            "닫기",
+            x0 + cap + 6.0,
+            h - 20.0,
+            13.0,
+            ui::DIM,
+            (0.0, 0.5),
+        );
         // 지도 액자: 그늘 + 가는 금빛 테두리
         let (fx, fy, fs) = (
             view.x - view.half_w,

@@ -8,6 +8,7 @@ mod cursor;
 mod environment;
 mod expression;
 mod garden;
+mod graphics;
 mod ground;
 mod home;
 mod hud;
@@ -168,22 +169,30 @@ impl Meshes {
             cylinder: renderer.upload_mesh(&street_furniture::cylinder(16)),
             car_cabin: renderer.upload_mesh(&street_furniture::car_cabin()),
             broadleaf: std::array::from_fn(|i| {
-                let t = trees::broadleaf(0x7472_6565 + i as u64);
-                (
-                    renderer.upload_mesh(&t.wood),
-                    renderer.upload_mesh(&t.leaves),
-                )
+                upload_tree(renderer, &trees::broadleaf(0x7472_6565 + i as u64))
             }),
             conifers: std::array::from_fn(|i| {
-                let t = trees::conifer(0x7069_6e65 + i as u64);
-                (
-                    renderer.upload_mesh(&t.wood),
-                    renderer.upload_mesh(&t.leaves),
-                )
+                upload_tree(renderer, &trees::conifer(0x7069_6e65 + i as u64))
             }),
         }
     }
 }
+
+/// 나무를 올리고, 멀리서는 잎이 적고 큰 단계로 바꿔 그리게 한다 (잎이 겹쳐 그려지는 일이 줄어든다)
+fn upload_tree(renderer: &mut Renderer, t: &trees::TreeMesh) -> (MeshId, MeshId) {
+    let wood = renderer.upload_mesh(&t.wood);
+    let leaves = renderer.upload_mesh(&t.leaves);
+    let near = renderer.upload_mesh(&t.leaves_lod[0]);
+    let far = renderer.upload_mesh(&t.leaves_lod[1]);
+    renderer.set_lods(
+        leaves,
+        &[(TREE_LOD_DISTANCE[0], near), (TREE_LOD_DISTANCE[1], far)],
+    );
+    (wood, leaves)
+}
+
+/// 나무 잎을 단순화하는 거리 (m)
+const TREE_LOD_DISTANCE: [f32; 2] = [45.0, 90.0];
 
 /// 실내 구역인지
 pub fn is_indoor(map: &WorldMap, zone: ZoneId) -> bool {
@@ -206,6 +215,8 @@ struct Client {
     pacer: pacer::Pacer,
     /// 벤치마크: 남은 시간 (초)
     bench: Option<f64>,
+    /// 벤치마크 기록 (처음 2초는 데우는 시간이라 뺀다)
+    bench_log: perf::BenchLog,
     /// 이번 프레임 장면 만들기에 든 시간 (ms)
     scene_ms: f32,
     /// 프로그램을 켠 때 (구름·바람·물결 시간)
@@ -214,6 +225,10 @@ struct Client {
     menu: controls::Menu,
     /// 창이 앞에 있는지
     focused: bool,
+    /// 마지막으로 창에 맞춘 화면 모드와 창 크기
+    display_applied: Option<(terrive_platform::DisplayMode, (u32, u32))>,
+    /// F11·Alt+Enter로 창 모드에서 돌아갈 때 쓸 전체 화면 종류
+    last_fullscreen: terrive_platform::DisplayMode,
     /// 불러오기 화면 (다 걷히면 None)
     loading: Option<loading::Loading>,
     /// 마지막으로 정한 마우스 가두기 (같으면 다시 부르지 않는다)
@@ -340,10 +355,13 @@ impl Client {
             perf: perf::Perf::new(options.bench.is_some()),
             pacer: pacer::Pacer::new(60.0),
             bench: options.bench,
+            bench_log: perf::BenchLog::default(),
             scene_ms: 0.0,
             born: std::time::Instant::now(),
-            menu: controls::Menu::default(),
+            menu: controls::Menu::with_graphics(graphics::Graphics::load_or_env()),
             focused: false,
+            display_applied: None,
+            last_fullscreen: terrive_platform::DisplayMode::Borderless,
             loading: None,
             captured: None,
         }
@@ -654,6 +672,51 @@ impl Client {
 
     /// 마우스를 가둘지 정해 바뀌었을 때만 창에 알리고, 커서 그림을 고른다.
     /// 게임 중에는 가둬 시점을 돌리고, 메뉴·창이 열렸거나 Alt를 누르고 있거나 불러오는 중이면 푼다
+    /// 화질 설정을 렌더러·풀·프레임 빠르기에 맞춘다 (바뀐 것이 없으면 거의 일이 없다)
+    fn apply_graphics(&mut self) {
+        let g = self.menu.graphics;
+        if let Some(r) = &mut self.renderer {
+            r.set_quality(g.quality());
+        }
+        if let Some(m) = self.world.try_resource_mut::<nature::Meadow>() {
+            m.reach = g.grass;
+        }
+        self.pacer.cap = g.fps_cap;
+        // 화면 모드: 바뀌었을 때만 창에 알린다 (창 모드가 아니면 창 크기는 상관없다)
+        let want = (g.display, g.window_size);
+        let changed = match self.display_applied {
+            None => true,
+            Some((mode, size)) => {
+                mode != g.display
+                    || (g.display == terrive_platform::DisplayMode::Windowed
+                        && size != g.window_size)
+            }
+        };
+        if changed && let Some(w) = &self.window {
+            w.set_display_mode(g.display, g.window_size);
+            println!("[window] 화면 모드 {:?}", g.display);
+            self.display_applied = Some(want);
+            if g.display != terrive_platform::DisplayMode::Windowed {
+                self.last_fullscreen = g.display;
+            }
+        }
+        // 창이 뒤에 있으면 아주 느리게 (벤치마크는 그대로)
+        self.pacer.background = !self.focused && self.bench.is_none();
+    }
+
+    /// F11·Alt+Enter: 창 모드 ↔ 전체 화면 (고른 값은 저장한다)
+    fn toggle_fullscreen(&mut self) {
+        use terrive_platform::DisplayMode;
+        let g = &mut self.menu.graphics;
+        g.display = if g.display == DisplayMode::Windowed {
+            self.last_fullscreen
+        } else {
+            DisplayMode::Windowed
+        };
+        g.save();
+        self.apply_graphics();
+    }
+
     fn sync_cursor(&mut self) {
         let input = self.world.resource::<Input>();
         let alt = input.held(Key::Alt);
@@ -690,6 +753,7 @@ impl Client {
 impl App for Client {
     fn init(&mut self, window: &Window) {
         let (width, height) = window.size();
+        terrive_render::prefer_msaa(self.menu.graphics.msaa);
         let mut renderer = match Renderer::new(window.clone(), width, height) {
             Ok(r) => r,
             Err(e) => {
@@ -701,6 +765,8 @@ impl App for Client {
         if self.bench.is_some() && std::env::var_os("TERRIVE_BENCH_VSYNC").is_none() {
             renderer.set_vsync(false);
         }
+        renderer.set_quality(self.menu.graphics.quality());
+        self.menu.msaa_now = renderer.msaa();
         if let Err(e) = renderer.set_font(FONT) {
             eprintln!("글꼴을 읽지 못했습니다 (글자 없이 실행): {e}");
         }
@@ -721,6 +787,9 @@ impl App for Client {
         if let Event::Resized { width, height } = event
             && let Some(r) = &mut self.renderer
         {
+            if (width, height) != r.size() {
+                println!("[window] 크기 {width}x{height}");
+            }
             r.resize(width, height);
         }
         match &event {
@@ -746,6 +815,15 @@ impl App for Client {
         if self.loading.as_ref().is_some_and(|l| l.blocking()) {
             return;
         }
+        // F11: 창 모드 ↔ 전체 화면 (메뉴가 열려 있어도)
+        if let Event::Key {
+            key: Key::F11,
+            pressed: true,
+        } = event
+        {
+            self.toggle_fullscreen();
+            return;
+        }
         // 메뉴가 열려 있으면 메뉴가 입력을 모두 받는다
         if self.menu.is_open() {
             let mut bindings = self.world.resource::<Input>().bindings.clone();
@@ -768,6 +846,23 @@ impl App for Client {
         if self.world.resource::<chat::ChatState>().typing {
             self.chat_event(event);
             return;
+        }
+        // 내려놓기 확인 창: 키와 바퀴를 이 창이 받는다
+        if self.world.resource::<windows::Windows>().asking() {
+            match event {
+                Event::Key { key, pressed: true } => {
+                    self.world.resource_mut::<windows::Windows>().ask_key(key);
+                    return;
+                }
+                Event::Scroll { lines } => {
+                    self.world
+                        .resource_mut::<windows::Windows>()
+                        .ask_scroll(lines);
+                    return;
+                }
+                // 놓은 키는 그대로 넘긴다 (걷던 키가 눌린 채 남지 않게)
+                _ => {}
+            }
         }
         let captured = self.world.resource::<Input>().captured;
         match event {
@@ -819,6 +914,13 @@ impl App for Client {
             Event::Key {
                 key: Key::Enter,
                 pressed: true,
+            } if self.world.resource::<Input>().held(Key::Alt) => {
+                self.toggle_fullscreen();
+                return;
+            }
+            Event::Key {
+                key: Key::Enter,
+                pressed: true,
             } => {
                 // 입력창 열기: 움직이던 키는 놓은 것으로 하고, 입력기(한글)를 켠다
                 self.world.resource_mut::<Input>().release_all();
@@ -858,6 +960,7 @@ impl App for Client {
         let frame_ms = (dt * 1000.0) as f32;
         let dt = self.pacer.smooth_dt(dt).min(0.1); // 창을 끌거나 멈췄다 돌아와도 순간이동하지 않게
         let started = std::time::Instant::now();
+        self.apply_graphics();
         // 온라인이면 시각은 서버가 정한다
         let time_scale = if !self.online() && self.world.resource::<Input>().held(Key::T) {
             FAST_TIME
@@ -945,8 +1048,16 @@ impl App for Client {
                 stats.acquire_ms
             );
         }
-        if let Some(left) = &mut self.bench {
+        if let Some(left) = self.bench {
+            self.bench_log.frame(sample.frame);
+            self.bench_log.shadow_redraw(stats.shadow_redraw);
             if let Some(s) = summary {
+                let gpu = self
+                    .renderer
+                    .as_mut()
+                    .map(|r| r.take_gpu_average())
+                    .unwrap_or_default();
+                self.bench_log.second(&s, &gpu);
                 println!("[bench] {}", s.line());
                 let st = self
                     .renderer
@@ -962,21 +1073,24 @@ impl App for Client {
                     st.submit_ms,
                     st.present_ms
                 );
-                if let Some(r) = &self.renderer {
-                    let gpu: Vec<String> = r
-                        .gpu_times()
-                        .iter()
-                        .map(|(l, ms)| format!("{l} {ms:.2}"))
-                        .collect();
-                    if !gpu.is_empty() {
-                        println!("[bench] GPU ms: {}", gpu.join(" · "));
-                    }
+                println!(
+                    "[bench] 삼각형 (천): 그림자 {} · 장면 {} · 외곽선 {}",
+                    st.triangles[0] / 1000,
+                    st.triangles[1] / 1000,
+                    st.triangles[2] / 1000
+                );
+                if !gpu.is_empty() {
+                    println!("[bench] GPU ms (1초 평균): {}", perf::gpu_line(&gpu));
                 }
             }
-            *left -= dt;
-            if *left <= 0.0 {
+            let left = left - dt;
+            self.bench = Some(left);
+            if left <= 0.0 {
                 if let Some(report) = self.perf.report() {
                     println!("[bench] 평균: {report}");
+                }
+                for line in self.bench_log.report() {
+                    println!("[bench] {line}");
                 }
                 return self.quit();
             }

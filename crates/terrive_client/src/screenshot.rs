@@ -56,7 +56,7 @@ const SAMPLE_DECOR: [(u16, f32, f32, f32); 8] = [
     (items::CHAIR, 1.25, 1.0, -PI / 2.0),
 ];
 
-const SHOTS: [Shot; 39] = [
+const SHOTS: [Shot; 41] = [
     Shot {
         name: "1_morning_town",
         zone: OUTDOOR,
@@ -410,9 +410,30 @@ const SHOTS: [Shot; 39] = [
         distance: 13.0,
         weather: None,
     },
+    // 화질 설정 화면
+    Shot {
+        name: "48_graphics",
+        zone: OUTDOOR,
+        hour: 13.0,
+        focus: (0.0, 0.0),
+        yaw: -0.6,
+        pitch: 0.42,
+        distance: 13.0,
+        weather: None,
+    },
     // 창: 가방(칸, 물건을 끌어 바닥에 놓는 중)·수첩, 바닥에 놓인 물건 / 내 정보·사람들·가게
     Shot {
         name: "44_bag",
+        zone: OUTDOOR,
+        hour: 13.0,
+        focus: (0.0, 0.0),
+        yaw: -0.6,
+        pitch: 0.42,
+        distance: 11.0,
+        weather: None,
+    },
+    Shot {
+        name: "47_drop_ask",
         zone: OUTDOOR,
         hour: 13.0,
         focus: (0.0, 0.0),
@@ -535,6 +556,10 @@ const PEOPLE: [(ZoneId, f32, f32, f32, u8, bool); 19] = [
 pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir)?;
     let mut renderer = Renderer::headless(WIDTH, HEIGHT)?;
+    // 화질 단계를 시험할 때만 (TERRIVE_GRAPHICS=low|medium|high). 저장된 설정은 쓰지 않는다
+    if std::env::var_os("TERRIVE_GRAPHICS").is_some() {
+        renderer.set_quality(crate::graphics::Graphics::load_or_env().quality());
+    }
     renderer.set_font(FONT)?;
     crate::textures::load(&mut renderer);
     let meshes = Meshes::upload(&mut renderer);
@@ -848,6 +873,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let mut wins = crate::windows::Windows::default();
         wins.sync_context(context.window);
         match shot.name {
+            "47_drop_ask" => wins.toggle(crate::windows::Kind::Bag),
             "44_bag" => {
                 wins.toggle(crate::windows::Kind::Journal);
                 wins.toggle(crate::windows::Kind::Bag);
@@ -876,12 +902,37 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 wins.mouse_move(520.0, 470.0);
             }
         }
+        if shot.name == "47_drop_ask" {
+            // 쿠키 5개를 창 밖으로 끌어 놓은 뒤 3개를 고른 모습
+            let mut scratch = Overlay::default();
+            wins.draw(&world, shot.zone, &status, screen, &mut scratch);
+            if let Some((x, y)) = wins.slot_center(1) {
+                wins.mouse_move(x, y);
+                wins.mouse_button(terrive_platform::MouseButton::Left, true, false);
+                wins.mouse_move(x - 300.0, y + 100.0);
+                wins.mouse_move(300.0, 500.0);
+                wins.mouse_button(terrive_platform::MouseButton::Left, false, false);
+                wins.ask_key(terrive_platform::Key::Digit3);
+            }
+        }
         wins.draw(&world, shot.zone, &status, screen, &mut overlay);
         // 조작 키 메뉴 (22_shop 장면 위에)
         if shot.name == "22_shop" {
             let mut menu = crate::controls::Menu::default();
             let mut b = crate::controls::Bindings::default();
             menu.open();
+            menu.key(terrive_platform::Key::Down, &mut b);
+            menu.key(terrive_platform::Key::Enter, &mut b);
+            menu.key(terrive_platform::Key::Down, &mut b);
+            menu.draw(&b, (WIDTH as f32, HEIGHT as f32), &mut overlay);
+        }
+        if shot.name == "48_graphics" {
+            // 고르기만 한다 (값을 바꾸면 이 PC의 설정 파일에 저장되므로)
+            let mut menu = crate::controls::Menu::default();
+            let mut b = crate::controls::Bindings::default();
+            menu.msaa_now = 4;
+            menu.open();
+            menu.key(terrive_platform::Key::Down, &mut b);
             menu.key(terrive_platform::Key::Down, &mut b);
             menu.key(terrive_platform::Key::Enter, &mut b);
             menu.key(terrive_platform::Key::Down, &mut b);

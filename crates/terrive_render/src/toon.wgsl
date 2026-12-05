@@ -15,6 +15,7 @@ struct Globals {
     params: vec4<f32>,         // x: 안개 밀도, y: 외곽선 두께, z: 해 원반 보이기(0/1), w: 그림자 진하기
     outline_color: vec4<f32>,
     extra: vec4<f32>,          // x: 시간(초), y: 구름 양, z: 바람 세기
+    quality: vec4<f32>,        // x: 세부(1 켬), y: 풀잎이 보이는 거리 (m)
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -27,6 +28,8 @@ struct Globals {
 @group(1) @binding(3) var mat_normal: texture_2d_array<f32>;
 @group(1) @binding(4) var mat_arm: texture_2d_array<f32>;
 @group(1) @binding(5) var mat_sampler: sampler;
+// 움직이는 것(사람 등)만 그린 그림자 지도: 큰 지도와 같은 투영
+@group(1) @binding(6) var shadow_moving: texture_depth_2d;
 
 struct VIn {
     @location(0) pos: vec3<f32>,
@@ -134,12 +137,12 @@ fn sway(world: vec3<f32>, local_y: f32, amount: f32) -> vec3<f32> {
 }
 
 const BLADES: f32 = 101.0;
-const BLADE_DISTANCE: f32 = 55.0;
 
 /// 풀잎: 뿌리는 그대로, 끝만 흔들리고, 멀어지면 땅속으로 잦아든다
 fn blade_world(model: mat4x4<f32>, pos: vec3<f32>) -> vec3<f32> {
     let root = (model * vec4<f32>(0.0, 0.0, 0.0, 1.0)).xyz;
-    let fade = 1.0 - smoothstep(BLADE_DISTANCE - 25.0, BLADE_DISTANCE, distance(root, g.camera_pos.xyz));
+    let reach = g.quality.y;
+    let fade = 1.0 - smoothstep(reach * 0.55, reach, distance(root, g.camera_pos.xyz));
     let p = vec3<f32>(pos.x, pos.y * fade, pos.z);
     let world = (model * vec4<f32>(p, 1.0)).xyz;
     // 사람이 지나가는 것처럼 바람 결이 땅 위를 흘러간다
@@ -189,12 +192,21 @@ fn sun_visibility(world: vec3<f32>, n: vec3<f32>) -> f32 {
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let texel = 1.0 / f32(textureDimensions(shadow_map).x);
     var sum = 0.0;
+    // 움직이는 것: 텍셀이 두 배 크므로 같은 넓이를 네 번 (하드웨어가 2x2씩 섞는다)
+    let mt = texel * 2.0;
     for (var x = -1; x <= 1; x++) {
         for (var y = -1; y <= 1; y++) {
-            sum += textureSampleCompareLevel(
-                shadow_map, shadow_sampler, uv + vec2<f32>(f32(x), f32(y)) * texel * 1.25, ndc.z);
+            let o = vec2<f32>(f32(x), f32(y));
+            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + o * texel * 1.25, ndc.z);
         }
     }
+    var moving = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let o = vec2<f32>(f32(k & 1) - 0.5, f32(k >> 1) - 0.5);
+        moving += textureSampleCompareLevel(shadow_moving, shadow_sampler, uv + o * mt * 1.25, ndc.z);
+    }
+    // 두 그림자 중 더 어두운 쪽
+    sum = min(sum, moving / 4.0 * 9.0);
     // 그림자 지도 밖은 그림자 없음 (가장자리로 갈수록 옅게)
     let edge = max(abs(ndc.x), abs(ndc.y));
     let inside = 1.0 - smoothstep(0.85, 1.0, edge);
@@ -346,6 +358,9 @@ fn parallax(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, layer: i32, vt: vec3<f3
 
 /// 카메라에서 멀면 시차 매핑을 끈다 (멀리선 차이가 안 보이고 비싸다)
 fn parallax_depth(info: vec3<f32>, world: vec3<f32>) -> f32 {
+    if (g.quality.x < 0.5) {
+        return 0.0;
+    }
     let fade = 1.0 - smoothstep(18.0, 35.0, distance(world, g.camera_pos.xyz));
     return info.z / info.x * fade;
 }
@@ -620,7 +635,7 @@ fn fs_main(i: VOut) -> FOut {
 
     var s = surface_of(i, n, gr);
     // 땅: 넓은 면의 큰 얼룩 (멀리서 같은 무늬가 반복돼 보이지 않게)
-    if (n.y > 0.8 && i.world.y < 0.3 && i.water <= 0.0) {
+    if (n.y > 0.8 && i.world.y < 0.3 && i.water <= 0.0 && g.quality.x > 0.5) {
         let big = fbm_n(i.world.xz * 0.035, 3) / 0.875 * 0.97;
         s.albedo *= 0.82 + big * 0.36;
         s.albedo = mix(s.albedo, s.albedo * vec3<f32>(1.1, 1.04, 0.78), smoothstep(0.55, 0.75, big) * 0.45);

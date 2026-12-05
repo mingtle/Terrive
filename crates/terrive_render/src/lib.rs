@@ -8,6 +8,11 @@ mod material;
 mod mesh;
 pub mod model;
 pub mod png;
+
+/// 글을 화면에 그렸을 때의 (폭, 높이) px (글꼴을 정한 뒤부터 잰다)
+pub fn text_size(text: &str, size: f32, max_width: Option<f32>) -> Option<(f32, f32)> {
+    text::measure(text, size, max_width)
+}
 mod post;
 mod text;
 
@@ -24,6 +29,37 @@ pub use model::{ModelPart, load_glb, load_glb_markers};
 pub use post::PostSettings;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// 화질 설정 (게임 중에 바꿀 수 있다. MSAA만 다시 켤 때 적용: `prefer_msaa`)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Quality {
+    /// 3D를 그리는 해상도 비율 (0.5~1). 글자·UI는 늘 화면 해상도로 그린다
+    pub render_scale: f32,
+    /// 해 그림자
+    pub shadows: bool,
+    /// 땅의 입체 무늬(시차 매핑)·큰 얼룩, 먼 나무를 늦게 단순화하기 (끄면 가볍다)
+    pub detail: bool,
+    /// 풀잎이 보이는 거리 배율 (0.4~1)
+    pub grass: f32,
+}
+
+impl Default for Quality {
+    fn default() -> Self {
+        Self {
+            render_scale: 1.0,
+            shadows: true,
+            detail: true,
+            grass: 1.0,
+        }
+    }
+}
+
+static MSAA_WANT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(4);
+
+/// 렌더러를 만들기 전에 부른다: 계단 현상 줄이기(MSAA) 표본 수 1·2·4 (TERRIVE_MSAA가 있으면 그것)
+pub fn prefer_msaa(samples: u32) {
+    MSAA_WANT.store(samples.clamp(1, 4), std::sync::atomic::Ordering::Relaxed);
+}
 
 /// 선형(linear) RGB. 화면에 낼 때 sRGB로 자동 변환된다.
 pub type Rgb = [f32; 3];
@@ -403,9 +439,11 @@ impl Text {
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const GLOBALS_FLOATS: usize = 16 * 3 + 4 * 10;
+const GLOBALS_FLOATS: usize = 16 * 3 + 4 * 11;
 /// 해 그림자 지도 한 변 (텍셀)
 const SHADOW_SIZE: u32 = 4096;
+/// 움직이는 것만 그리는 그림자 지도 한 변 (같은 넓이를 덮는다)
+const SHADOW_DYNAMIC_SIZE: u32 = 2048;
 const INSTANCE_FLOATS: usize = 16 + 4 + 4 + 4;
 const OUTLINE_WIDTH: f32 = 0.0022;
 const NEAR: f32 = 0.1;
@@ -470,7 +508,12 @@ pub struct Renderer {
     bones: wgpu::Buffer,
     bone_capacity: usize,
     shadow_view: wgpu::TextureView,
+    shadow_dynamic_view: wgpu::TextureView,
+    shadow_cache: ShadowCache,
     shadow_bind: wgpu::BindGroup,
+    quality: Quality,
+    /// 메시별 먼 거리 단순화: (이 거리부터, 바꿔 그릴 메시)
+    lods: Vec<Vec<(f32, usize)>>,
     /// 그림자 그리기용: 잎 모양 텍스처만
     cutout_bind: wgpu::BindGroup,
     /// 재질 텍스처 배열: 색, 노멀, AO·거칠기
@@ -486,7 +529,9 @@ pub struct Renderer {
     /// 이번 프레임에 그릴 순서 (draws 번호): 카메라에 보이는 것, 이어서 그림자를 드리우는 것
     order: Vec<u32>,
     camera_batches: Vec<batch::Batch>,
+    /// 그림자: 움직이지 않는 것 (캐시를 다시 그릴 때만), 움직이는 것 (프레임마다)
     shadow_batches: Vec<batch::Batch>,
+    shadow_dynamic_batches: Vec<batch::Batch>,
     ui: UiResources,
     glyphs: Option<text::GlyphCache>,
     stats: FrameStats,
@@ -505,6 +550,10 @@ pub struct Renderer {
 pub struct FrameStats {
     /// 화면 버퍼를 받을 때까지 기다린 시간 (수직 동기화 대기 포함)
     pub acquire_ms: f32,
+    /// 이번 프레임에 그린 삼각형 (그림자, 장면, 외곽선)
+    pub triangles: [u64; 3],
+    /// 움직이지 않는 것의 그림자를 다시 그렸는지 (아니면 캐시를 썼다)
+    pub shadow_redraw: bool,
     /// 명령을 만들고 보내는 데 든 CPU 시간
     pub encode_ms: f32,
     /// 그 가운데 명령 만들기 (버퍼 올리기 포함)
@@ -596,7 +645,10 @@ impl Renderer {
         };
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                required_features: gpu_timer::wanted(&adapter),
+                // 2배 MSAA 같은 장치별 표본 수를 쓰려면 이 기능이 있어야 한다
+                required_features: gpu_timer::wanted(&adapter)
+                    | (adapter.features()
+                        & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES),
                 ..Default::default()
             }))?;
         let config = surface
@@ -652,11 +704,17 @@ impl Renderer {
         let want: u32 = std::env::var("TERRIVE_MSAA")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(4);
+            .unwrap_or_else(|| MSAA_WANT.load(std::sync::atomic::Ordering::Relaxed));
         let flags = adapter.get_texture_format_features(post::HDR_FORMAT).flags;
+        let specific = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+        // 기능이 없으면 1·4배만 (WebGPU가 늘 보장하는 수)
         let sample_count = [want, 4, 2, 1]
             .into_iter()
-            .find(|&n| n <= want && (n == 1 || flags.sample_count_supported(n)))
+            .find(|&n| {
+                n <= want && (n == 1 || (flags.sample_count_supported(n) && (specific || n == 4)))
+            })
             .unwrap_or(1);
 
         let info = adapter.get_info();
@@ -716,6 +774,24 @@ impl Renderer {
             view_formats: &[],
         });
         let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // 움직이는 것(사람 등)만 그리는 작은 그림자 지도: 같은 투영, 프레임마다 지우고 다시 그린다.
+        // 큰 지도(움직이지 않는 것)는 바뀔 때만 다시 그린다. 셰이더가 둘을 함께 읽는다
+        let shadow_dynamic = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow map (moving)"),
+            size: wgpu::Extent3d {
+                width: SHADOW_DYNAMIC_SIZE,
+                height: SHADOW_DYNAMIC_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_dynamic_view =
+            shadow_dynamic.create_view(&wgpu::TextureViewDescriptor::default());
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -751,6 +827,16 @@ impl Renderer {
                     binding: 5,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -816,6 +902,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::Sampler(&material_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&shadow_dynamic_view),
                 },
             ],
         });
@@ -1020,7 +1110,11 @@ impl Renderer {
             bones,
             bone_capacity,
             shadow_view,
+            shadow_dynamic_view,
+            shadow_cache: ShadowCache::default(),
             shadow_bind,
+            quality: Quality::default(),
+            lods: Vec::new(),
             cutout_bind,
             material_textures,
             shadow_pipeline,
@@ -1043,6 +1137,7 @@ impl Renderer {
             order: Vec::new(),
             camera_batches: Vec::new(),
             shadow_batches: Vec::new(),
+            shadow_dynamic_batches: Vec::new(),
         })
     }
 
@@ -1142,9 +1237,55 @@ impl Renderer {
                 *texture = create_image_texture(&self.device, width, height);
             }
         }
-        self.depth_view = create_depth(&self.device, width, height, self.sample_count);
-        self.post
-            .resize(&self.device, width, height, self.sample_count);
+        self.resize_scene();
+    }
+
+    /// 3D를 그리는 크기 (화면 × 해상도 비율)
+    fn scene_size(&self) -> (u32, u32) {
+        let s = self.quality.render_scale.clamp(0.4, 1.0);
+        (
+            ((self.width as f32 * s).round() as u32).max(1),
+            ((self.height as f32 * s).round() as u32).max(1),
+        )
+    }
+
+    fn resize_scene(&mut self) {
+        let (w, h) = self.scene_size();
+        self.depth_view = create_depth(&self.device, w, h, self.sample_count);
+        self.post.resize(&self.device, w, h, self.sample_count);
+    }
+
+    /// 화질을 바꾼다 (같으면 아무 일도 하지 않는다)
+    pub fn set_quality(&mut self, q: Quality) {
+        if q == self.quality {
+            return;
+        }
+        let rescale = q.render_scale != self.quality.render_scale;
+        self.quality = q;
+        self.shadow_cache.invalidate();
+        if rescale {
+            self.resize_scene();
+        }
+    }
+
+    pub fn quality(&self) -> Quality {
+        self.quality
+    }
+
+    /// 지금 쓰는 MSAA 표본 수
+    pub fn msaa(&self) -> u32 {
+        self.sample_count
+    }
+
+    /// 먼 거리 단순화: 카메라에서 `levels`의 거리(m)보다 멀면 그 메시로 바꿔 그린다 (가까운 것부터)
+    pub fn set_lods(&mut self, mesh: MeshId, levels: &[(f32, MeshId)]) {
+        if self.lods.len() <= mesh.0 {
+            self.lods.resize(mesh.0 + 1, Vec::new());
+        }
+        let mut v: Vec<(f32, usize)> = levels.iter().map(|(d, m)| (*d, m.0)).collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.lods[mesh.0] = v;
+        self.shadow_cache.invalidate();
     }
 
     /// 그리는 화면 크기 (px)
@@ -1173,6 +1314,13 @@ impl Renderer {
     /// 마지막 프레임의 GPU 단계별 시간 (ms). `TERRIVE_GPU_TIMES`를 켰을 때만 찬다
     pub fn gpu_times(&self) -> &[(&'static str, f32)] {
         self.gpu_timer.as_ref().map_or(&[], |t| &t.last)
+    }
+
+    /// 지난번 부른 뒤로 모은 GPU 단계별 평균 시간 (ms). TERRIVE_GPU_TIMES를 켰을 때만
+    pub fn take_gpu_average(&mut self) -> Vec<(&'static str, f32)> {
+        self.gpu_timer
+            .as_mut()
+            .map_or_else(Vec::new, |t| t.take_average())
     }
 
     /// 수직 동기화 켜기/끄기 (끄면 화면 주사율보다 빨리 그린다: 성능 측정용)
@@ -1300,6 +1448,7 @@ impl Renderer {
     }
 
     fn encode(&mut self, scene: &Scene, target: &wgpu::Texture) -> wgpu::CommandEncoder {
+        self.update_shadow_light(scene);
         self.write_globals(scene);
         let t0 = std::time::Instant::now();
         self.prepare_batches(scene);
@@ -1332,36 +1481,58 @@ impl Renderer {
                 label: Some("frame"),
             });
         let mut calls = 0u32;
+        let mut tris = [0u64; 3];
         if let Some(t) = &mut self.gpu_timer {
             t.mark(&mut encoder, "시작");
         }
-        {
-            // 해 쪽에서 본 깊이 (빛나는 것·입자는 그림자를 드리우지 않는다)
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("shadow"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+        if self.shadows_on(scene) {
+            // 해 쪽에서 본 깊이 (빛나는 것·입자는 그림자를 드리우지 않는다).
+            // 움직이지 않는 것은 바뀔 때만 따로 그려 두고, 프레임마다 그것을 복사한 위에 움직이는 것만 더 그린다
+            let lists: [(&wgpu::TextureView, &[batch::Batch], bool); 2] = [
+                (
+                    &self.shadow_view,
+                    &self.shadow_batches,
+                    self.shadow_cache.redraw,
+                ),
+                (
+                    &self.shadow_dynamic_view,
+                    &self.shadow_dynamic_batches,
+                    true,
+                ),
+            ];
+            for (n, (view, batches, run)) in lists.into_iter().enumerate() {
+                if !run {
+                    continue;
+                }
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(if n == 0 {
+                        "shadow (static)"
+                    } else {
+                        "shadow (moving)"
                     }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            if scene.lighting.shadow_strength > 0.0 {
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
                 pass.set_bind_group(0, &self.globals_bind, &[]);
                 pass.set_bind_group(1, &self.cutout_bind, &[]);
                 pass.set_pipeline(&self.shadow_pipeline);
                 pass.set_vertex_buffer(1, self.instances.slice(..));
-                for b in &self.shadow_batches {
+                for b in batches {
                     let m = &self.meshes[b.mesh];
                     pass.set_vertex_buffer(0, m.vertices.slice(..));
                     pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.index_count, 0, b.first..b.first + b.count);
                     calls += 1;
+                    tris[0] += (m.index_count / 3) as u64 * b.count as u64;
                 }
             }
         }
@@ -1416,6 +1587,7 @@ impl Renderer {
                 pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..m.index_count, 0, b.first..b.first + b.count);
                 calls += 1;
+                tris[1] += (m.index_count / 3) as u64 * b.count as u64;
             }
 
             pass.set_pipeline(&self.outline_pipeline);
@@ -1431,6 +1603,7 @@ impl Renderer {
                 pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..m.index_count, 0, b.first..b.first + b.count);
                 calls += 1;
+                tris[2] += (m.index_count / 3) as u64 * b.count as u64;
             }
             // 하늘은 맨 나중에: 물체에 가려진 곳은 깊이 검사로 건너뛴다
             pass.set_pipeline(&self.sky_pipeline);
@@ -1485,6 +1658,8 @@ impl Renderer {
             t.mark(&mut encoder, "화면·UI");
         }
         self.stats.draw_calls = calls;
+        self.stats.triangles = tris;
+        self.stats.shadow_redraw = self.shadows_on(scene) && self.shadow_cache.redraw;
         self.stats.draws = scene.draws.len() as u32;
         encoder
     }
@@ -1716,7 +1891,7 @@ impl Renderer {
         let mut g = Vec::with_capacity(GLOBALS_FLOATS);
         g.extend_from_slice(&view_proj.to_flat());
         g.extend_from_slice(&inv.to_flat());
-        g.extend_from_slice(&light_view_proj(cam, sun).to_flat());
+        g.extend_from_slice(&self.shadow_cache.light.to_flat());
         g.extend_from_slice(&[cam.position.x, cam.position.y, cam.position.z, 1.0]);
         g.extend_from_slice(&[sun.x, sun.y, sun.z, l.sun_intensity]);
         g.extend_from_slice(&rgb(l.sun_color));
@@ -1728,7 +1903,11 @@ impl Renderer {
             l.fog_density,
             OUTLINE_WIDTH,
             if l.show_sun_disc { 1.0 } else { 0.0 },
-            l.shadow_strength.clamp(0.0, 1.0),
+            if self.shadows_on(scene) {
+                l.shadow_strength.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
         ]);
         g.extend_from_slice(&rgb(l.outline_color));
         g.extend_from_slice(&[
@@ -1737,8 +1916,36 @@ impl Renderer {
             l.wind.max(0.0),
             0.0,
         ]);
+        g.extend_from_slice(&[
+            if self.quality.detail { 1.0 } else { 0.0 },
+            self.blade_distance(),
+            0.0,
+            0.0,
+        ]);
         debug_assert_eq!(g.len(), GLOBALS_FLOATS);
         self.queue.write_buffer(&self.globals, 0, f32_bytes(&g));
+    }
+
+    fn shadows_on(&self, scene: &Scene) -> bool {
+        self.quality.shadows && scene.lighting.shadow_strength > 0.0
+    }
+
+    /// 풀잎이 보이는 거리 (m)
+    fn blade_distance(&self) -> f32 {
+        BLADE_DISTANCE * self.quality.grass.clamp(0.4, 1.0)
+    }
+
+    /// 그림자 지도의 해 방향과 투영을 정한다. 해는 조금씩만 따라가고, 투영은 카메라가 조금
+    /// 움직여서는 바뀌지 않게 격자에 맞춘다 (그래야 움직이지 않는 것의 그림자를 다시 쓸 수 있다)
+    fn update_shadow_light(&mut self, scene: &Scene) {
+        let now = scene.lighting.sun_dir.normalize();
+        let c = &mut self.shadow_cache;
+        let sun = match c.sun {
+            Some(s) if s.dot(now) > SHADOW_SUN_COS => s,
+            _ => now,
+        };
+        c.sun = Some(sun);
+        c.light = light_view_proj(&scene.camera, sun);
     }
 
     /// 카메라에 보이는 것과 그림자를 드리우는 것을 골라 같은 메시끼리 묶는다
@@ -1746,9 +1953,16 @@ impl Renderer {
         self.order.clear();
         self.camera_batches.clear();
         self.shadow_batches.clear();
+        self.shadow_dynamic_batches.clear();
         let cam = &scene.camera;
         let view = batch::Frustum::from_view_proj(&self.view_proj(cam));
         let eye = cam.position;
+        // 단순하게 하면 먼 나무를 더 가까이에서부터 단순화한다
+        let lod = batch::Lod {
+            eye,
+            levels: &self.lods,
+            scale: if self.quality.detail { 1.0 } else { 0.6 },
+        };
         // 성능 실험: TERRIVE_SKIP=blades,foliage,... 로 재질을 빼고 그린다
         let skip = &self.debug_skip;
         let skipped = |d: &Draw| {
@@ -1757,6 +1971,7 @@ impl Renderer {
                     .iter()
                     .any(|s| format!("{:?}", d.material).to_lowercase() == *s)
         };
+        let blades = self.blade_distance() + 4.0;
         batch::build(
             scene.draws,
             &self.bounds,
@@ -1765,30 +1980,51 @@ impl Renderer {
             |d| {
                 !skipped(d)
                     && (d.material != Material::Blades
-                        || (d.transform.transform_point(Vec3::ZERO) - eye).length()
-                            < BLADE_DISTANCE + 4.0)
+                        || (d.transform.transform_point(Vec3::ZERO) - eye).length() < blades)
             },
+            &lod,
             &mut self.order,
             &mut self.camera_batches,
         );
-        if scene.lighting.shadow_strength > 0.0 {
-            let sun = scene.lighting.sun_dir.normalize();
-            let light = batch::Frustum::from_view_proj(&light_view_proj(cam, sun));
-            // 빛나는 것·입자는 그림자를 드리우지 않는다.
-            // 만화풍 머리카락도: 앞머리 그림자가 얼굴 한가운데 얼룩으로 진다 (머리통은 그대로 드리운다)
+        if !(self.quality.shadows && scene.lighting.shadow_strength > 0.0) {
+            self.shadow_cache.invalidate();
+            return;
+        }
+        let light = batch::Frustum::from_view_proj(&self.shadow_cache.light);
+        // 빛나는 것·입자는 그림자를 드리우지 않는다.
+        // 만화풍 머리카락도: 앞머리 그림자가 얼굴 한가운데 얼룩으로 진다 (머리통은 그대로 드리운다)
+        let casts = |d: &Draw| {
+            d.glow <= 0.0
+                && !matches!(d.material, Material::Blades | Material::ToonHair)
+                && !skipped(d)
+        };
+        let c = &mut self.shadow_cache;
+        let moving = c.update(scene.draws, self.meshes.len(), &casts);
+        let static_key = (c.light.to_flat().map(f32::to_bits), moving, c.epoch);
+        c.redraw = c.key != Some(static_key);
+        c.key = Some(static_key);
+        let c = &self.shadow_cache;
+        let is_moving = |d: &Draw| d.skin.is_some() || c.is_moving(d.mesh.0);
+        if c.redraw {
             batch::build(
                 scene.draws,
                 &self.bounds,
                 &light,
-                |d| {
-                    d.glow <= 0.0
-                        && !matches!(d.material, Material::Blades | Material::ToonHair)
-                        && !skipped(d)
-                },
+                |d| casts(d) && !is_moving(d),
+                &lod,
                 &mut self.order,
                 &mut self.shadow_batches,
             );
         }
+        batch::build(
+            scene.draws,
+            &self.bounds,
+            &light,
+            |d| casts(d) && is_moving(d),
+            &lod,
+            &mut self.order,
+            &mut self.shadow_dynamic_batches,
+        );
     }
 
     /// 캐릭터 뼈 변환을 올린다 (모자라면 버퍼를 키우고 묶음을 다시 만든다)
@@ -1849,14 +2085,28 @@ fn backend_choices() -> Vec<wgpu::Backends> {
     }
 }
 
+/// 그림자 지도가 덮는 반지름 단계 (m): 카메라를 당기고 밀어도 이 단계를 넘을 때만 바뀐다
+const SHADOW_REACHES: [f32; 6] = [20.0, 26.0, 34.0, 44.0, 57.0, 74.0];
+/// 해가 이만큼(약 0.2도) 움직여야 그림자 방향을 바꾼다 (cos)
+const SHADOW_SUN_COS: f32 = 0.999_994;
+
 /// 해 쪽에서 카메라가 보는 곳 둘레를 내려다보는 직교 투영.
-/// 텍셀 단위로 맞춰 카메라가 움직여도 그림자 가장자리가 떨리지 않게 한다.
+/// 가운데를 반지름의 1/8 격자에 맞춰 (덮는 범위를 그만큼 넓힌다) 카메라가 조금 움직여도 그대로다.
+/// 텍셀 단위로도 맞춰 그림자 가장자리가 떨리지 않게 한다.
 fn light_view_proj(cam: &Camera, sun: Vec3) -> Mat4 {
-    let reach = ((cam.position - cam.target).length() * 1.6).clamp(18.0, 70.0);
-    let center = cam.target;
+    let want = ((cam.position - cam.target).length() * 1.6).clamp(18.0, 74.0);
+    let reach = SHADOW_REACHES
+        .iter()
+        .copied()
+        .find(|r| *r >= want)
+        .unwrap_or(74.0);
+    let step = reach / 8.0;
+    let snap_to = |v: f32| (v / step).round() * step;
+    let center = Vec3::new(snap_to(cam.target.x), 0.0, snap_to(cam.target.z));
+    let half = reach + step * 0.75;
     let up = if sun.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
     let view = Mat4::look_at_rh(center + sun * 150.0, center, up);
-    let proj = Mat4::orthographic_rh(-reach, reach, -reach, reach, 1.0, 320.0);
+    let proj = Mat4::orthographic_rh(-half, half, -half, half, 1.0, 320.0);
     let m = proj * view;
     let texel = 2.0 / SHADOW_SIZE as f32;
     let o = m.transform_point(Vec3::ZERO);
@@ -1864,7 +2114,87 @@ fn light_view_proj(cam: &Camera, sun: Vec3) -> Mat4 {
     Mat4::from_translation(Vec3::new(snap(o.x), snap(o.y), 0.0)) * m
 }
 
-/// 3D 위치 → 화면 px. 카메라 뒤면 None.
+/// 움직이지 않는 것의 그림자 캐시: 메시마다 놓인 자리들을 요약해 지난 프레임과 비교한다.
+/// 요약이 바뀐 메시는 한동안 '움직이는 것'으로 보고 프레임마다 그린다.
+#[derive(Default)]
+struct ShadowCache {
+    /// 그림자에 쓰는 해 방향 (조금씩만 따라간다)
+    sun: Option<Vec3>,
+    light: Mat4,
+    /// 움직이지 않는 그림자를 그린 때의 (투영, 움직이지 않는 것 요약, 무효화 횟수)
+    key: Option<([u32; 16], u64, u32)>,
+    epoch: u32,
+    /// 이번 프레임에 움직이지 않는 그림자를 다시 그리는지
+    redraw: bool,
+    hash: Vec<u64>,
+    prev: Vec<u64>,
+    moving_until: Vec<u32>,
+    frame: u32,
+}
+
+/// 메시가 멈춘 뒤 이만큼 프레임이 지나야 다시 '움직이지 않는 것'으로 본다
+const SHADOW_SETTLE_FRAMES: u32 = 90;
+
+impl ShadowCache {
+    fn invalidate(&mut self) {
+        self.key = None;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    fn is_moving(&self, mesh: usize) -> bool {
+        self.moving_until.get(mesh).is_some_and(|f| *f > self.frame)
+    }
+
+    /// 메시별 요약을 새로 내고, 움직이지 않는 것 전체의 요약을 돌려준다
+    fn update(&mut self, draws: &[Draw], meshes: usize, casts: &impl Fn(&Draw) -> bool) -> u64 {
+        self.frame = self.frame.wrapping_add(1);
+        self.hash.clear();
+        self.hash.resize(meshes, 0);
+        self.prev.resize(meshes, 0);
+        self.moving_until.resize(meshes, 0);
+        for d in draws {
+            if d.skin.is_none() && casts(d) {
+                let h = &mut self.hash[d.mesh.0];
+                *h = h.wrapping_add(draw_hash(d));
+            }
+        }
+        let mut all = 0u64;
+        for m in 0..meshes {
+            if self.hash[m] != self.prev[m] {
+                self.moving_until[m] = self.frame + SHADOW_SETTLE_FRAMES;
+            }
+            if self.moving_until[m] <= self.frame {
+                all = all.wrapping_add(mix64(self.hash[m] ^ (m as u64).wrapping_mul(0x9E37_79B9)));
+            } else {
+                // 움직이는 메시가 늘거나 줄면 다시 그린다
+                all = all.wrapping_add(mix64(m as u64 + 0x5151));
+            }
+        }
+        std::mem::swap(&mut self.hash, &mut self.prev);
+        all
+    }
+}
+
+fn mix64(mut h: u64) -> u64 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^ (h >> 33)
+}
+
+/// 그림자에 드는 자리·크기·방향만 요약한다 (색은 상관없다)
+fn draw_hash(d: &Draw) -> u64 {
+    let c = &d.transform.cols;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for v in [
+        c[3][0], c[3][1], c[3][2], c[0][0], c[0][1], c[0][2], c[1][1], c[2][0], c[2][2],
+    ] {
+        h = (h ^ v.to_bits() as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    mix64(h)
+}
+
 fn project(view_proj: &Mat4, p: Vec3, w: f32, h: f32) -> Option<(f32, f32)> {
     let c = &view_proj.cols;
     let x = c[0][0] * p.x + c[1][0] * p.y + c[2][0] * p.z + c[3][0];

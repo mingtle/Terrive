@@ -3,3 +3,6 @@
 .env
 *.key
 tools/textures/.cache/
+
+# 출처·라이선스를 확인하지 않은 참고용 캐릭터 모델 (저장소에 올리지 않는다)
+assets/characters/*.vrm

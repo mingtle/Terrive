@@ -7,7 +7,7 @@
 use terrive_math::{Mat4, Vec3};
 
 use crate::Rgb;
-use crate::mesh::MeshData;
+use crate::mesh::{MeshData, SkinWeights};
 
 /// 모델의 한 조각 (재질 하나)
 #[derive(Debug, Clone)]
@@ -20,6 +20,9 @@ pub struct ModelPart {
     pub material: String,
     /// 모델 원점 기준 변환
     pub transform: Mat4,
+    /// 정점 뼈가 있으면 그 뼈들의 이름 (메시의 뼈 번호 = 이 목록의 자리, glTF 스킨).
+    /// 옛 방식 "bend_" 조각은 비어 있다 (뼈 0 = 붙은 뼈, 뼈 1 = 휘는 쪽 뼈).
+    pub joints: Vec<String>,
 }
 
 /// 이보다 큰 모델은 받지 않는다 (잘못된 파일로 메모리를 다 쓰지 않게)
@@ -44,6 +47,31 @@ pub fn load_glb(bytes: &[u8]) -> Result<Vec<ModelPart>, String> {
     Ok(parts)
 }
 
+/// 메시 없는 빈 물체(표시점)의 이름과 위치 (모델 원점 기준). 캐릭터 관절 자리 같은 것.
+pub fn load_glb_markers(bytes: &[u8]) -> Result<Vec<(String, Vec3)>, String> {
+    let doc = gltf::Gltf::from_slice(bytes).map_err(|e| format!("glTF를 읽지 못함: {e}"))?;
+    let scene = doc
+        .default_scene()
+        .or_else(|| doc.scenes().next())
+        .ok_or("장면이 없음")?;
+    let mut out = Vec::new();
+    fn walk(node: &gltf::Node, parent: Mat4, out: &mut Vec<(String, Vec3)>) {
+        let transform = parent * Mat4::from_flat(flatten(node.transform().matrix()));
+        if node.mesh().is_none()
+            && let Some(name) = node.name()
+        {
+            out.push((name.to_string(), transform.transform_point(Vec3::ZERO)));
+        }
+        for child in node.children() {
+            walk(&child, transform, out);
+        }
+    }
+    for node in scene.nodes() {
+        walk(&node, Mat4::IDENTITY, &mut out);
+    }
+    Ok(out)
+}
+
 fn visit(
     node: &gltf::Node,
     parent: Mat4,
@@ -55,6 +83,15 @@ fn visit(
     let transform = parent * local;
     if let Some(mesh) = node.mesh() {
         let name = node.name().or(mesh.name()).unwrap_or("").to_string();
+        // glTF 스킨: 정점이 뼈 마디(노드)를 따른다. 뼈 자리는 게임이 이름으로 맞춘다
+        let joints: Vec<String> = node
+            .skin()
+            .map(|s| {
+                s.joints()
+                    .map(|j| j.name().unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
         for primitive in mesh.primitives() {
             if primitive.mode() != gltf::mesh::Mode::Triangles {
                 continue;
@@ -88,14 +125,42 @@ fn visit(
                 mesh: {
                     let mesh = MeshData::from_triangles(positions, normals, indices)?;
                     // 정점 색: 법선이 없어 정점을 면마다 나눈 경우는 색을 쓰지 않는다
-                    match reader.read_colors(0) {
-                        Some(c) if !has_split => mesh.with_colors(c.into_rgb_f32().collect())?,
+                    // 알파는 두 번째 뼈 쪽 무게로 쓴다 (캐릭터 관절, 이름에 "bend_"가 있는 조각만)
+                    let bends = name.contains("bend_") && joints.is_empty();
+                    let mesh = match reader.read_colors(0) {
+                        Some(c) if !has_split => {
+                            let rgba: Vec<[f32; 4]> = c.into_rgba_f32().collect();
+                            let mesh = mesh
+                                .with_colors(rgba.iter().map(|c| [c[0], c[1], c[2]]).collect())?;
+                            if bends {
+                                mesh.with_bend_weights(rgba.iter().map(|c| c[3]).collect())?
+                            } else {
+                                mesh
+                            }
+                        }
+                        _ => mesh,
+                    };
+                    // 스킨 정점 뼈 (뼈 4개까지, 무게 합 1)
+                    match (reader.read_joints(0), reader.read_weights(0)) {
+                        (Some(j), Some(w)) if !joints.is_empty() && !has_split => {
+                            let skin = j
+                                .into_u16()
+                                .zip(w.into_f32())
+                                .map(|(j, w)| {
+                                    let pairs: Vec<(u8, f32)> =
+                                        (0..4).map(|k| (j[k].min(255) as u8, w[k])).collect();
+                                    SkinWeights::from_pairs(&pairs)
+                                })
+                                .collect();
+                            mesh.with_skin(skin)?
+                        }
                         _ => mesh,
                     }
                 },
                 color: [c[0], c[1], c[2]],
                 material: mat.name().unwrap_or("").to_string(),
                 transform,
+                joints: joints.clone(),
             });
         }
     }

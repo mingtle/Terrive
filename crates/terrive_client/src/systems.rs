@@ -2,7 +2,7 @@
 
 use terrive_core::ecs::World;
 use terrive_platform::Key;
-use terrive_render::Draw;
+use terrive_render::{Draw, DrawList};
 use terrive_shared::components::{InZone, Motion, MoveInput, Pose, Transform};
 use terrive_shared::map::{HOME, OUTDOOR, ZoneId, is_home};
 
@@ -40,6 +40,16 @@ pub fn player_input(world: &mut World, dt: f32) {
         {
             state.big = !state.big;
         }
+        if input.control_pressed(Control::Walk) {
+            input.walk_mode = !input.walk_mode;
+            if let Some(state) = world.try_resource_mut::<crate::actions::ActionState>() {
+                state.notify(if input.walk_mode {
+                    "걷기"
+                } else {
+                    "걷기 끄기"
+                });
+            }
+        }
         let camera = world.resource_mut::<OrbitCamera>();
 
         let (forward, right) = (camera.forward(), camera.right());
@@ -48,7 +58,9 @@ pub fn player_input(world: &mut World, dt: f32) {
         let move_input = MoveInput {
             direction: (forward * ahead + right * side).normalize(),
             run: input.control_held(Control::Run),
+            walk: input.walk_mode,
             jump: input.control_pressed(Control::Jump),
+            jump_held: input.control_held(Control::Jump),
             // 동작은 player_actions가 채운다
             ..Default::default()
         };
@@ -77,19 +89,64 @@ pub fn walk_animation(world: &mut World, dt: f32) {
         let Some(motion) = world.get::<Motion>(e).copied() else {
             continue;
         };
+        let yaw = world.get::<Transform>(e).map_or(0.0, |t| t.yaw);
+        // 방금 한 말의 감정은 잠깐 얼굴에 남는다
+        let chat = world
+            .get::<crate::components::ChatBubble>(e)
+            .filter(|b| {
+                b.remaining > crate::components::BUBBLE_SECS - crate::expression::CHAT_FACE_SECS
+            })
+            .and_then(|b| crate::expression::Expression::from_chat(&b.text));
         let Some(anim) = world.get_mut::<WalkAnim>(e) else {
             continue;
         };
         anim.clock = (anim.clock + dt) % 1000.0;
-        if motion.ground_speed > 0.01 {
-            // 걸음은 걸은 거리에 맞춰 (발이 미끄러지지 않게)
-            anim.phase =
-                (anim.phase + dt * motion.ground_speed * 2.2) % (std::f32::consts::TAU * 64.0);
-        }
+        let climbing = motion.climb != terrive_math::Vec3::ZERO;
+        // 걸음은 걸은 거리에 맞춰 (발이 미끄러지지 않게), 벽 타기는 오른 높이에 맞춰
         let blend = anim.blend.get_or_insert_with(|| {
             crate::skeleton::Blend::settled(pose, motion.ground_speed, motion.on_ground)
         });
+        let stride = if climbing {
+            motion.vertical_speed.abs() * 2.4
+        } else {
+            crate::skeleton::stride_rate(motion.ground_speed, blend.speed)
+        };
+        if stride > 0.01 {
+            anim.phase = (anim.phase + dt * stride) % (std::f32::consts::TAU * 64.0);
+        }
         blend.step(pose, motion.ground_speed, motion.on_ground, dt);
+        blend.step_climb(climbing, dt);
+        let blend_now = *blend;
+        let (phase, clock) = (anim.phase, anim.clock);
+        anim.body.step(
+            motion.ground_speed,
+            yaw,
+            if climbing { 0.0 } else { motion.vertical_speed },
+            motion.on_ground || climbing,
+            phase,
+            clock,
+            dt,
+        );
+        // 윗몸은 목표 자세를 늦게 따라온다 (팔뚝·손이 한 박자 늦게): 목표는 늦게 따라오기를 뺀 자세
+        let target = crate::skeleton::animate(&crate::skeleton::Drive {
+            blend: blend_now,
+            phase,
+            time: clock,
+            vertical: motion.vertical_speed,
+            hip_height: crate::skeleton::Bone::Hips.pivot().y,
+            pivots: crate::skeleton::default_pivots(),
+            dynamics: anim.body.without_follow(),
+        });
+        anim.body.follow_step(&target, dt);
+        let situation = crate::expression::Situation {
+            vertical_speed: motion.vertical_speed,
+            on_ground: motion.on_ground,
+            ground_speed: motion.ground_speed,
+            climbing,
+            chat,
+        };
+        let (blend, body) = (*blend, anim.body);
+        anim.mood.step(&situation, &blend, &body, dt);
     }
 }
 
@@ -154,7 +211,7 @@ pub fn collect_draws(
     zone: ZoneId,
     night: f32,
     eye: terrive_math::Vec3,
-    out: &mut Vec<Draw>,
+    out: &mut DrawList,
 ) {
     out.clear();
     let here = |e| visible_in(world.get::<InZone>(e).copied().unwrap_or_default().0, zone);
@@ -206,6 +263,7 @@ pub fn collect_draws(
                 glow,
                 surface: p.surface,
                 material: p.material,
+                skin: None,
             }
         }));
     }
@@ -227,9 +285,18 @@ pub fn collect_draws(
         let pose = world.get::<Pose>(e).copied().unwrap_or_default();
         let bite = world.has::<crate::components::FishBite>(e);
         let stance = character::Stance { pose, bite };
+        let mine = world.has::<crate::components::LocalPlayer>(e);
+        // 1인칭에서는 내 캐릭터를 그리지 않는다 (눈이 머리 속에 있다)
+        if mine
+            && world
+                .try_resource::<OrbitCamera>()
+                .is_some_and(|c| c.first_person)
+        {
+            continue;
+        }
         let rig = world
             .try_resource::<crate::models::Models>()
-            .and_then(|m| m.rig_for(look));
+            .and_then(|m| m.rig_for(look, mine));
         character::draw(t, look, &anim, &motion, stance, meshes, rig, out);
     }
 }

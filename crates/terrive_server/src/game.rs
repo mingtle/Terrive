@@ -1,6 +1,7 @@
 //! 서버 게임 상태: 접속 관리, 입력 반영, 시뮬레이션, 스냅샷 전송, 저장.
 
 mod garden;
+mod ground;
 mod home;
 mod play;
 mod race;
@@ -133,6 +134,9 @@ pub struct Server {
     festival_earned: HashMap<u64, (u64, i64)>,
     /// 달리기 순위표 (계정, 이름, 밀리초), 빠른 순
     race_board: Vec<(u64, String, u32)>,
+    /// 바닥에 놓인 물건
+    ground: Vec<ground::Dropped>,
+    next_ground_id: u32,
 }
 
 impl Server {
@@ -172,7 +176,7 @@ impl Server {
                 "[server] 구역 {} {}: 장애물 {}개, 문 {}개",
                 z.id,
                 z.name,
-                z.circles.len() + z.boxes.len(),
+                z.circles.len() + z.boxes.len() + z.solids.len(),
                 z.doors.len()
             );
         }
@@ -204,6 +208,8 @@ impl Server {
             festival_was_on,
             festival_earned: HashMap::new(),
             race_board,
+            ground: Vec::new(),
+            next_ground_id: 1,
         }
     }
 
@@ -270,6 +276,12 @@ impl Server {
             ClientMsg::Reel { request } => self.on_reel(from, request),
             ClientMsg::Tend { request, slot } => self.on_tend(from, request, slot),
             ClientMsg::Race { request } => self.on_race(from, request),
+            ClientMsg::Drop {
+                request,
+                item,
+                count,
+            } => self.on_drop(from, request, item, count),
+            ClientMsg::Take { request, id } => self.on_take(from, request, id),
         }
     }
 
@@ -799,8 +811,10 @@ impl Server {
             for (addr, c) in &self.clients {
                 self.send(*addr, &wallet_msg(c));
                 self.send(*addr, &work_msg(c));
+                self.send_ground(*addr);
             }
             self.resend_decor();
+            self.expire_ground();
         }
 
         // 말 한 번 더 보내기
@@ -989,6 +1003,9 @@ impl Server {
                     yaw: t.yaw,
                     vertical_speed: m.vertical_speed,
                     ground_speed: m.ground_speed,
+                    velocity: m.velocity,
+                    jump_buffer: m.jump_buffer,
+                    climb: m.climb,
                     on_ground: m.on_ground,
                     look: look.0,
                     pose: m.action.pose(),
@@ -1174,7 +1191,9 @@ mod tests {
             dir_x,
             dir_z,
             run: false,
+            walk: false,
             jump: false,
+            jump_held: false,
             action: Action::None,
         }
     }
@@ -1189,6 +1208,16 @@ mod tests {
 
     fn position(server: &Server, e: Entity) -> Vec3 {
         server.world.get::<Transform>(e).unwrap().position
+    }
+
+    /// 같은 이동 규칙으로 클라이언트가 예측한 위치 (가속이 있어 걸은 거리를 손으로 세지 않는다)
+    fn predicted(server: &Server, start: Vec3, frames: &[InputFrame]) -> Vec3 {
+        let map = server.world.resource::<SharedMap>().clone();
+        let mut p = Predictor::new(Body::at(start));
+        for f in frames {
+            p.predict(f.to_input(), &map, TICK_DT);
+        }
+        p.body.transform.position
     }
 
     /// 보낸 패킷이 서버 소켓에 도착하도록 잠깐 기다렸다 받는다
@@ -1228,9 +1257,10 @@ mod tests {
             .find(|e| e.id == me.to_bits())
             .expect("내 엔티티가 스냅샷에 없음");
         let moved = mine.position.z - start.z;
+        let expect = predicted(&server, start, &frames).z - start.z;
         assert!(
-            (moved - 2.5).abs() < 0.01,
-            "서버가 입력대로 움직이지 않음: {moved}"
+            (moved - expect).abs() < 0.01 && moved > 1.8,
+            "서버가 입력대로 움직이지 않음: {moved} (예측 {expect})"
         );
 
         // 조작된 입력: 방향 길이 100 → 속도는 그대로여야 한다
@@ -1284,8 +1314,11 @@ mod tests {
             server.tick(TICK_DT);
         }
         let moved = position(&server, me).x - start.x;
-        let expect = 5.0 * Mover::default().walk_speed * TICK_DT;
-        assert!((moved - expect).abs() < 1e-4, "{moved} != {expect}");
+        let expect = predicted(&server, start, &frames).x - start.x;
+        assert!(
+            (moved - expect).abs() < 1e-4 && moved > 0.0,
+            "{moved} != {expect}"
+        );
     }
 
     #[test]
@@ -1668,6 +1701,72 @@ mod tests {
         let wallet = saved.wallet.unwrap();
         assert_eq!(wallet.coins, items::START_COINS - price);
         assert!(wallet.items.contains(&(item, 1)));
+    }
+
+    fn ground_of(msgs: &[ServerMsg]) -> Option<Vec<protocol::GroundItem>> {
+        msgs.iter().rev().find_map(|m| match m {
+            ServerMsg::Ground { items } => Some(items.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn dropped_items_lie_on_the_ground_until_someone_takes_them() {
+        let store = MemoryStore::new();
+        let (mut server, server_addr) = new_server(&store);
+        let mut a = client_of(server_addr);
+        let (me, _) = join(&mut server, server_addr, &mut a, 5);
+        let mut b = client_of(server_addr);
+        let (other, _) = join(&mut server, server_addr, &mut b, 6);
+        let spot = Vec3::new(3.0, 0.0, 4.0);
+        server.world.insert(me, Transform::at(spot));
+        server
+            .world
+            .insert(other, Transform::at(spot + Vec3::new(20.0, 0.0, 0.0)));
+        server.clients.values_mut().for_each(|c| {
+            c.wallet.add(items::COOKIE, 3);
+        });
+        drain(&mut a);
+        drain(&mut b);
+
+        // 가진 것보다 많이는 못 버린다
+        let drop_msg = |request, count| {
+            ClientMsg::Drop {
+                request,
+                item: items::COOKIE,
+                count,
+            }
+            .encode()
+        };
+        a.send(server_addr, &drop_msg(1, 9));
+        let msgs = pump_for(&mut server, &mut a, is_notice);
+        assert!(notice_of(&msgs).unwrap().contains("갖고 있지 않아요"));
+
+        // 둘을 내려놓으면 가방에서 빠지고, 같은 구역의 둘 다 바닥에서 본다
+        a.send(server_addr, &drop_msg(2, 2));
+        deliver(&mut server);
+        let msgs = drain(&mut a);
+        assert!(wallet_of(&msgs).unwrap().1.contains(&(items::COOKIE, 1)));
+        let ground = ground_of(&msgs).expect("바닥 물건");
+        assert_eq!(ground.len(), 1);
+        assert_eq!((ground[0].item, ground[0].count), (items::COOKIE, 2));
+        assert!(horizontal_distance(ground[0].position, spot) < 1.5);
+        let id = ground[0].id;
+        assert_eq!(ground_of(&drain(&mut b)).map(|g| g.len()), Some(1));
+
+        // 멀리서는 못 줍고, 가까이 가면 줍는다 (한 번만)
+        b.send(server_addr, &ClientMsg::Take { request: 1, id }.encode());
+        let msgs = pump_for(&mut server, &mut b, is_notice);
+        assert!(notice_of(&msgs).unwrap().contains("멀어요"));
+        server.world.insert(other, Transform::at(spot));
+        b.send(server_addr, &ClientMsg::Take { request: 2, id }.encode());
+        deliver(&mut server);
+        let msgs = drain(&mut b);
+        assert!(wallet_of(&msgs).unwrap().1.contains(&(items::COOKIE, 5)));
+        assert_eq!(ground_of(&msgs).map(|g| g.len()), Some(0));
+        a.send(server_addr, &ClientMsg::Take { request: 3, id }.encode());
+        let msgs = pump_for(&mut server, &mut a, is_notice);
+        assert!(notice_of(&msgs).unwrap().contains("주워 갔어요"));
     }
 
     fn notices(msgs: &[ServerMsg]) -> Vec<String> {
@@ -2535,6 +2634,9 @@ mod tests {
                 let body = Body {
                     transform: Transform::at(st.position).with_yaw(st.yaw),
                     motion: Motion {
+                        velocity: st.velocity,
+                        jump_buffer: st.jump_buffer,
+                        climb: st.climb,
                         vertical_speed: st.vertical_speed,
                         ground_speed: st.ground_speed,
                         on_ground: st.on_ground,

@@ -2,17 +2,18 @@
 
 use terrive_core::ecs::World;
 use terrive_math::Vec3;
-use terrive_render::{Anchor, Overlay, Panel, Rgba, Text};
+use terrive_render::{Anchor, Icon, Overlay, Panel, Rgba, Text};
+
+use crate::ui;
 use terrive_shared::components::Pose;
 use terrive_shared::components::{InZone, Transform};
-use terrive_shared::items::{self, format_coins};
+use terrive_shared::items::format_coins;
 use terrive_shared::map::{OUTDOOR, SeatKind, SharedMap, ZoneId, horizontal_distance};
 use terrive_shared::work::{self, WorkDay, format_clock, format_duration};
 
 use crate::actions::{ActionState, Window};
 use crate::chat::{ChatState, LINE_FADE_SECS};
 use crate::components::{ChatBubble, DisplayName, LocalPlayer};
-use crate::net::WalletView;
 
 /// 이름표 높이 (캐릭터 발 기준, m)
 const HEAD_TOP: f32 = 2.25;
@@ -21,8 +22,6 @@ const WHITE: Rgba = [1.0, 1.0, 1.0, 1.0];
 const INK: Rgba = [0.05, 0.05, 0.10, 1.0];
 const ME: Rgba = [1.0, 0.92, 0.45, 1.0];
 const BUBBLE: Rgba = [1.0, 1.0, 1.0, 0.92];
-const PANEL: Rgba = [0.03, 0.04, 0.08, 0.55];
-const MINE: Rgba = [1.0, 0.92, 0.45, 1.0];
 
 /// 왼쪽 위 상태 표시에 들어갈 내용
 pub struct Status<'a> {
@@ -46,8 +45,6 @@ pub struct WorkView {
     pub known: bool,
 }
 
-/// 간판이 보이는 거리 (m)
-const SIGN_DISTANCE: f32 = 60.0;
 /// 달리기 순위표는 출발 깃발 가까이에서만 보인다
 const BOARD_DISTANCE: f32 = 9.0;
 
@@ -85,10 +82,8 @@ pub fn build(
     zone: ZoneId,
     screen: (f32, f32),
     status: &Status,
-    hint: &str,
     chat: &ChatState,
     actions: &ActionState,
-    wallet: &WalletView,
     out: &mut Overlay,
 ) {
     out.clear();
@@ -101,29 +96,16 @@ pub fn build(
         .map(|(_, _, t)| t.position)
         .next()
         .unwrap_or(Vec3::ZERO);
+    if let Some(ground) = world.try_resource::<crate::ground::GroundView>() {
+        crate::ground::labels(ground, zone, me, &mut out.texts);
+    }
     if zone == OUTDOOR {
-        // 가판대 간판 (건물 없는 바깥 가게)
-        let stalls = [
-            (terrive_shared::map::FISHING_STALL, "낚시터 매점"),
-            (terrive_shared::map::SEED_STALL, "씨앗 가게"),
-        ];
-        for (at, name) in stalls {
-            let at = at + Vec3::Y * 2.9;
-            if horizontal_distance(at, me) > SIGN_DISTANCE {
-                continue;
-            }
-            let mut t = Text::new(
-                name,
-                Anchor::World {
-                    position: at,
-                    lift: 0.0,
-                },
-                17.0,
-                [1.0, 0.95, 0.82, 1.0],
-            );
-            t.background = Some([0.36, 0.22, 0.13, 0.92]);
-            t.pivot = (0.5, 0.5);
-            out.texts.push(t);
+        // 간판: 건물 문 위·가판대에 걸린 판 앞면에 쓴 이름
+        let eye = world
+            .try_resource::<crate::camera::OrbitCamera>()
+            .map_or(me + Vec3::Y * 1.6, |c| c.camera().position);
+        for sign in crate::signs::all(map) {
+            crate::signs::texts(&sign, eye, &mut out.texts);
         }
         // 달리기 출발 깃발 위 순위표
         let start = terrive_shared::race::START + Vec3::Y * 3.4;
@@ -145,29 +127,6 @@ pub fn build(
                 out.texts.push(t);
             }
         }
-        for b in &map.buildings {
-            let Some(sign) = b.sign else { continue };
-            let at = Vec3::new(
-                b.door_x,
-                (b.height - 1.0).min(3.4),
-                b.door_z() + b.door_side * 0.2,
-            );
-            if horizontal_distance(at, me) > SIGN_DISTANCE {
-                continue;
-            }
-            let mut t = Text::new(
-                sign,
-                Anchor::World {
-                    position: at,
-                    lift: 0.0,
-                },
-                19.0,
-                [1.0, 0.95, 0.82, 1.0],
-            );
-            t.background = Some([0.36, 0.22, 0.13, 0.92]);
-            t.pivot = (0.5, 0.5);
-            out.texts.push(t);
-        }
     }
 
     for (e, t, name) in world.query2::<Transform, DisplayName>() {
@@ -180,11 +139,17 @@ pub fn build(
             .and_then(|look| {
                 world
                     .try_resource::<crate::models::Models>()
-                    .and_then(|m| m.rig_for(look))
+                    .and_then(|m| m.rig_for(look, world.has::<LocalPlayer>(e)))
                     .map(|r| r.height + 0.3)
             })
             .unwrap_or(HEAD_TOP);
-        let head = t.position + Vec3::Y * top;
+        // 앉거나 엎드리면 머리가 내려온 만큼 이름표도 내린다
+        let low = world
+            .get::<crate::components::WalkAnim>(e)
+            .and_then(|a| a.blend)
+            .map_or(0.0, |b| b.sit * 0.22 + b.ground * 0.42 + b.lie * 0.6)
+            .min(0.6);
+        let head = t.position + Vec3::Y * top * (1.0 - low);
         let mut tag = Text::new(
             name.0.clone(),
             Anchor::World {
@@ -241,255 +206,261 @@ pub fn build(
         }
     }
 
-    // 왼쪽 위: 장소, 시각, 접속 상태
-    let minutes = ((status.hour.fract()) * 60.0) as u32;
-    let mut line = format!(
-        "{}  ·  {}일차 {:02}:{:02}  ·  {}\n{}",
+    let (w, h) = screen;
+    let bindings = world
+        .try_resource::<crate::input::Input>()
+        .map(|i| i.bindings.clone())
+        .unwrap_or_default();
+    let key = |c: crate::controls::Control| bindings.key(c).name().to_string();
+    use crate::controls::Control;
+
+    // 왼쪽 위: 미니맵 아래에 장소·시각·날씨, 그 아래 할 일 목록
+    let top = crate::minimap::status_top(zone);
+    let x0 = 22.0;
+    ui::band(out, x0 - 6.0, top - 6.0, 250.0, 68.0, 0.8);
+    out.icon(Icon::Pin, x0 + 8.0, top + 10.0, 17.0, ui::GOLD);
+    ui::label_at(
+        out,
         status.place,
+        x0 + 22.0,
+        top + 10.0,
+        16.0,
+        ui::CREAM,
+        (0.0, 0.5),
+    );
+    let minutes = ((status.hour.fract()) * 60.0) as u32;
+    let clock = format!(
+        "{}일차 {:02}:{:02}",
         status.day + 1,
         status.hour as u32,
-        minutes,
-        status.weather,
-        status.network
+        minutes
     );
-    let mut lines = 2.0;
+    out.icon(Icon::Clock, x0 + 8.0, top + 33.0, 13.0, ui::DIM);
+    ui::label_at(
+        out,
+        &clock,
+        x0 + 22.0,
+        top + 33.0,
+        13.0,
+        ui::DIM,
+        (0.0, 0.5),
+    );
+    let wx = x0 + 30.0 + ui::text_width(&clock, 13.0);
+    out.icon(weather_icon(status.weather), wx, top + 33.0, 14.0, ui::DIM);
+    ui::label_at(
+        out,
+        status.weather,
+        wx + 11.0,
+        top + 33.0,
+        13.0,
+        ui::DIM,
+        (0.0, 0.5),
+    );
+    ui::label_at(
+        out,
+        status.network,
+        x0 + 2.0,
+        top + 52.0,
+        11.0,
+        ui::alpha(ui::DIM, 0.85),
+        (0.0, 0.5),
+    );
+
+    let mut tasks: Vec<String> = Vec::new();
     if let Some(work) = &status.work {
-        line.push('\n');
-        line.push_str(work);
-        lines += 1.0;
+        tasks.push(work.clone());
     }
     if let Some(n) = meeting_size(world) {
-        line.push_str(&format!("\n회의 중 · {n}명"));
-        lines += 1.0;
+        tasks.push(format!("회의 중 · {n}명"));
     }
-    for play in &status.play {
-        line.push('\n');
-        line.push_str(play);
-        lines += 1.0;
-    }
-    out.panels.push(Panel {
-        x: 12.0,
-        y: 12.0,
-        width: 340.0,
-        height: 10.0 + lines * 24.0,
-        color: PANEL,
-    });
-    out.texts.push(Text::new(
-        line,
-        Anchor::Screen { x: 24.0, y: 18.0 },
-        17.0,
-        WHITE,
-    ));
-
-    let (w, h) = screen;
-
-    // 오른쪽 위: 코인
-    out.panels.push(Panel {
-        x: w - 172.0,
-        y: 12.0,
-        width: 160.0,
-        height: 34.0,
-        color: PANEL,
-    });
-    let coins = if wallet.known {
-        format!("코인 {}", format_coins(wallet.coins))
-    } else {
-        "코인 -".to_string()
-    };
-    let mut coin_text = Text::new(
-        coins,
-        Anchor::Screen {
-            x: w - 24.0,
-            y: 18.0,
-        },
-        17.0,
-        ME,
-    );
-    coin_text.pivot = (1.0, 0.0);
-    out.texts.push(coin_text);
-
-    // 오른쪽: 가게·가방 창
-    let lines: Option<(String, Vec<String>)> = match actions.window {
-        Window::None => None,
-        Window::Shop(i) => world.resource::<SharedMap>().shop(i).map(|shop| {
-            let rows = (0..shop.rows())
-                .filter_map(|n| shop.row(n).map(|r| (n, r)))
-                .map(|(n, (item, price, buying))| {
-                    let name = items::item(item).map_or("?", |d| d.name);
-                    let have = wallet
-                        .items
-                        .iter()
-                        .find(|(i, _)| *i == item)
-                        .map_or(0, |(_, c)| *c);
-                    let verb = if buying { "사기" } else { "팔기" };
-                    format!(
-                        "{}. {verb} {name}  {}코인  (가진 것 {have})",
-                        n + 1,
-                        format_coins(price)
-                    )
-                })
-                .collect();
-            (shop.name.to_string(), rows)
-        }),
-        Window::Homes => {
-            let mut rows = vec!["1. 내 집".to_string()];
-            let neighbors = &world.resource::<crate::home::HomeView>().neighbors;
-            rows.extend(
-                neighbors
-                    .iter()
-                    .take(8)
-                    .enumerate()
-                    .map(|(n, (_, name))| format!("{}. {name}님의 집", n + 2)),
-            );
-            if neighbors.is_empty() {
-                rows.push("(지금 집에 있는 이웃이 없어요)".into());
-            }
-            Some(("집".to_string(), rows))
+    tasks.extend(status.play.iter().cloned());
+    let mut ty = top + 70.0;
+    for task in &tasks {
+        // "제목 · 내용" → 제목은 금빛, 내용은 아래 작은 글씨
+        let (head, rest) = task.split_once(" · ").unwrap_or((task.as_str(), ""));
+        let rows = if rest.is_empty() { 1.0 } else { 2.0 };
+        let bh = 10.0 + rows * 18.0;
+        ui::band(out, x0 - 6.0, ty, 290.0, bh, 1.0);
+        ui::bullet(out, x0 + 6.0, ty + 14.0);
+        ui::label_at(out, head, x0 + 18.0, ty + 14.0, 14.0, ui::GOLD, (0.0, 0.5));
+        if !rest.is_empty() {
+            ui::label_at(out, rest, x0 + 18.0, ty + 32.0, 12.0, ui::CREAM, (0.0, 0.5));
         }
-        Window::Bag => {
-            let rows: Vec<String> = if wallet.items.is_empty() {
-                vec!["비어 있어요".into()]
-            } else {
-                wallet
-                    .items
-                    .iter()
-                    .take(9)
-                    .enumerate()
-                    .map(|(n, (item, count))| {
-                        let name = items::item(*item).map_or("?", |d| d.name);
-                        format!("{}. {name} × {count}", n + 1)
-                    })
-                    .collect()
-            };
-            Some(("가방".to_string(), rows))
-        }
-    };
-    if let Some((title, rows)) = lines {
-        let (x, y) = (w - 352.0, 60.0);
-        out.panels.push(Panel {
-            x,
-            y,
-            width: 340.0,
-            height: 50.0 + rows.len() as f32 * 28.0,
-            color: [0.03, 0.04, 0.08, 0.72],
-        });
-        out.texts.push(Text::new(
-            title,
-            Anchor::Screen {
-                x: x + 14.0,
-                y: y + 10.0,
-            },
-            19.0,
-            ME,
-        ));
-        for (n, row) in rows.into_iter().enumerate() {
-            out.texts.push(Text::new(
-                row,
-                Anchor::Screen {
-                    x: x + 14.0,
-                    y: y + 44.0 + n as f32 * 28.0,
-                },
-                17.0,
-                WHITE,
-            ));
-        }
+        ty += bh + 6.0;
     }
 
     // 왼쪽 아래: 대화 기록과 입력창
-    let box_width = (w * 0.45).max(320.0);
-    let mut y = h - 44.0;
+    let chat_x = 22.0;
+    let field_w = (w * 0.36).max(320.0);
+    let mut y = h - 30.0;
     if chat.typing {
-        out.panels.push(Panel {
-            x: 12.0,
-            y: h - 52.0,
-            width: box_width,
-            height: 34.0,
-            color: [0.03, 0.04, 0.08, 0.75],
-        });
-        out.texts.push(Text::new(
-            format!("말하기: {}{}|", chat.buffer, chat.preedit),
-            Anchor::Screen {
-                x: 22.0,
-                y: h - 46.0,
-            },
-            17.0,
-            WHITE,
-        ));
-        y -= 16.0;
+        out.panels.push(
+            Panel::new(
+                chat_x - 6.0,
+                h - 52.0,
+                field_w,
+                34.0,
+                ui::alpha(ui::INK, 0.85),
+            )
+            .round(17.0)
+            .border(ui::alpha(ui::GOLD, 0.5), 1.0),
+        );
+        out.icon(Icon::Chat, chat_x + 12.0, h - 35.0, 16.0, ui::GOLD);
+        ui::label_at(
+            out,
+            format!("{}{}|", chat.buffer, chat.preedit),
+            chat_x + 28.0,
+            h - 35.0,
+            15.0,
+            ui::CREAM,
+            (0.0, 0.5),
+        );
+        y -= 30.0;
     }
     for entry in chat.log.iter().rev() {
-        let alpha = if chat.typing {
+        let fade = if chat.typing {
             1.0
         } else {
             (1.0 - (entry.age - LINE_FADE_SECS) / 2.0).clamp(0.0, 1.0)
         };
-        if alpha <= 0.0 {
+        if fade <= 0.0 {
             continue;
         }
         y -= 24.0;
-        let fade = |c: Rgba| [c[0], c[1], c[2], c[3] * alpha];
-        let mut line = Text::new(
-            format!("{}: {}", entry.name, entry.text),
-            Anchor::Screen {
-                x: crate::minimap::chat_x(zone),
-                y,
-            },
-            16.0,
-            fade(if entry.mine { MINE } else { WHITE }),
+        let name = format!("{}  ", entry.name);
+        let nw = ui::text_width(&name, 14.0);
+        out.panels.push(
+            Panel::new(
+                chat_x - 6.0,
+                y - 2.0,
+                field_w,
+                22.0,
+                ui::alpha(ui::INK, 0.5 * fade),
+            )
+            .round(6.0)
+            .fade(1.0, 0.6, 0.0),
         );
-        line.outline = Some(fade([0.0, 0.0, 0.0, 0.7]));
-        out.texts.push(line);
+        ui::label(
+            out,
+            name,
+            chat_x,
+            y,
+            14.0,
+            ui::alpha(
+                if entry.mine {
+                    ui::GOLD
+                } else {
+                    [0.35, 0.62, 1.0, 1.0]
+                },
+                fade,
+            ),
+        );
+        ui::label(
+            out,
+            entry.text.clone(),
+            chat_x + nw,
+            y,
+            14.0,
+            ui::alpha(ui::CREAM, fade),
+        );
     }
 
-    // 가운데 아래: 상호작용 안내와 알림
-    let center = |text: String, out: &mut Overlay| {
-        let mut t = Text::new(
-            text,
-            Anchor::Screen {
-                x: w / 2.0,
-                y: h - 110.0,
-            },
-            18.0,
-            WHITE,
-        );
-        t.background = Some([0.03, 0.04, 0.08, 0.6]);
-        t.pivot = (0.5, 1.0);
-        out.texts.push(t);
-    };
+    // 알림: 위 가운데 띠
     if let Some((notice, _)) = &actions.notice {
-        center(notice.clone(), out);
-    } else if let Some(prompt) = actions.prompt
+        let nw = ui::text_width(notice, 16.0) + 160.0;
+        ui::band_center(out, w / 2.0, h * 0.2, nw, 38.0);
+        ui::ornament(
+            out,
+            w / 2.0 - nw * 0.35,
+            h * 0.2,
+            nw * 0.7,
+            ui::alpha(ui::GOLD, 0.6),
+        );
+        ui::label_at(
+            out,
+            notice.clone(),
+            w / 2.0,
+            h * 0.2 + 20.0,
+            16.0,
+            ui::CREAM,
+            (0.5, 0.5),
+        );
+    }
+    // 상호작용: 화면 가운데 오른쪽에 키 + 할 일
+    if let Some(prompt) = actions.prompt
         && !chat.typing
+        && actions.window == Window::None
     {
-        // 바꾼 키 이름으로 안내한다
-        let b = world
-            .try_resource::<crate::input::Input>()
-            .map(|i| i.bindings.clone())
-            .unwrap_or_default();
-        let interact = b.key(crate::controls::Control::Interact).name();
-        let bag = b.key(crate::controls::Control::Bag).name();
         let text = prompt
-            .replace("F ", &format!("{interact} "))
-            .replace("(I)", &format!("({bag})"))
-            .replace("I 닫기", &format!("{bag} 닫기"));
-        center(text, out);
+            .trim_start_matches("F ")
+            .replace("(I)", &format!("({})", key(Control::Bag)));
+        let (px, py) = (w * 0.6, h * 0.56);
+        ui::band(
+            out,
+            px - 8.0,
+            py - 18.0,
+            ui::text_width(&text, 16.0) + 120.0,
+            36.0,
+            1.0,
+        );
+        let kw = ui::keycap(out, &key(Control::Interact), px, py - 11.0, 14.0);
+        ui::label_at(out, text, px + kw + 12.0, py, 16.0, ui::CREAM, (0.0, 0.5));
     }
 
-    // 아래 가운데: 조작 안내
-    let mut help = Text::new(
-        hint,
-        Anchor::Screen {
-            x: screen.0 / 2.0,
-            y: screen.1 - 14.0,
-        },
-        15.0,
-        [1.0, 1.0, 1.0, 0.9],
-    );
-    help.outline = Some([0.0, 0.0, 0.0, 0.6]);
-    help.pivot = (0.5, 1.0);
-    out.texts.push(help);
+    // 오른쪽 아래: 자주 쓰는 동작 단추
+    if !chat.typing {
+        let (jx, jy) = (w - 62.0, h - 66.0);
+        ui::icon_button(
+            out,
+            Icon::Jump,
+            jx,
+            jy,
+            30.0,
+            Some(&key(Control::Jump)),
+            false,
+        );
+        ui::icon_button(
+            out,
+            Icon::Run,
+            jx - 78.0,
+            jy + 12.0,
+            22.0,
+            Some(&key(Control::Run)),
+            false,
+        );
+        ui::icon_button(
+            out,
+            Icon::Smile,
+            jx - 20.0,
+            jy - 78.0,
+            20.0,
+            Some("1·2·3"),
+            false,
+        );
+        ui::icon_button(
+            out,
+            Icon::Chat,
+            jx - 86.0,
+            jy - 50.0,
+            18.0,
+            Some("Enter"),
+            false,
+        );
+    }
 
     crate::minimap::draw(world, zone, screen, out);
+}
+
+fn weather_icon(name: &str) -> Icon {
+    if name.contains('비') {
+        Icon::Rain
+    } else if name.contains('눈') {
+        Icon::Snow
+    } else if name.contains('흐') || name.contains("구름") {
+        Icon::Cloud
+    } else {
+        Icon::Sun
+    }
 }
 
 /// 내가 회의 자리에 앉아 있으면, 회의 자리에 앉은 사람 수

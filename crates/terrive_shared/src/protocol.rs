@@ -43,7 +43,7 @@ pub const MAX_WHOIS: usize = 16;
 
 const HEADER: usize = 5;
 const SNAPSHOT_HEADER: usize = 4 + 8 + 8 + 4 + 2;
-const ENTITY_STATE_SIZE: usize = 8 + 2 + 12 + 4 + 4 + 4 + 1 + 1 + 1;
+const ENTITY_STATE_SIZE: usize = 8 + 2 + 12 + 4 + 4 + 4 + 12 + 8 + 1 + 1 + 1;
 /// 스냅샷 패킷 하나에 담을 수 있는 엔티티 수
 pub const ENTITIES_PER_SNAPSHOT: usize =
     (MAX_PACKET - HEADER - SNAPSHOT_HEADER) / ENTITY_STATE_SIZE;
@@ -106,6 +106,17 @@ pub enum ClientMsg {
         request: u32,
         slot: u8,
     },
+    /// 가방의 물건을 발밑에 내려놓기 (count개)
+    Drop {
+        request: u32,
+        item: ItemId,
+        count: u32,
+    },
+    /// 바닥에 놓인 물건 줍기
+    Take {
+        request: u32,
+        id: u32,
+    },
     /// 출발 깃발 앞에서 달리기 경주를 시작한다 (달리는 중이면 그만둔다)
     Race {
         request: u32,
@@ -156,7 +167,11 @@ pub struct InputFrame {
     pub dir_x: f32,
     pub dir_z: f32,
     pub run: bool,
+    /// 천천히 걷기
+    pub walk: bool,
     pub jump: bool,
+    /// 점프 키를 누르고 있다 (높이 뛰기)
+    pub jump_held: bool,
     pub action: Action,
 }
 
@@ -167,7 +182,9 @@ impl InputFrame {
             dir_x: input.direction.x,
             dir_z: input.direction.z,
             run: input.run,
+            walk: input.walk,
             jump: input.jump,
+            jump_held: input.jump_held,
             action: input.action,
         }
     }
@@ -181,7 +198,9 @@ impl InputFrame {
         MoveInput {
             direction,
             run: self.run,
+            walk: self.walk,
             jump: self.jump,
+            jump_held: self.jump_held,
             action: self.action,
         }
     }
@@ -261,6 +280,23 @@ pub enum ServerMsg {
         /// (서쪽 팀, 동쪽 팀) 점수
         score: (u16, u16),
     },
+    /// 내 둘레(같은 구역)의 바닥에 놓인 물건 전체 (가까운 것부터 MAX_GROUND개까지)
+    Ground {
+        items: Vec<GroundItem>,
+    },
+}
+
+/// 한 번에 알려 주는 바닥 물건 수
+pub const MAX_GROUND: usize = 48;
+
+/// 바닥에 놓인 물건
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundItem {
+    pub id: u32,
+    pub item: ItemId,
+    pub count: u32,
+    pub position: Vec3,
+    pub yaw: f32,
 }
 
 /// 없는 시각(None)은 이 값으로 보낸다
@@ -285,6 +321,12 @@ pub struct EntityState {
     pub yaw: f32,
     pub vertical_speed: f32,
     pub ground_speed: f32,
+    /// 수평 속도 (x, z): 관성이 있어 예측을 서버 상태에서 다시 시작할 때 필요하다
+    pub velocity: Vec3,
+    /// 미리 눌러 둔 점프의 남은 시간 (초)
+    pub jump_buffer: f32,
+    /// 벽을 타는 중이면 벽 바깥 방향 (x, z), 아니면 0
+    pub climb: Vec3,
     pub on_ground: bool,
     /// 생김새 번호 (클라이언트 팔레트에서 색을 고른다)
     pub look: u8,
@@ -300,6 +342,8 @@ fn write_action(w: &mut Writer, a: Action) {
         Action::Dance => w.u8(3),
         Action::Sit(seat) => w.u8(4).u16(seat),
         Action::Fish => w.u8(5),
+        Action::SitGround => w.u8(6),
+        Action::Lie => w.u8(7),
     };
 }
 
@@ -311,6 +355,8 @@ fn read_action(r: &mut Reader) -> Option<Action> {
         3 => Action::Dance,
         4 => Action::Sit(r.u16()?),
         5 => Action::Fish,
+        6 => Action::SitGround,
+        7 => Action::Lie,
         _ => return None,
     })
 }
@@ -348,9 +394,10 @@ impl ClientMsg {
                 w.u32(frames.first().map_or(0, |f| f.seq))
                     .u8(frames.len() as u8);
                 for f in frames {
-                    w.f32(f.dir_x)
-                        .f32(f.dir_z)
-                        .u8(f.run as u8 | (f.jump as u8) << 1);
+                    w.f32(f.dir_x).f32(f.dir_z).u8(f.run as u8
+                        | (f.jump as u8) << 1
+                        | (f.jump_held as u8) << 2
+                        | (f.walk as u8) << 3);
                     write_action(&mut w, f.action);
                 }
                 w
@@ -406,6 +453,20 @@ impl ClientMsg {
                 w.u32(*request);
                 w
             }
+            ClientMsg::Drop {
+                request,
+                item,
+                count,
+            } => {
+                let mut w = header(15);
+                w.u32(*request).u16(*item).u32(*count);
+                w
+            }
+            ClientMsg::Take { request, id } => {
+                let mut w = header(16);
+                w.u32(*request).u32(*id);
+                w
+            }
             ClientMsg::WhoIs { ids } => {
                 debug_assert!(ids.len() <= MAX_WHOIS);
                 let mut w = header(5);
@@ -438,7 +499,7 @@ impl ClientMsg {
                     let dir_x = r.f32()?;
                     let dir_z = r.f32()?;
                     let flags = r.u8()?;
-                    if flags > 3 {
+                    if flags > 15 {
                         return None;
                     }
                     let action = read_action(&mut r)?;
@@ -447,7 +508,9 @@ impl ClientMsg {
                         dir_x,
                         dir_z,
                         run: flags & 1 != 0,
+                        walk: flags & 8 != 0,
                         jump: flags & 2 != 0,
+                        jump_held: flags & 4 != 0,
                         action,
                     });
                 }
@@ -491,6 +554,15 @@ impl ClientMsg {
             10 => ClientMsg::ListHomes,
             12 => ClientMsg::Reel { request: r.u32()? },
             14 => ClientMsg::Race { request: r.u32()? },
+            15 => ClientMsg::Drop {
+                request: r.u32()?,
+                item: r.u16()?,
+                count: r.u32()?,
+            },
+            16 => ClientMsg::Take {
+                request: r.u32()?,
+                id: r.u32()?,
+            },
             13 => ClientMsg::Tend {
                 request: r.u32()?,
                 slot: r.u8()?,
@@ -540,6 +612,11 @@ impl ServerMsg {
                         .f32(e.yaw)
                         .f32(e.vertical_speed)
                         .f32(e.ground_speed)
+                        .f32(e.velocity.x)
+                        .f32(e.velocity.z)
+                        .f32(e.jump_buffer)
+                        .f32(e.climb.x)
+                        .f32(e.climb.z)
                         .bool(e.on_ground)
                         .u8(e.look)
                         .u8(e.pose.code());
@@ -648,6 +725,19 @@ impl ServerMsg {
                     .u16(score.1);
                 w
             }
+            ServerMsg::Ground { items } => {
+                debug_assert!(items.len() <= MAX_GROUND);
+                let mut w = header(16);
+                w.u8(items.len() as u8);
+                for g in items {
+                    w.u32(g.id)
+                        .u16(g.item)
+                        .u32(g.count)
+                        .vec3(g.position)
+                        .f32(g.yaw);
+                }
+                w
+            }
         };
         w.into_bytes()
     }
@@ -682,6 +772,9 @@ impl ServerMsg {
                         yaw: r.f32()?,
                         vertical_speed: r.f32()?,
                         ground_speed: r.f32()?,
+                        velocity: Vec3::new(r.f32()?, 0.0, r.f32()?),
+                        jump_buffer: r.f32()?,
+                        climb: Vec3::new(r.f32()?, 0.0, r.f32()?),
                         on_ground: r.bool()?,
                         look: r.u8()?,
                         pose: Pose::from_code(r.u8()?)?,
@@ -816,6 +909,23 @@ impl ServerMsg {
                 velocity: r.vec3()?,
                 score: (r.u16()?, r.u16()?),
             },
+            16 => {
+                let count = r.u8()? as usize;
+                if count > MAX_GROUND {
+                    return None;
+                }
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    items.push(GroundItem {
+                        id: r.u32()?,
+                        item: r.u16()?,
+                        count: r.u32()?,
+                        position: r.vec3()?,
+                        yaw: r.f32()?,
+                    });
+                }
+                ServerMsg::Ground { items }
+            }
             _ => return None,
         };
         r.is_empty().then_some(msg)
@@ -862,6 +972,9 @@ mod tests {
             yaw: 1.25,
             vertical_speed: -3.0,
             ground_speed: 5.0,
+            velocity: Vec3::new(3.0, 0.0, -4.0),
+            jump_buffer: 0.05,
+            climb: Vec3::new(0.0, 0.0, -1.0),
             on_ground: false,
             look: 3,
             pose: Pose::Sit,
@@ -883,7 +996,9 @@ mod tests {
                         dir_x: 0.6,
                         dir_z: -0.8,
                         run: true,
+                        walk: false,
                         jump: false,
+                        jump_held: true,
                         action: Action::Sit(513),
                     },
                     InputFrame {
@@ -891,8 +1006,10 @@ mod tests {
                         dir_x: 0.0,
                         dir_z: 1.0,
                         run: false,
+                        walk: true,
                         jump: true,
-                        action: Action::Dance,
+                        jump_held: false,
+                        action: Action::Lie,
                     },
                 ],
             },
@@ -929,6 +1046,12 @@ mod tests {
                 slot: 2,
             },
             ClientMsg::Race { request: 17 },
+            ClientMsg::Drop {
+                request: 18,
+                item: 4,
+                count: 3,
+            },
+            ClientMsg::Take { request: 19, id: 7 },
             ClientMsg::PickUp {
                 request: 14,
                 piece: 3,
@@ -1016,6 +1139,15 @@ mod tests {
                 velocity: Vec3::new(3.0, 0.0, 0.5),
                 score: (2, 5),
             },
+            ServerMsg::Ground {
+                items: vec![GroundItem {
+                    id: 3,
+                    item: 1,
+                    count: 2,
+                    position: Vec3::new(4.0, 0.0, -1.5),
+                    yaw: 0.5,
+                }],
+            },
             ServerMsg::Decor {
                 zone: 1042,
                 owner: "민트".into(),
@@ -1068,7 +1200,9 @@ mod tests {
                 dir_x: 100.0,
                 dir_z: 0.0,
                 run: false,
+                walk: false,
                 jump: false,
+                jump_held: true,
                 action: Action::Sit(1),
             })
             .collect();

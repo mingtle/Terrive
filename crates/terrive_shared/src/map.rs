@@ -73,6 +73,14 @@ impl Rect {
         x >= self.min_x && x <= self.max_x && z >= self.min_z && z <= self.max_z
     }
 
+    /// 가장 가까운 안쪽 점
+    pub fn clamp(&self, x: f32, z: f32) -> (f32, f32) {
+        (
+            x.clamp(self.min_x, self.max_x),
+            z.clamp(self.min_z, self.max_z),
+        )
+    }
+
     pub fn grow(&self, m: f32) -> Self {
         Self::new(
             self.min_x - m,
@@ -96,6 +104,61 @@ impl Rect {
 
     pub fn depth(&self) -> f32 {
         self.max_z - self.min_z
+    }
+}
+
+/// 윗면 모양: 평평하거나, 용마루가 동서로 난 박공지붕
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Roof {
+    Flat(f32),
+    /// 처마 높이, 용마루까지 더 오르는 높이, 용마루의 z
+    Gable {
+        eave: f32,
+        rise: f32,
+        ridge_z: f32,
+    },
+}
+
+/// 높이가 있는 장애물: 위에 설 수 있고, 뛰어넘거나 (벽이면) 기어오를 수 있다
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Solid {
+    pub rect: Rect,
+    pub roof: Roof,
+    /// 벽을 타고 오를 수 있다 (건물·가판대)
+    pub climbable: bool,
+}
+
+impl Solid {
+    pub fn flat(rect: Rect, top: f32, climbable: bool) -> Self {
+        Self {
+            rect,
+            roof: Roof::Flat(top),
+            climbable,
+        }
+    }
+
+    /// (x, z) 위 윗면 높이 (사각형 밖이면 가장 가까운 가장자리의 높이)
+    pub fn top_at(&self, _x: f32, z: f32) -> f32 {
+        match self.roof {
+            Roof::Flat(top) => top,
+            Roof::Gable {
+                eave,
+                rise,
+                ridge_z,
+            } => {
+                let z = z.clamp(self.rect.min_z, self.rect.max_z);
+                let half = (self.rect.depth() / 2.0).max(0.01);
+                eave + rise * (1.0 - ((z - ridge_z).abs() / half).min(1.0))
+            }
+        }
+    }
+
+    /// 가장 높은 곳
+    pub fn peak(&self) -> f32 {
+        match self.roof {
+            Roof::Flat(top) => top,
+            Roof::Gable { eave, rise, .. } => eave + rise,
+        }
     }
 }
 
@@ -124,12 +187,125 @@ pub struct ZoneDef {
     pub half_z: f32,
     /// 원기둥 장애물 (중심, 반지름)
     pub circles: Vec<(Vec3, f32)>,
-    /// 상자 장애물
+    /// 상자 장애물 (높이 끝없음: 넘거나 오를 수 없다)
     pub boxes: Vec<Rect>,
+    /// 높이가 있는 장애물 (건물·울타리·차·벤치...)
+    pub solids: Vec<Solid>,
     pub doors: Vec<Door>,
+    /// 장애물을 자리로 찾는 격자 (index()로 만든다. 장애물이 바뀌면 다시 만들어야 쓰인다)
+    pub grid: ObstacleGrid,
+}
+
+/// 가까운 장애물만 골라 보는 격자: 칸마다 걸친 장애물 번호.
+/// 이동 한 틱에 도시 전체(수천 개) 대신 몸 둘레 몇 칸만 본다.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ObstacleGrid {
+    cell: f32,
+    half: f32,
+    n: i32,
+    cells: Vec<Vec<u32>>,
+    /// 만들 때의 (원, 상자, 높이 있는 것) 수: 다르면 낡은 격자라 쓰지 않는다
+    built_for: (usize, usize, usize),
+}
+
+/// 번호의 위 2비트가 종류
+const KIND_SHIFT: u32 = 30;
+const KIND_CIRCLE: u32 = 0;
+const KIND_BOX: u32 = 1;
+const KIND_SOLID: u32 = 2;
+const GRID_CELL: f32 = 8.0;
+
+/// 몸 둘레의 장애물 (index가 없거나 낡았으면 전부)
+#[derive(Debug, Clone, Default)]
+pub struct Nearby {
+    pub circles: Vec<(Vec3, f32)>,
+    pub boxes: Vec<Rect>,
+    pub solids: Vec<Solid>,
+    picks: Vec<u32>,
+}
+
+impl ObstacleGrid {
+    fn cell_range(&self, r: &Rect) -> (i32, i32, i32, i32) {
+        let to = |v: f32| (((v + self.half) / self.cell).floor() as i32).clamp(0, self.n - 1);
+        (to(r.min_x), to(r.min_z), to(r.max_x), to(r.max_z))
+    }
 }
 
 impl ZoneDef {
+    /// 장애물 격자를 만든다 (장애물을 다 넣은 뒤에)
+    pub fn index(&mut self) {
+        let half = self.half_x.max(self.half_z) + GRID_CELL;
+        let n = ((half * 2.0 / GRID_CELL).ceil() as i32).max(1);
+        let mut grid = ObstacleGrid {
+            cell: GRID_CELL,
+            half,
+            n,
+            cells: vec![Vec::new(); (n * n) as usize],
+            built_for: (self.circles.len(), self.boxes.len(), self.solids.len()),
+        };
+        let mut put = |r: Rect, id: u32| {
+            let (x0, z0, x1, z1) = grid.cell_range(&r);
+            for j in z0..=z1 {
+                for i in x0..=x1 {
+                    grid.cells[(j * n + i) as usize].push(id);
+                }
+            }
+        };
+        for (k, (c, r)) in self.circles.iter().enumerate() {
+            put(
+                Rect::centered(c.x, c.z, r * 2.0, r * 2.0),
+                k as u32 | KIND_CIRCLE << KIND_SHIFT,
+            );
+        }
+        for (k, b) in self.boxes.iter().enumerate() {
+            put(*b, k as u32 | KIND_BOX << KIND_SHIFT);
+        }
+        for (k, s) in self.solids.iter().enumerate() {
+            put(s.rect, k as u32 | KIND_SOLID << KIND_SHIFT);
+        }
+        self.grid = grid;
+    }
+
+    /// (x, z)에서 reach 안에 걸칠 수 있는 장애물을 out에 담는다
+    pub fn nearby(&self, p: Vec3, reach: f32, out: &mut Nearby) {
+        out.circles.clear();
+        out.boxes.clear();
+        out.solids.clear();
+        let g = &self.grid;
+        if g.cells.is_empty()
+            || g.built_for != (self.circles.len(), self.boxes.len(), self.solids.len())
+        {
+            out.circles.extend_from_slice(&self.circles);
+            out.boxes.extend_from_slice(&self.boxes);
+            out.solids.extend_from_slice(&self.solids);
+            return;
+        }
+        out.picks.clear();
+        let (x0, z0, x1, z1) = g.cell_range(&Rect::centered(p.x, p.z, reach * 2.0, reach * 2.0));
+        for j in z0..=z1 {
+            for i in x0..=x1 {
+                out.picks
+                    .extend_from_slice(&g.cells[(j * g.n + i) as usize]);
+            }
+        }
+        // 여러 칸에 걸친 것은 한 번만 (순서도 늘 같게: 서버·클라이언트 결과가 같아야 한다)
+        out.picks.sort_unstable();
+        out.picks.dedup();
+        for &id in &out.picks {
+            let k = (id & ((1 << KIND_SHIFT) - 1)) as usize;
+            match id >> KIND_SHIFT {
+                KIND_CIRCLE => out.circles.push(self.circles[k]),
+                KIND_BOX => out.boxes.push(self.boxes[k]),
+                _ => out.solids.push(self.solids[k]),
+            }
+        }
+    }
+
+    /// 땅에서 지나갈 수 없는 모든 사각형 (상자 + 높이 있는 장애물)
+    pub fn blockers(&self) -> impl Iterator<Item = &Rect> {
+        self.boxes.iter().chain(self.solids.iter().map(|s| &s.rect))
+    }
+
     pub fn empty(id: ZoneId, kind: ZoneKind, half_x: f32, half_z: f32) -> Self {
         Self {
             id,
@@ -139,7 +315,9 @@ impl ZoneDef {
             half_z,
             circles: Vec::new(),
             boxes: Vec::new(),
+            solids: Vec::new(),
             doors: Vec::new(),
+            grid: ObstacleGrid::default(),
         }
     }
 }
@@ -179,6 +357,10 @@ pub struct Fence {
 
 /// 울타리 충돌 두께
 pub const FENCE_THICKNESS: f32 = 0.25;
+/// 울타리 높이 (뛰어넘을 수 있다)
+pub const FENCE_HEIGHT: f32 = 0.95;
+/// 가판대 지붕 높이
+pub const STALL_HEIGHT: f32 = 2.5;
 /// 뒷마당 깊이 (집 뒷벽에서)
 pub const YARD_DEPTH: f32 = 3.5;
 
@@ -199,6 +381,24 @@ impl Fence {
 }
 
 impl Building {
+    /// 몸이 부딪히고 올라설 수 있는 덩어리: 회사·빌딩은 평평한 옥상(난간 띠 위), 집·가게는 박공지붕
+    pub fn solid(&self) -> Solid {
+        let f = self.footprint;
+        let roof = match self.kind {
+            BuildingKind::Office | BuildingKind::Tower => Roof::Flat(self.height + 0.4),
+            BuildingKind::House | BuildingKind::Shop => Roof::Gable {
+                eave: self.height,
+                rise: (f.depth() * 0.36).clamp(2.0, 3.0),
+                ridge_z: f.center().z,
+            },
+        };
+        Solid {
+            rect: f,
+            roof,
+            climbable: true,
+        }
+    }
+
     /// 뒷마당 땅 (집만)
     pub fn yard(&self) -> Option<Rect> {
         if self.kind != BuildingKind::House {
@@ -725,12 +925,18 @@ impl WorldMap {
             .iter()
             .filter_map(|p| Some((p.position, p.collider_radius()?)))
             .collect();
-        outdoor.boxes = buildings.iter().map(|b| b.footprint).collect();
+        outdoor.solids = buildings.iter().map(|b| b.solid()).collect();
         let fences: Vec<Fence> = buildings.iter().flat_map(|b| b.yard_fences()).collect();
-        outdoor.boxes.extend(fences.iter().map(|f| f.collider()));
-        outdoor
-            .boxes
-            .extend(city.street_items.iter().map(|i| i.collider()));
+        outdoor.solids.extend(
+            fences
+                .iter()
+                .map(|f| Solid::flat(f.collider(), FENCE_HEIGHT, false)),
+        );
+        outdoor.solids.extend(
+            city.street_items
+                .iter()
+                .map(|i| Solid::flat(i.collider(), i.height(), false)),
+        );
         // 연못과 매점 가판대에는 들어갈 수 없다
         outdoor.circles.push((pond, crate::play::POND_RADIUS));
         outdoor
@@ -744,12 +950,13 @@ impl WorldMap {
             WORLD_HALF,
             WORLD_HALF,
         ));
-        outdoor
-            .boxes
-            .push(Rect::centered(FISHING_STALL.x, FISHING_STALL.z, 2.0, 1.2));
-        outdoor
-            .boxes
-            .push(Rect::centered(SEED_STALL.x, SEED_STALL.z, 2.0, 1.2));
+        for stall in [FISHING_STALL, SEED_STALL] {
+            outdoor.solids.push(Solid::flat(
+                Rect::centered(stall.x, stall.z, 2.0, 1.2),
+                STALL_HEIGHT,
+                true,
+            ));
+        }
 
         let (mut office, furniture) = office_interior();
         office.name = "회사";
@@ -801,6 +1008,9 @@ impl WorldMap {
         // 서쪽 벽의 화분 (텃밭)
         home.boxes
             .extend((0..crate::garden::PLOTS).map(crate::garden::planter_box));
+        for z in [&mut outdoor, &mut office, &mut home] {
+            z.index();
+        }
         Self {
             zones: vec![outdoor, office, home],
             fences,
@@ -932,8 +1142,7 @@ mod tests {
             let zone = map.zone(shop.zone).unwrap();
             assert!(
                 !zone
-                    .boxes
-                    .iter()
+                    .blockers()
                     .any(|b| b.grow(0.3).contains(shop.position.x, shop.position.z)),
                 "{} 앞이 막혀 있음",
                 shop.name
@@ -973,7 +1182,7 @@ mod tests {
                 "길가가 아님: {p:?}"
             );
             assert!(
-                !zone.boxes.iter().any(|b| b.grow(1.0).contains(p.x, p.z)),
+                !zone.blockers().any(|b| b.grow(1.0).contains(p.x, p.z)),
                 "{p:?}"
             );
             for d in &zone.doors {
@@ -1006,7 +1215,7 @@ mod tests {
     fn spawn_plaza_is_walkable() {
         let map = WorldMap::build();
         let outdoor = map.zone(OUTDOOR).unwrap();
-        for b in &outdoor.boxes {
+        for b in outdoor.blockers() {
             assert!(!b.grow(1.0).contains(0.0, 0.0));
         }
     }
@@ -1045,7 +1254,7 @@ mod tests {
             }
         }
         for e in &map.house_entrances {
-            assert!(!zone.boxes.iter().any(|b| b.contains(e.x, e.z)));
+            assert!(!zone.blockers().any(|b| b.contains(e.x, e.z)));
         }
     }
 

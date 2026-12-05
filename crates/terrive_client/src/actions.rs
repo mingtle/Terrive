@@ -1,6 +1,8 @@
 //! 내 캐릭터의 동작과 상호작용.
 //! - 감정 표현(1 손 흔들기, 2 박수, 3 춤), 앉기(F): 입력(MoveInput)에 실려 예측·서버 판정을 거친다.
-//! - 가게(F로 열기)와 가방(I): 창이 열려 있으면 숫자 키로 사거나 쓴다. 서버에 요청으로 보낸다.
+//! - 가게(F로 열기)와 가방(I): 창이 열려 있으면 숫자 키나 마우스로 사거나 쓴다. 서버에 요청으로 보낸다.
+//!   창(windows.rs)에서 고른 일도 여기서 서버 요청으로 바꾼다.
+//! - 바닥에 놓인 물건(F): 가까이 가서 줍는다.
 //!
 //! - 집(F): 주택 문 앞에서 내 집·이웃집 목록을 열고, 집 안 문 앞에서 나간다.
 //!   내 집에서는 가까운 가구를 F로 가방에 집어넣는다 (가구는 가방에서 쓰면 놓인다).
@@ -23,6 +25,7 @@ use crate::components::{LocalPlayer, Remote};
 use crate::home::{HomeView, is_my_home};
 use crate::input::Input;
 use crate::net::{NetClient, WalletView};
+use crate::windows::{Command, Kind as WinKind, Windows};
 
 const DIGITS: [Key; 9] = [
     Key::Digit1,
@@ -43,7 +46,6 @@ pub enum Window {
     None,
     /// 지도의 가게 번호
     Shop(u16),
-    Bag,
     /// 주택 문 앞: 1 내 집, 2~ 집에 있는 이웃
     Homes,
 }
@@ -52,6 +54,8 @@ pub enum Window {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Nearby {
     Shop(u16),
+    /// 바닥 물건 (id)
+    Ground(u32),
     HouseDoor,
     HomeExit,
     Decor(u32),
@@ -162,8 +166,13 @@ pub fn player_actions(world: &mut World, dt: f32) {
     } else {
         None
     };
+    let ground_here = world
+        .try_resource::<crate::ground::GroundView>()
+        .and_then(|g| g.nearest(zone, position));
     let nearby = if let Some(s) = shop_here {
         Nearby::Shop(s)
+    } else if let Some((id, _, _)) = ground_here {
+        Nearby::Ground(id)
     } else if map.nearest_house_entrance(zone, position).is_some() {
         Nearby::HouseDoor
     } else if map.near_home_exit(zone, position) {
@@ -181,7 +190,7 @@ pub fn player_actions(world: &mut World, dt: f32) {
     } else {
         Nearby::None
     };
-    let (moving, digit, keys) = {
+    let (moving, digit, keys, toggles) = {
         let input = world.resource::<Input>();
         use crate::controls::Control;
         let moving = [
@@ -194,13 +203,33 @@ pub fn player_actions(world: &mut World, dt: f32) {
         .iter()
         .any(|c| input.control_held(*c));
         let digit = DIGITS.iter().position(|k| input.pressed(*k));
-        let keys = [Control::Interact, Control::Bag].map(|c| input.control_pressed(c));
-        (moving, digit, keys)
+        let keys = [Control::Interact, Control::SitDown, Control::LieDown]
+            .map(|c| input.control_pressed(c));
+        let toggles = [
+            (Control::Bag, WinKind::Bag),
+            (Control::Profile, WinKind::Profile),
+            (Control::People, WinKind::People),
+            (Control::Journal, WinKind::Journal),
+        ]
+        .map(|(c, k)| (input.control_pressed(c), k));
+        (moving, digit, keys, toggles)
     };
-    let [interact, bag] = keys;
+    let [interact, sit_down, lie_down] = keys;
 
     // 창에서 고른 것 → 서버 요청
-    let mut request: Option<Box<dyn FnOnce(u32) -> ClientMsg>> = None;
+    let mut requests: Vec<Box<dyn FnOnce(u32) -> ClientMsg>> = Vec::new();
+    let mut commands = Vec::new();
+    if let Some(wins) = world.try_resource_mut::<Windows>() {
+        for (pressed, k) in toggles {
+            if pressed {
+                wins.toggle(k);
+            }
+        }
+        commands = std::mem::take(&mut wins.commands);
+    }
+    let bag_open = world
+        .try_resource::<Windows>()
+        .is_some_and(|w| w.is_open(WinKind::Bag));
 
     let state = world.resource_mut::<ActionState>();
     state.elapsed += dt;
@@ -212,14 +241,18 @@ pub fn player_actions(world: &mut World, dt: f32) {
     }
     if moving {
         state.set(Action::None);
-        state.window = Window::None;
-    }
-    if bag {
-        state.window = if state.window == Window::Bag {
-            Window::None
-        } else {
-            Window::Bag
-        };
+    } else {
+        // 그 자리에 앉기·엎드리기: 같은 키를 다시 누르면 일어선다
+        for (pressed, action) in [(sit_down, Action::SitGround), (lie_down, Action::Lie)] {
+            if pressed {
+                let next = if state.current == action {
+                    Action::None
+                } else {
+                    action
+                };
+                state.set(next);
+            }
+        }
     }
     let has_rod = world
         .resource::<WalletView>()
@@ -237,7 +270,7 @@ pub fn player_actions(world: &mut World, dt: f32) {
             state.set(Action::None);
         } else if state.current == Action::Fish {
             // 드리운 낚싯대를 당긴다 (서버가 물었는지 판정)
-            request = Some(Box::new(|request| ClientMsg::Reel { request }));
+            requests.push(Box::new(|request| ClientMsg::Reel { request }));
         } else {
             match nearby {
                 Nearby::Shop(shop) => state.window = Window::Shop(shop),
@@ -246,17 +279,17 @@ pub fn player_actions(world: &mut World, dt: f32) {
                     list_homes = true;
                 }
                 Nearby::HomeExit => {
-                    request = Some(Box::new(|request| ClientMsg::LeaveHome { request }));
+                    requests.push(Box::new(|request| ClientMsg::LeaveHome { request }));
                 }
                 Nearby::Plot(_, terrive_shared::garden::Stage::Empty) => {
                     state.notify("빈 화분이에요. 가방(I)에서 씨앗을 쓰면 심어요");
                 }
                 Nearby::Plot(slot, _) => {
                     let slot = slot as u8;
-                    request = Some(Box::new(move |request| ClientMsg::Tend { request, slot }));
+                    requests.push(Box::new(move |request| ClientMsg::Tend { request, slot }));
                 }
                 Nearby::Decor(piece) => {
-                    request = Some(Box::new(move |request| ClientMsg::PickUp {
+                    requests.push(Box::new(move |request| ClientMsg::PickUp {
                         request,
                         piece,
                     }));
@@ -268,7 +301,10 @@ pub fn player_actions(world: &mut World, dt: f32) {
                 }
                 Nearby::Pond => state.notify("낚싯대가 있어야 해요 (연못가 낚시터 매점)"),
                 Nearby::RaceStart => {
-                    request = Some(Box::new(|request| ClientMsg::Race { request }));
+                    requests.push(Box::new(|request| ClientMsg::Race { request }));
+                }
+                Nearby::Ground(id) => {
+                    requests.push(Box::new(move |request| ClientMsg::Take { request, id }));
                 }
                 Nearby::None => state.notify("가까이에 쓸 수 있는 것이 없어요"),
             }
@@ -291,40 +327,15 @@ pub fn player_actions(world: &mut World, dt: f32) {
         }
     }
 
+    // 숫자 키: 가게·집 창이 열려 있으면 그 줄, 가방이 열려 있으면 그 칸, 아니면 감정 표현
+    let mut chosen: Vec<(Window, usize)> = Vec::new();
     match (window, digit) {
-        (Window::Shop(shop), Some(n)) => {
-            if let Some((item, _, _)) = map.shop(shop).and_then(|s| s.row(n)) {
-                request = Some(Box::new(move |request| ClientMsg::Buy {
-                    request,
-                    shop,
-                    item,
-                }));
-            }
-        }
-        (Window::Bag, Some(n)) => {
-            let item = world.resource::<WalletView>().items.get(n).map(|(i, _)| *i);
-            if let Some(item) = item {
-                request = Some(Box::new(move |request| ClientMsg::UseItem {
+        (Window::Shop(_) | Window::Homes, Some(n)) => chosen.push((window, n)),
+        (Window::None, Some(n)) if bag_open => {
+            if let Some(item) = world.resource::<Windows>().slot_item(n) {
+                requests.push(Box::new(move |request| ClientMsg::UseItem {
                     request,
                     item,
-                }));
-            }
-        }
-        (Window::Homes, Some(n)) => {
-            let host = if n == 0 {
-                Some(None)
-            } else {
-                world
-                    .resource::<HomeView>()
-                    .neighbors
-                    .get(n - 1)
-                    .map(|(id, _)| Some(*id))
-            };
-            if let Some(host) = host {
-                world.resource_mut::<ActionState>().window = Window::None;
-                request = Some(Box::new(move |request| ClientMsg::EnterHome {
-                    request,
-                    host,
                 }));
             }
         }
@@ -338,17 +349,93 @@ pub fn player_actions(world: &mut World, dt: f32) {
         }
         _ => {}
     }
+    // 창에서 마우스로 고른 일
+    for command in commands {
+        match command {
+            Command::Use(item) => requests.push(Box::new(move |request| ClientMsg::UseItem {
+                request,
+                item,
+            })),
+            Command::Drop { item, one } => {
+                let have = world
+                    .resource::<WalletView>()
+                    .items
+                    .iter()
+                    .find(|(i, _)| *i == item)
+                    .map_or(0, |(_, n)| *n);
+                let count = if one { have.min(1) } else { have };
+                if count > 0 {
+                    requests.push(Box::new(move |request| ClientMsg::Drop {
+                        request,
+                        item,
+                        count,
+                    }));
+                }
+            }
+            Command::Choose(WinKind::Shop | WinKind::Homes, n) => chosen.push((window, n)),
+            Command::Choose(..) => {}
+            Command::Close(WinKind::Shop | WinKind::Homes) => {
+                world.resource_mut::<ActionState>().window = Window::None;
+            }
+            Command::Close(_) => {}
+        }
+    }
+    for (window, n) in chosen {
+        match window {
+            Window::Shop(shop) => {
+                if let Some((item, _, _)) = map.shop(shop).and_then(|s| s.row(n)) {
+                    requests.push(Box::new(move |request| ClientMsg::Buy {
+                        request,
+                        shop,
+                        item,
+                    }));
+                }
+            }
+            Window::Homes => {
+                let host = if n == 0 {
+                    Some(None)
+                } else {
+                    world
+                        .resource::<HomeView>()
+                        .neighbors
+                        .get(n - 1)
+                        .map(|(id, _)| Some(*id))
+                };
+                if let Some(host) = host {
+                    world.resource_mut::<ActionState>().window = Window::None;
+                    requests.push(Box::new(move |request| ClientMsg::EnterHome {
+                        request,
+                        host,
+                    }));
+                }
+            }
+            Window::None => {}
+        }
+    }
 
-    if let Some(make) = request {
+    if !requests.is_empty() {
         match world
             .try_resource_mut::<NetClient>()
             .filter(|n| n.connected())
         {
-            Some(net) => net.request(make),
+            Some(net) => {
+                for make in requests {
+                    net.request(make);
+                }
+            }
             None => world
                 .resource_mut::<ActionState>()
                 .notify("서버에 접속해 있을 때만 할 수 있어요"),
         }
+    }
+    let ctx = world.resource::<ActionState>().window;
+    if let Some(wins) = world.try_resource_mut::<Windows>() {
+        wins.sync_context(ctx);
+    }
+    if let Some(items) = world.try_resource::<WalletView>().map(|w| w.items.clone())
+        && let Some(wins) = world.try_resource_mut::<Windows>()
+    {
+        wins.sync_slots(&items);
     }
 
     let state = world.resource_mut::<ActionState>();
@@ -360,19 +447,18 @@ pub fn player_actions(world: &mut World, dt: f32) {
         state.set(Action::None);
     }
     state.prompt = match (state.window, state.current, nearby) {
-        (Window::Shop(_), ..) => Some("숫자 키로 사고팔기 · F 닫기"),
+        (Window::Shop(_), ..) => Some("누르거나 숫자 키로 사고팔기 · F 닫기"),
         (_, Action::Fish, _) => Some(match fish_state {
             FishState::Bite => "F 당기기!",
             _ => "찌를 보며 기다리는 중 · 움직이면 그만",
         }),
-        (Window::Bag, ..) => Some(if my_home {
-            "숫자 키로 쓰기 (가구는 앞에 놓기, 씨앗은 화분에 심기) · I 닫기"
-        } else {
-            "숫자 키로 쓰기 · I 닫기"
-        }),
         (Window::Homes, ..) => Some("숫자 키로 고르기 · F 닫기"),
         (_, Action::Sit(_), _) => Some("F 일어서기"),
+        (_, Action::SitGround | Action::Lie, _) => {
+            Some("같은 키를 다시 누르거나 움직이면 일어서기")
+        }
         (_, _, Nearby::Shop(_)) => Some("F 가게"),
+        (_, _, Nearby::Ground(_)) => Some("F 줍기"),
         (_, _, Nearby::HouseDoor) => Some("F 집"),
         (_, _, Nearby::HomeExit) => Some("F 나가기"),
         (_, _, Nearby::Decor(_)) => Some("F 가방에 넣기"),

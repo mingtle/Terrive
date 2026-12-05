@@ -29,6 +29,8 @@ pub(crate) struct GlyphCache {
     font: FontRef<'static>,
     pub pixels: Vec<u8>,
     pub dirty: bool,
+    /// 바뀐 줄 범위 [처음, 끝) (이 줄들만 다시 올린다)
+    pub dirty_rows: (u32, u32),
     /// (글자, 크기 px)마다 따로 그려 둔다: 줄여 쓰면 흐려지므로 쓰는 크기 그대로 그린다
     glyphs: HashMap<(char, u16), Option<Glyph>>,
     cursor_x: u32,
@@ -41,10 +43,13 @@ impl GlyphCache {
         let mut font = FontRef::try_from_slice(font_data).map_err(|e| e.to_string())?;
         // 가변 글꼴이 아니면 아무 일도 하지 않는다
         font.set_variation(b"wght", WEIGHT);
+        let mut pixels = vec![0; (ATLAS_SIZE * ATLAS_SIZE) as usize];
+        crate::icons::bake(&mut pixels);
         Ok(Self {
             font,
-            pixels: vec![0; (ATLAS_SIZE * ATLAS_SIZE) as usize],
+            pixels,
             dirty: true,
+            dirty_rows: (0, ATLAS_SIZE),
             glyphs: HashMap::new(),
             cursor_x: PAD,
             cursor_y: PAD,
@@ -100,8 +105,11 @@ impl GlyphCache {
             self.cursor_y += self.row_height + PAD;
             self.row_height = 0;
         }
-        if self.cursor_y + h + PAD > ATLAS_SIZE {
-            self.pixels.fill(0);
+        // 아래쪽은 그림표 칸
+        let limit = ATLAS_SIZE - crate::icons::ROWS * crate::icons::CELL;
+        if self.cursor_y + h + PAD > limit {
+            self.pixels[..(limit * ATLAS_SIZE) as usize].fill(0);
+            self.dirty_rows = (0, limit);
             self.glyphs.clear();
             self.cursor_x = PAD;
             self.cursor_y = PAD;
@@ -116,6 +124,11 @@ impl GlyphCache {
         });
         self.cursor_x += w + PAD;
         self.row_height = self.row_height.max(h);
+        if !self.dirty {
+            self.dirty_rows = (y0, y0 + h);
+        } else {
+            self.dirty_rows = (self.dirty_rows.0.min(y0), self.dirty_rows.1.max(y0 + h));
+        }
         self.dirty = true;
         let s = ATLAS_SIZE as f32;
         Some(Glyph {

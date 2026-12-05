@@ -10,7 +10,7 @@ use std::path::Path;
 use terrive_core::WorldClock;
 use terrive_core::ecs::World;
 use terrive_math::Vec3;
-use terrive_render::{Draw, Overlay, Renderer, Scene};
+use terrive_render::{DrawList, Overlay, Renderer, Scene};
 use terrive_shared::components::{InZone, Motion, Pose, Transform};
 use terrive_shared::home::DecorPiece;
 use terrive_shared::items;
@@ -56,7 +56,7 @@ const SAMPLE_DECOR: [(u16, f32, f32, f32); 8] = [
     (items::CHAIR, 1.25, 1.0, -PI / 2.0),
 ];
 
-const SHOTS: [Shot; 30] = [
+const SHOTS: [Shot; 39] = [
     Shot {
         name: "1_morning_town",
         zone: OUTDOOR,
@@ -257,6 +257,37 @@ const SHOTS: [Shot; 30] = [
         distance: 3.2,
         weather: None,
     },
+    // 놀 때 보이는 화면: 기본 카메라(등 뒤 5.5m, 낮게)로 마을과 주택가 길
+    Shot {
+        name: "33_play_village",
+        zone: OUTDOOR,
+        hour: 14.0,
+        focus: (0.0, 0.0),
+        yaw: 0.2,
+        pitch: 0.22,
+        distance: 5.5,
+        weather: None,
+    },
+    Shot {
+        name: "34_play_street",
+        zone: OUTDOOR,
+        hour: 11.0,
+        focus: (167.5, 120.0),
+        yaw: 0.0,
+        pitch: 0.22,
+        distance: 5.5,
+        weather: None,
+    },
+    Shot {
+        name: "32_my_character",
+        zone: OUTDOOR,
+        hour: 15.0,
+        focus: (0.0, 0.0),
+        yaw: 0.2 + PI,
+        pitch: 0.06,
+        distance: 2.2,
+        weather: None,
+    },
     Shot {
         name: "18_home_day",
         zone: SAMPLE_HOME,
@@ -335,6 +366,69 @@ const SHOTS: [Shot; 30] = [
         yaw: PI,
         pitch: 0.18,
         distance: 22.0,
+        weather: None,
+    },
+    // 물가 가까이: 파도·물거품·젖은 모래, 호숫가 모래와 갈대
+    Shot {
+        name: "40_shore",
+        zone: OUTDOOR,
+        hour: 11.0,
+        focus: (10.0, 430.0),
+        yaw: PI - 0.6,
+        pitch: 0.32,
+        distance: 13.0,
+        weather: None,
+    },
+    Shot {
+        name: "41_lake_shore",
+        zone: OUTDOOR,
+        hour: 11.0,
+        focus: (-306.0, 0.0),
+        yaw: 1.57 + 0.4,
+        pitch: 0.38,
+        distance: 11.0,
+        weather: None,
+    },
+    // 간판 (건물 벽의 판에 쓴 이름)과 일시정지 메뉴
+    Shot {
+        name: "42_signs",
+        zone: OUTDOOR,
+        hour: 15.0,
+        focus: (0.0, -6.0),
+        yaw: 0.15,
+        pitch: 0.12,
+        distance: 9.0,
+        weather: None,
+    },
+    Shot {
+        name: "43_menu",
+        zone: OUTDOOR,
+        hour: 13.0,
+        focus: (0.0, 0.0),
+        yaw: -0.6,
+        pitch: 0.42,
+        distance: 13.0,
+        weather: None,
+    },
+    // 창: 가방(칸, 물건을 끌어 바닥에 놓는 중)·수첩, 바닥에 놓인 물건 / 내 정보·사람들·가게
+    Shot {
+        name: "44_bag",
+        zone: OUTDOOR,
+        hour: 13.0,
+        focus: (0.0, 0.0),
+        yaw: -0.6,
+        pitch: 0.42,
+        distance: 11.0,
+        weather: None,
+    },
+    Shot {
+        name: "45_windows",
+        zone: OUTDOOR,
+        hour: 16.0,
+        focus: (0.0, 0.0),
+        yaw: 0.9,
+        pitch: 0.36,
+        distance: 13.0,
         weather: None,
     },
     Shot {
@@ -481,7 +575,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             WalkAnim {
                 phase: if walking { 1.1 + i as f32 } else { 0.0 },
                 clock: 0.4 + i as f32 * 0.37,
-                blend: None,
+                ..Default::default()
             },
             CharacterLook::from_index(look),
             InZone(zone),
@@ -532,9 +626,26 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     };
     let wallet = WalletView {
         coins: 850,
-        items: vec![(terrive_shared::items::COFFEE, 2)],
+        items: vec![
+            (items::COFFEE, 2),
+            (items::COOKIE, 5),
+            (items::FLOWERS, 1),
+            (items::FISHING_ROD, 1),
+            (items::CARP, 2),
+            (items::GOLDEN_CARP, 1),
+            (items::TOMATO_SEED, 3),
+            (items::STRAWBERRY, 4),
+            (items::CHAIR, 1),
+            (items::LAMP, 1),
+            (items::SUNFLOWER, 1),
+        ],
         known: true,
     };
+    world.insert_resource(WalletView {
+        coins: wallet.coins,
+        items: wallet.items.clone(),
+        known: true,
+    });
     world.insert(people[0], LocalPlayer);
     for (i, text) in SAYINGS {
         world.insert(
@@ -582,7 +693,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         ],
     };
 
-    let mut draws: Vec<Draw> = Vec::new();
+    let mut draws = DrawList::default();
     let mut overlay = Overlay::default();
     for shot in &SHOTS {
         // 화면 정보의 "나": 바깥에서는 민트, 사무실에서는 회의 자리의 보리
@@ -604,6 +715,11 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             *world.get::<Transform>(me).expect("인물"),
             *world.get::<InZone>(me).expect("인물"),
         );
+        if shot.name.contains("_play_") {
+            // 노는 화면: 내가 카메라 앞에 서서 카메라와 같은 쪽을 본다
+            let at = Vec3::new(shot.focus.0, 0.0, shot.focus.1);
+            world.insert(me, Transform::at(at).with_yaw(shot.yaw + PI));
+        }
         if is_home(shot.zone) {
             world.insert(me, Transform::at(Vec3::new(1.6, 0.0, 2.4)).with_yaw(-2.4));
             world.insert(me, InZone(shot.zone));
@@ -685,21 +801,82 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             work: hud::work_line(&work, shot.hour),
             network: "온라인 14명 · 핑 32ms",
         };
+        // 바닥에 놓인 물건 (가방 장면에서 내 앞에)
+        let mut ground = crate::ground::GroundView::default();
+        if shot.name == "44_bag" {
+            let at = world
+                .get::<Transform>(me)
+                .map_or(Vec3::ZERO, |t| t.position);
+            let item = |id, item, count, dx: f32, dz: f32| terrive_shared::protocol::GroundItem {
+                id,
+                item,
+                count,
+                position: at + Vec3::new(dx, 0.0, dz),
+                yaw: dx * 3.0,
+            };
+            ground.receive(
+                vec![
+                    item(1, items::FLOWERS, 1, 1.4, 1.0),
+                    item(2, items::CHAIR, 1, -1.6, 1.4),
+                    item(3, items::TROUT, 1, 0.3, 2.3),
+                    item(4, items::COOKIE, 3, 2.4, -0.6),
+                ],
+                OUTDOOR,
+            );
+            crate::ground::draws(&ground, OUTDOOR, 1.0, &meshes, &mut draws);
+        }
+        world.insert_resource(ground);
+        let context = if shot.name == "6_office" || shot.name == "45_windows" {
+            &shop_open
+        } else {
+            &actions
+        };
+        world.insert_resource(ActionState {
+            window: context.window,
+            ..Default::default()
+        });
         hud::build(
             &world,
             shot.zone,
             (WIDTH as f32, HEIGHT as f32),
             &status,
-            &crate::controls::Bindings::default().hint(),
             &chat,
-            if shot.name == "6_office" {
-                &shop_open
-            } else {
-                &actions
-            },
-            &wallet,
+            context,
             &mut overlay,
         );
+        // 창들
+        let mut wins = crate::windows::Windows::default();
+        wins.sync_context(context.window);
+        match shot.name {
+            "44_bag" => {
+                wins.toggle(crate::windows::Kind::Journal);
+                wins.toggle(crate::windows::Kind::Bag);
+            }
+            "45_windows" => {
+                wins.toggle(crate::windows::Kind::People);
+                wins.toggle(crate::windows::Kind::Profile);
+            }
+            _ => {}
+        }
+        wins.sync_slots(&wallet.items);
+        let screen = (WIDTH as f32, HEIGHT as f32);
+        if shot.name == "44_bag" {
+            // 한 번 그려 누를 곳을 잡은 뒤: 3번 칸을 눌러 고르고, 쿠키를 세상 쪽으로 끌고 있는 모습
+            let mut scratch = Overlay::default();
+            wins.draw(&world, shot.zone, &status, screen, &mut scratch);
+            if let Some((x, y)) = wins.slot_center(4) {
+                wins.mouse_move(x, y);
+                wins.mouse_button(terrive_platform::MouseButton::Left, true, false);
+                wins.mouse_button(terrive_platform::MouseButton::Left, false, false);
+            }
+            if let Some((x, y)) = wins.slot_center(1) {
+                wins.mouse_move(x, y);
+                wins.mouse_button(terrive_platform::MouseButton::Left, true, false);
+                wins.mouse_move(x - 200.0, y + 60.0);
+                wins.mouse_move(520.0, 470.0);
+            }
+        }
+        wins.draw(&world, shot.zone, &status, screen, &mut overlay);
         // 조작 키 메뉴 (22_shop 장면 위에)
         if shot.name == "22_shop" {
             let mut menu = crate::controls::Menu::default();
@@ -710,11 +887,18 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             menu.key(terrive_platform::Key::Down, &mut b);
             menu.draw(&b, (WIDTH as f32, HEIGHT as f32), &mut overlay);
         }
+        if shot.name == "43_menu" {
+            let mut menu = crate::controls::Menu::default();
+            let b = crate::controls::Bindings::default();
+            menu.open();
+            menu.draw(&b, (WIDTH as f32, HEIGHT as f32), &mut overlay);
+        }
         let scene = Scene {
             camera: camera.camera(),
             time: 12.0,
             lighting,
             draws: &draws,
+            bones: &draws.bones,
             overlay: &overlay,
         };
         let image = renderer.capture(&scene)?;
@@ -722,7 +906,35 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         image.save_png(&path)?;
         println!("[screenshot] {} (그리기 {}개)", path.display(), draws.len());
     }
+    // 불러오기 화면 (마을을 짓는 단계)
+    {
+        let mut loading = crate::loading::Loading::new();
+        for _ in 0..4 {
+            loading.advance();
+        }
+        draws.clear();
+        overlay.clear();
+        for _ in 0..30 {
+            // 진행 막대가 따라오도록 몇 번 그린다
+            overlay.clear();
+            loading.draw(&mut overlay, (WIDTH as f32, HEIGHT as f32));
+        }
+        let clock = WorldClock::new(13.0, 0.0);
+        let scene = Scene {
+            camera: OrbitCamera::new().camera(),
+            time: 0.0,
+            lighting: environment::lighting(&clock),
+            draws: &draws,
+            bones: &draws.bones,
+            overlay: &overlay,
+        };
+        let image = renderer.capture(&scene)?;
+        let path = dir.join("46_loading.png");
+        image.save_png(&path)?;
+        println!("[screenshot] {}", path.display());
+    }
     motion_sheet(dir, &mut renderer, &world)?;
+    gait_sheets(dir, &mut renderer, &world)?;
     Ok(())
 }
 
@@ -731,6 +943,23 @@ fn motion_sheet(
     dir: &Path,
     renderer: &mut Renderer,
     source: &World,
+) -> Result<(), Box<dyn std::error::Error>> {
+    motion_scene(dir, renderer, source, None)?;
+    // 동작마다 가까이서 두 방향 (앞에서 비스듬히, 옆에서): 손·발이 어긋나는 것을 찾는다
+    for i in 0..MOTION_ROWS {
+        motion_scene(dir, renderer, source, Some(i))?;
+    }
+    Ok(())
+}
+
+const MOTION_ROWS: usize = 15;
+
+/// 동작 모음. only: 그 동작 하나만 가까이서 찍는다 (`motion/<번호>_<이름>_<방향>.png`)
+fn motion_scene(
+    dir: &Path,
+    renderer: &mut Renderer,
+    source: &World,
+    only: Option<usize>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let meshes = *source.resource::<Meshes>();
     let mut world = World::new();
@@ -752,7 +981,7 @@ fn motion_sheet(
         InZone(OUTDOOR),
     ));
     // (이름, 자세, 속력, 걸음, 땅 위, 위아래 속력, 시각)
-    let rows: [(&str, Pose, f32, f32, bool, f32, f32); 10] = [
+    let rows: [(&str, Pose, f32, f32, bool, f32, f32); MOTION_ROWS] = [
         ("서기", Pose::Stand, 0.0, 0.0, true, 0.0, 0.3),
         ("걷기", Pose::Stand, 5.0, 0.6, true, 0.0, 0.3),
         ("걷기", Pose::Stand, 5.0, 2.2, true, 0.0, 0.3),
@@ -762,26 +991,73 @@ fn motion_sheet(
         ("박수", Pose::Clap, 0.0, 0.0, true, 0.0, 0.35),
         ("춤", Pose::Dance, 0.0, 0.0, true, 0.0, 0.4),
         ("앉기", Pose::Sit, 0.0, 0.0, true, 0.0, 0.3),
+        ("바닥에 앉기", Pose::SitGround, 0.0, 0.0, true, 0.0, 0.3),
+        ("엎드리기", Pose::Lie, 0.0, 0.0, true, 0.0, 0.3),
         ("낚시", Pose::Fish, 0.0, 0.0, true, 0.0, 0.3),
+        ("벽 타기", Pose::Stand, 0.0, 0.9, false, 2.6, 0.3),
+        ("매달리기", Pose::Stand, 0.0, 0.0, false, 0.0, 0.3),
+        ("구르기", Pose::Stand, 6.0, 0.0, true, 0.0, 0.3),
     ];
     let mut overlay = Overlay::default();
     let spacing = 1.25;
     let half = (rows.len() as f32 - 1.0) * spacing / 2.0;
     for (i, (name, pose, speed, phase, ground, vertical, time)) in rows.into_iter().enumerate() {
-        let x = i as f32 * spacing - half;
+        if only.is_some_and(|o| o != i) {
+            continue;
+        }
+        let x = if only.is_some() {
+            0.0
+        } else {
+            i as f32 * spacing - half
+        };
         let y = if ground { 0.0 } else { 0.5 };
+        let climbing = name == "벽 타기" || name == "매달리기";
+        let mut body = crate::skeleton::BodyDynamics::default();
+        match name {
+            "구르기" => body.roll = 0.45,
+            // 달리면 머리카락·치마가 뒤로 날린다
+            "뛰기" => {
+                body.hair.angle = [0.3, 0.08];
+                body.skirt.angle = [0.2, 0.05];
+            }
+            _ => {}
+        }
+        let blend = climbing.then(|| crate::skeleton::Blend {
+            climb: 1.0,
+            ..crate::skeleton::Blend::settled(pose, 0.0, true)
+        });
+        // 표정은 게임과 같은 규칙으로 (그 동작을 1초 한 뒤의 얼굴)
+        let mut mood = crate::expression::Mood::default();
+        let situation = crate::expression::Situation {
+            vertical_speed: vertical,
+            on_ground: ground,
+            ground_speed: speed,
+            climbing,
+            chat: None,
+        };
+        let shown = blend.unwrap_or_else(|| crate::skeleton::Blend::settled(pose, speed, ground));
+        for _ in 0..60 {
+            mood.step(&situation, &shown, &body, 1.0 / 60.0);
+        }
         world.spawn_with((
             Transform::at(Vec3::new(x, y, 0.0)).with_yaw(0.75),
             Motion {
                 on_ground: ground,
                 ground_speed: speed,
                 vertical_speed: vertical,
+                climb: if climbing {
+                    Vec3::new(0.0, 0.0, -1.0)
+                } else {
+                    Vec3::ZERO
+                },
                 ..Default::default()
             },
             WalkAnim {
                 phase,
                 clock: time,
-                blend: None,
+                blend,
+                body,
+                mood,
             },
             CharacterLook::from_index(i as u8),
             InZone(OUTDOOR),
@@ -800,25 +1076,161 @@ fn motion_sheet(
         label.outline = Some([0.1, 0.1, 0.15, 1.0]);
         overlay.texts.push(label);
     }
-    let mut draws = Vec::new();
-    let mut camera = OrbitCamera::new();
-    camera.yaw = 0.0;
-    camera.pitch = 0.12;
-    camera.distance = 10.5;
-    camera.follow(Vec3::new(0.0, 0.2, 0.0), 100.0);
-    systems::collect_draws(&world, OUTDOOR, 0.0, camera.camera().position, &mut draws);
     let mut clock = WorldClock::new(14.0, 0.0);
     clock.set(0, 14.0 * 3600.0);
-    let scene = Scene {
-        camera: camera.camera(),
-        time: 12.0,
-        lighting: environment::lighting(&clock),
-        draws: &draws,
-        overlay: &overlay,
+    let views: Vec<(String, f32, f32, f32, f32)> = match only {
+        None => vec![("20_motions.png".into(), 0.0, 0.12, 13.5, 0.2)],
+        Some(i) => {
+            std::fs::create_dir_all(dir.join("motion"))?;
+            // 카메라가 보는 점 (화면 가운데가 몸 가운데에 오게)
+            let lift = if rows[i].4 { 0.05 } else { 0.45 };
+            vec![
+                // 모음에서는 비스듬히(0.75) 서 있으니 카메라도 그만큼 돌려 정면과 옆
+                (
+                    format!("motion/{i:02}_front.png"),
+                    0.75 + 0.25,
+                    0.1,
+                    3.4,
+                    lift,
+                ),
+                (
+                    format!("motion/{i:02}_side.png"),
+                    0.75 + 1.57,
+                    0.1,
+                    3.4,
+                    lift,
+                ),
+                // 게임 카메라처럼 위에서 비스듬히 (앉은 무릎 위·치마가 보이게)
+                (
+                    format!("motion/{i:02}_high.png"),
+                    0.75 + 0.7,
+                    0.55,
+                    3.4,
+                    lift,
+                ),
+            ]
+        }
     };
-    let image = renderer.capture(&scene)?;
-    let path = dir.join("20_motions.png");
-    image.save_png(&path)?;
-    println!("[screenshot] {}", path.display());
+    let empty = Overlay::default();
+    for (file, yaw, pitch, distance, lift) in views {
+        let mut draws = DrawList::default();
+        let mut camera = OrbitCamera::new();
+        camera.yaw = yaw;
+        camera.pitch = pitch;
+        camera.distance = distance;
+        camera.follow(Vec3::new(0.0, lift, 0.0), 100.0);
+        systems::collect_draws(&world, OUTDOOR, 0.0, camera.camera().position, &mut draws);
+        let scene = Scene {
+            camera: camera.camera(),
+            time: 12.0,
+            lighting: environment::lighting(&clock),
+            draws: &draws,
+            bones: &draws.bones,
+            overlay: if only.is_some() { &empty } else { &overlay },
+        };
+        let image = renderer.capture(&scene)?;
+        let path = dir.join(file);
+        image.save_png(&path)?;
+        println!("[screenshot] {}", path.display());
+    }
+    Ok(())
+}
+
+/// 동작 흐름 보기: 걷기·뛰기·서 있기를 옆에서 본 여덟 장면씩 (한 걸음 또는 몇 초를 나눠서).
+/// 한 장면만으로는 알 수 없는 어색한 흐름(무릎이 튀거나 팔이 엉키는 것)을 찾는다.
+fn gait_sheets(
+    dir: &Path,
+    renderer: &mut Renderer,
+    source: &World,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::f32::consts::TAU;
+    const FRAMES: usize = 8;
+    // (파일 이름, 속력, 한 걸음을 다 도는지, 시각 간격, 구르기)
+    let sheets = [
+        ("35_gait_walk.png", 1.6, true, 0.0, false),
+        ("36_gait_run.png", 9.0, true, 0.0, false),
+        // 기본 이동 빠르기 (가볍게 뛰기)
+        ("39_gait_jog.png", 5.0, true, 0.0, false),
+        ("37_gait_idle.png", 0.0, false, 1.0, false),
+        ("38_roll.png", 6.0, false, 0.0, true),
+    ];
+    for (file, speed, cycle, step, rolling) in sheets {
+        let meshes = *source.resource::<Meshes>();
+        let mut world = World::new();
+        world.insert_resource(meshes);
+        world.insert_resource(source.resource::<crate::models::Models>().clone());
+        world.spawn_with((
+            Transform::default(),
+            crate::components::Model {
+                parts: vec![crate::components::Part {
+                    mesh: meshes.plane,
+                    local: terrive_math::Mat4::IDENTITY,
+                    color: [0.42, 0.70, 0.30],
+                    outline: false,
+                    night: crate::components::NightLight::None,
+                    surface: terrive_render::Surface::Solid,
+                    material: terrive_render::Material::Plain,
+                }],
+            },
+            InZone(OUTDOOR),
+        ));
+        let spacing = 0.7;
+        let half = (FRAMES as f32 - 1.0) * spacing / 2.0;
+        for f in 0..FRAMES {
+            let x = f as f32 * spacing - half;
+            let k = f as f32 / FRAMES as f32;
+            let mut body = crate::skeleton::BodyDynamics::default();
+            if speed > 7.0 {
+                body.hair.angle = [0.3, 0.08];
+                body.skirt.angle = [0.2, 0.05];
+            }
+            if rolling {
+                // 구르기 처음부터 끝까지
+                body.roll = (f as f32 + 0.5) / FRAMES as f32;
+            }
+            world.spawn_with((
+                // 왼쪽을 보고 걷는 옆모습
+                Transform::at(Vec3::new(x, 0.0, 0.0)).with_yaw(-std::f32::consts::FRAC_PI_2 + 0.45),
+                Motion {
+                    on_ground: true,
+                    ground_speed: speed,
+                    ..Default::default()
+                },
+                WalkAnim {
+                    phase: if cycle { k * TAU } else { 0.0 },
+                    clock: 0.3 + f as f32 * step,
+                    blend: None,
+                    body,
+                    mood: crate::expression::Mood::default(),
+                },
+                // 걸음 한 주기는 한 사람으로 (필름처럼 이어 보이게), 나머지는 장면마다 다른 사람
+                CharacterLook::from_index(if cycle { 0 } else { f as u8 }),
+                InZone(OUTDOOR),
+                Pose::Stand,
+            ));
+        }
+        let mut draws = DrawList::default();
+        let mut camera = OrbitCamera::new();
+        camera.yaw = 0.0;
+        camera.pitch = 0.05;
+        camera.distance = 4.6;
+        camera.follow(Vec3::new(0.0, 0.75, 0.0), 100.0);
+        systems::collect_draws(&world, OUTDOOR, 0.0, camera.camera().position, &mut draws);
+        let mut clock = WorldClock::new(14.0, 0.0);
+        clock.set(0, 14.0 * 3600.0);
+        let overlay = Overlay::default();
+        let scene = Scene {
+            camera: camera.camera(),
+            time: 12.0,
+            lighting: environment::lighting(&clock),
+            draws: &draws,
+            bones: &draws.bones,
+            overlay: &overlay,
+        };
+        let image = renderer.capture(&scene)?;
+        let path = dir.join(file);
+        image.save_png(&path)?;
+        println!("[screenshot] {}", path.display());
+    }
     Ok(())
 }

@@ -86,6 +86,16 @@ pub(crate) struct Batch {
 
 /// `draws` 가운데 `keep`을 통과하고 보이는 것의 번호를 메시·외곽선 순으로 `order`에 더하고,
 /// 같은 메시·외곽선끼리 이어진 묶음을 `batches`에 더한다. 묶음 번호는 `order`의 위치다.
+fn rank(d: &Draw) -> u8 {
+    use crate::Material as M;
+    match d.material {
+        M::Grass | M::Dirt | M::Cobble | M::Sand | M::Asphalt | M::Paving => 2,
+        _ if d.surface == crate::Surface::Water => 3,
+        M::Blades | M::Foliage | M::Leaves => 1,
+        _ => 0,
+    }
+}
+
 pub(crate) fn build(
     draws: &[Draw],
     bounds: &[Bounds],
@@ -104,9 +114,10 @@ pub(crate) fn build(
             order.push(i as u32);
         }
     }
+    // 그리는 순서: 건물·사람·물건 → 풀·잎 → 땅·물 (넓고 비싼 땅이 앞의 것에 가려진 곳은 깊이 검사로 건너뛴다)
     let key = |i: &u32| {
         let d = &draws[*i as usize];
-        (d.mesh.0, d.outline, d.material.is_toon())
+        (rank(d), d.mesh.0, d.outline, d.material.is_toon())
     };
     order[start..].sort_unstable_by_key(key);
     for (at, i) in order.iter().enumerate().skip(start) {
@@ -145,6 +156,7 @@ mod tests {
             glow: 0.0,
             surface: crate::Surface::Solid,
             material: crate::Material::Plain,
+            skin: None,
         }
     }
 

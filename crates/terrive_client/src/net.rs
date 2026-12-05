@@ -128,6 +128,11 @@ impl NetClient {
         self.server
     }
 
+    /// 접속해서 내 캐릭터 상태를 한 번이라도 받았는지 (불러오기 화면을 걷을 때)
+    pub fn synced(&self) -> bool {
+        matches!(self.state, NetState::Connected { .. }) && self.my_last_tick > 0
+    }
+
     /// 입력이 서버에서 처리되어 돌아오기까지 걸린 시간 (서버 대기열 시간 포함)
     pub fn ping_ms(&self) -> Option<f32> {
         self.ping_ms
@@ -306,6 +311,12 @@ pub fn net_receive(world: &mut World, dt: f32) {
                 ServerMsg::Fishing { state } => {
                     world.resource_mut::<crate::play::FishView>().state = state;
                 }
+                ServerMsg::Ground { items } => {
+                    let zone = crate::systems::current_zone(world);
+                    if let Some(view) = world.try_resource_mut::<crate::ground::GroundView>() {
+                        view.receive(items, zone);
+                    }
+                }
                 ServerMsg::Ball {
                     position,
                     velocity,
@@ -443,6 +454,9 @@ fn body_of(state: &EntityState) -> Body {
     Body {
         transform: Transform::at(state.position).with_yaw(state.yaw),
         motion: Motion {
+            velocity: state.velocity,
+            jump_buffer: state.jump_buffer,
+            climb: state.climb,
             vertical_speed: state.vertical_speed,
             ground_speed: state.ground_speed,
             on_ground: state.on_ground,

@@ -27,7 +27,7 @@ impl Server {
         self.send(to, &ServerMsg::Notice { text: text.into() });
     }
 
-    fn place_of(&self, addr: SocketAddr) -> Option<(ZoneId, Transform)> {
+    pub(super) fn place_of(&self, addr: SocketAddr) -> Option<(ZoneId, Transform)> {
         let c = self.clients.get(&addr)?;
         let t = *self.world.get::<Transform>(c.entity)?;
         let zone = self

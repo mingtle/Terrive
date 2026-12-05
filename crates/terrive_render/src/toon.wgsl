@@ -18,6 +18,8 @@ struct Globals {
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
+// 캐릭터 뼈 변환 (팔레트): 스키닝 정점이 뼈 번호로 읽는다
+@group(0) @binding(1) var<storage, read> bones: array<mat4x4<f32>>;
 @group(1) @binding(0) var shadow_map: texture_depth_2d;
 @group(1) @binding(1) var shadow_sampler: sampler_comparison;
 // 재질 텍스처 배열 (칸 = 재질 번호): 색(sRGB), 노멀(OpenGL), R: AO · G: 거칠기
@@ -38,6 +40,9 @@ struct VIn {
     @location(8) surface: vec4<f32>,   // x: 바람에 흔들림, y: 물, w: 재질 번호
     @location(9) vcolor: vec3<f32>,    // 정점 색 (물체 색에 곱함)
     @location(10) uv: vec2<f32>,       // 텍스처 좌표 (음수면 없음: 위치로 펼친다)
+    @location(11) joints: vec4<f32>,   // 정점이 따르는 뼈 번호 4개 (팔레트 안 자리)
+    @location(12) skin: vec4<f32>,     // x: 이 물체의 팔레트 시작 자리 (< 0이면 뼈 없음)
+    @location(13) weights: vec4<f32>,  // 뼈 4개의 무게 (합 1)
 };
 
 // 장면 색과 함께 법선(xyz)·카메라까지 거리(w)를 적는다 (후처리의 구석 그늘·햇살·흐림용)
@@ -63,6 +68,12 @@ struct VOut {
     @location(7) local_normal: vec3<f32>,
     @location(8) sway: f32,
     @location(9) uv: vec2<f32>,
+    // 둥근 상자: xyz 늘린 크기, w 둥근 상자인지 (1이면)
+    @location(10) box: vec4<f32>,
+    // 상자의 세 축이 세상에서 향하는 방향
+    @location(11) ax0: vec3<f32>,
+    @location(12) ax1: vec3<f32>,
+    @location(13) ax2: vec3<f32>,
 };
 
 fn apply_fog(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
@@ -101,10 +112,15 @@ fn noise2(p: vec2<f32>) -> f32 {
 }
 
 fn fbm(p0: vec2<f32>) -> f32 {
+    return fbm_n(p0, 5);
+}
+
+/// 겹 수를 정한 fbm (큰 얼룩만 필요하면 적게)
+fn fbm_n(p0: vec2<f32>, octaves: i32) -> f32 {
     var p = p0;
     var sum = 0.0;
     var amp = 0.5;
-    for (var k = 0; k < 5; k++) {
+    for (var k = 0; k < octaves; k++) {
         sum += noise2(p) * amp;
         p = p * 2.03 + vec2<f32>(17.3, 9.1);
         amp *= 0.5;
@@ -153,8 +169,17 @@ fn sway_from(world: vec3<f32>, h: f32, amount: f32) -> vec3<f32> {
     return world + vec3<f32>(dx, dy, dz) * h * amount * wind * gust;
 }
 
+/// 정점의 변환. 캐릭터는 뼈 4개까지의 변환을 무게로 섞는다 (선형 블렌드 스키닝)
 fn model_of(v: VIn) -> mat4x4<f32> {
-    return mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+    let a = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+    if (v.skin.x < 0.0) {
+        return a;
+    }
+    let o = u32(v.skin.x + 0.5);
+    let j = vec4<u32>(v.joints + vec4<f32>(0.5));
+    let w = v.weights;
+    let m = bones[o + j.x] * w.x + bones[o + j.y] * w.y + bones[o + j.z] * w.z + bones[o + j.w] * w.w;
+    return m * a;
 }
 
 /// 해를 받는 정도 (1 밝음, 0 그림자). 3x3 PCF로 가장자리를 부드럽게.
@@ -208,10 +233,26 @@ fn model_normal(model: mat4x4<f32>, n: vec3<f32>) -> vec3<f32> {
     return normalize((model * vec4<f32>(n / max(s, vec3<f32>(1e-8)), 0.0)).xyz);
 }
 
+/// 물가까지 거리를 담은 물 (water.rs): uv.y 6 호수·연못, 7 바다. 아니면 음수
+fn shore_of(water: f32, uv: vec2<f32>) -> f32 {
+    return select(-1.0, uv.x, water > 0.0 && uv.y > 5.5);
+}
+
+/// 바다 너울 높이: 물가로 밀려오는 긴 파도 (물가 바로 앞은 잦아들어 모래와 틈이 나지 않게)
+fn sea_swell(p: vec2<f32>, shore: f32, t: f32) -> f32 {
+    let roll = sin(shore * 0.42 + t * 1.25 + sin(p.x * 0.05) * 1.5) * 0.09;
+    let cross_sea = sin(p.x * 0.11 + p.y * 0.07 - t * 0.7) * 0.05 + sin(p.x * 0.23 - p.y * 0.17 + t * 0.9) * 0.03;
+    return (roll + cross_sea) * smoothstep(0.5, 6.0, shore);
+}
+
 @vertex
 fn vs_main(v: VIn) -> VOut {
     let model = model_of(v);
-    let world = place(v);
+    var world = place(v);
+    let shore0 = shore_of(v.surface.y, v.uv);
+    if (shore0 >= 0.0 && v.uv.y > 6.5) {
+        world.y += sea_swell(world.xz, shore0, g.extra.x);
+    }
     var o: VOut;
     o.clip = g.view_proj * vec4<f32>(world, 1.0);
     o.world = world;
@@ -224,6 +265,12 @@ fn vs_main(v: VIn) -> VOut {
     o.local_normal = v.normal;
     o.sway = v.surface.x;
     o.uv = v.uv;
+    if (v.uv.x < -1.5) {
+        o.box = vec4<f32>(length(model[0].xyz), length(model[1].xyz), length(model[2].xyz), 1.0);
+        o.ax0 = normalize(model[0].xyz);
+        o.ax1 = normalize(model[1].xyz);
+        o.ax2 = normalize(model[2].xyz);
+    }
     return o;
 }
 
@@ -448,10 +495,17 @@ fn toon_shade(i: VOut, n: vec3<f32>, l: vec3<f32>, view: vec3<f32>, kind: i32) -
     let vis = mix(1.0, sun_visibility(i.world + l * 0.45, i.normal), g.params.w);
     // 피부는 경계가 아주 조금 부드럽다
     let soft = select(0.03, 0.12, kind == TOON_SKIN);
-    let lit = smoothstep(0.0, soft, ndl) * smoothstep(0.4, 0.6, vis);
-    let shade_tint = select(vec3<f32>(0.6, 0.6, 0.86), vec3<f32>(0.9, 0.66, 0.7), kind == TOON_SKIN);
-    let light_c = base * (sun * 2.1 + amb * 0.45);
-    let shadow_c = base * shade_tint * (amb * 1.05 + sun * 0.45);
+    // 피부(얼굴)는 남이 드리운 그림자를 거의 받지 않는다: 머리카락 그림자가 멍처럼 얼룩지지 않게
+    let vis_k = select(vis, mix(vis, 1.0, 0.75), kind == TOON_SKIN);
+    // 피부 그늘은 가장자리로 물린다: 얼굴 한가운데 큰 그늘 덩어리가 지지 않게
+    let edge = select(0.0, -0.3, kind == TOON_SKIN);
+    let lit = smoothstep(edge, edge + soft, ndl) * smoothstep(0.4, 0.6, vis_k);
+    let shade_tint = select(vec3<f32>(0.66, 0.67, 0.8), vec3<f32>(1.0, 0.84, 0.8), kind == TOON_SKIN);
+    // 하늘빛은 밝기 위주로 받는다 (푸른 하늘 아래 그늘이 차갑게 질리지 않게)
+    let amb_soft = mix(vec3<f32>(dot(amb, vec3<f32>(0.2126, 0.7152, 0.0722))), amb, 0.35);
+    let light_c = base * (sun * 2.1 + amb_soft * 0.45);
+    // 피부 그늘은 밝고 따뜻하게 (잿빛으로 가라앉으면 창백하고 무섭게 보인다)
+    let shadow_c = base * shade_tint * (amb_soft * 1.05 + sun * select(0.45, 0.9, kind == TOON_SKIN));
     var c = mix(shadow_c, light_c, lit);
     // 세 번째 단: 빛을 정면으로 받는 곳
     c += base * sun * 0.25 * smoothstep(0.82, 0.86, ndl) * lit;
@@ -460,17 +514,24 @@ fn toon_shade(i: VOut, n: vec3<f32>, l: vec3<f32>, view: vec3<f32>, kind: i32) -
         let tdir = normalize(cross(n, vec3<f32>(0.0, 1.0, 0.0)) + vec3<f32>(0.0, 0.001, 0.0));
         let along = cross(n, tdir);
         let th = dot(along, normalize(l + view));
-        let band = smoothstep(0.955, 0.965, sqrt(max(1.0 - th * th, 0.0)));
-        c += mix(base, vec3<f32>(1.0), 0.55) * band * (0.35 + 0.65 * lit) * (sun * 0.9 + amb * 0.3);
+        let band = smoothstep(0.972, 0.98, sqrt(max(1.0 - th * th, 0.0)));
+        // 머리색이 밝아진 고리 (하얀 띠면 은발처럼 보인다)
+        c += mix(base, vec3<f32>(1.0), 0.22) * band * (0.2 + 0.8 * lit) * (sun * 0.55 + amb * 0.2);
     }
     // 림 라이트: 실루엣 가장자리 (해 쪽은 더 밝게)
     let rim = smoothstep(0.66, 0.7, 1.0 - max(dot(n, view), 0.0));
     let rim_side = 0.35 + 0.65 * max(dot(n, l), 0.0);
-    c += (sun * 0.8 + amb * 0.35) * rim * rim_side * select(0.45, 0.25, kind == TOON_SKIN);
+    // 머리카락은 머리색으로 옅게 (하얗게 빛나면 끝이 주름 장식처럼 보인다)
+    let rim_tint = select(vec3<f32>(1.0), mix(base, vec3<f32>(1.0), 0.15), kind == TOON_HAIR);
+    let rim_k = select(select(0.45, 0.25, kind == TOON_SKIN), 0.18, kind == TOON_HAIR);
+    c += (sun * 0.8 + amb * 0.35) * rim_tint * rim * rim_side * rim_k;
     return c;
 }
 
 // ---------------------------------------------------------------- 빛 (PBR)
+
+/// 실사 질감 위에 얹는 그림 같은 화풍의 세기 (0 사실적 ~ 1 그림 같은)
+const STYLIZE: f32 = 0.7;
 
 fn ggx(ndh: f32, rough: f32) -> f32 {
     let a = rough * rough;
@@ -507,6 +568,19 @@ fn fs_main(i: VOut) -> FOut {
     gr.ly = dpdy(i.local);
     gr.ux = dpdx(i.uv);
     gr.uy = dpdy(i.uv);
+    // 미분을 다 구했으니 버릴 곳은 일찍 버린다 (뒤의 텍스처는 모두 미분을 넘겨 읽는다)
+    if (cut) {
+        discard;
+    }
+    if (i32(round(i.material)) == FOLIAGE) {
+        // 카메라 바로 앞의 잎은 비워 시야를 가리지 않게 한다 (경계는 4x4 규칙 무늬로 부드럽게)
+        let near = smoothstep(2.5, 5.0, distance(i.world, g.camera_pos.xyz));
+        let q = vec2<u32>(vec2<f32>(i.clip.xy)) % vec2<u32>(4u);
+        let bayer = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
+        if ((bayer[q.y * 4u + q.x] + 0.5) / 16.0 > near) {
+            discard;
+        }
+    }
     var n = normalize(i.normal);
     let l = normalize(g.sun_dir.xyz);
     let view = normalize(g.camera_pos.xyz - i.world);
@@ -529,26 +603,25 @@ fn fs_main(i: VOut) -> FOut {
         let swell_z = cos(p.y * 0.19 - p.x * 0.07 + t * 0.6) * 0.6 + cos(p.y * 0.61 + p.x * 0.27 + t * 1.3) * 0.35;
         let wx = sin(p.x * 1.9 + t * 1.3) * 0.5 + sin(p.x * 4.3 - p.y * 2.1 + t * 2.2) * 0.3;
         let wz = cos(p.y * 2.3 - t * 1.1) * 0.5 + cos(p.y * 3.7 + p.x * 1.7 + t * 1.9) * 0.3;
-        let bump = vec3<f32>(swell_x, 0.0, swell_z) * 0.1 + vec3<f32>(wx, 0.0, wz) * 0.1 * (1.0 - far);
+        var bump = vec3<f32>(swell_x, 0.0, swell_z) * 0.1 + vec3<f32>(wx, 0.0, wz) * 0.1 * (1.0 - far);
+        let shore = shore_of(i.water, i.uv);
+        if (shore >= 0.0) {
+            // 호수는 잔잔하게, 바다는 밀려오는 파도의 기울기를 법선에 (멀리서도 물결이 보이게 조금 세게)
+            let sea = step(6.5, i.uv.y);
+            let e = 0.25;
+            let h0 = sea_swell(p, shore, t);
+            let hx = sea_swell(p + vec2<f32>(e, 0.0), shore, t);
+            let hz = sea_swell(p + vec2<f32>(0.0, e), shore + e, t);
+            bump = mix(bump * 0.6, bump + vec3<f32>(h0 - hx, 0.0, h0 - hz) / e * 0.8, sea);
+            bump *= mix(1.0, 1.8, far * sea);
+        }
         n = normalize(n + bump * i.water);
     }
 
     var s = surface_of(i, n, gr);
-    if (cut) {
-        discard;
-    }
-    // 카메라 바로 앞의 잎은 비워 시야를 가리지 않게 한다 (경계는 4x4 규칙 무늬로 부드럽게)
-    if (i32(round(i.material)) == FOLIAGE) {
-        let near = smoothstep(2.5, 5.0, distance(i.world, g.camera_pos.xyz));
-        let q = vec2<u32>(vec2<f32>(i.clip.xy)) % vec2<u32>(4u);
-        let bayer = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
-        if ((bayer[q.y * 4u + q.x] + 0.5) / 16.0 > near) {
-            discard;
-        }
-    }
     // 땅: 넓은 면의 큰 얼룩 (멀리서 같은 무늬가 반복돼 보이지 않게)
     if (n.y > 0.8 && i.world.y < 0.3 && i.water <= 0.0) {
-        let big = fbm(i.world.xz * 0.035);
+        let big = fbm_n(i.world.xz * 0.035, 3) / 0.875 * 0.97;
         s.albedo *= 0.82 + big * 0.36;
         s.albedo = mix(s.albedo, s.albedo * vec3<f32>(1.1, 1.04, 0.78), smoothstep(0.55, 0.75, big) * 0.45);
     }
@@ -679,8 +752,28 @@ fn fs_main(i: VOut) -> FOut {
     }
     if (i.water > 0.0) {
         s.rough = 0.06;
+        let shore = shore_of(i.water, i.uv);
+        if (shore >= 0.0) {
+            // 얕은 물: 바닥 모래가 비쳐 밝은 청록, 깊어질수록 물체 색(짙은 물빛)
+            // 물은 빛을 거의 되돌리지 않아 어둡다 (색은 대부분 비친 하늘에서 온다)
+            let shallow = vec3<f32>(0.2, 0.34, 0.3);
+            let reach = select(3.0, 9.0, i.uv.y > 6.5);
+            s.albedo = mix(shallow, s.albedo * 0.45, 1.0 - exp(-shore / reach));
+        }
     }
     n = s.n;
+    // 둥근 상자: 모서리 가까이에서 법선을 바깥으로 휘어 모서리가 둥글게 빛을 받는다.
+    // 반지름은 가장 짧은 변에 비례하고, 화면에서 몇 픽셀도 안 되면 반짝이지 않게 끈다
+    if (i.box.w > 0.5 && i.glow < 0.5) {
+        let sc = i.box.xyz;
+        let r = clamp(min(sc.x, min(sc.y, sc.z)) * 0.24, 0.012, 0.45);
+        let d = (vec3<f32>(0.5) - abs(i.local)) * sc;
+        let q = max(vec3<f32>(r) - d, vec3<f32>(0.0)) * sign(i.local) / r;
+        let nb = normalize(i.ax0 * q.x + i.ax1 * q.y + i.ax2 * q.z);
+        let px = max(length(gr.wx), length(gr.wy));
+        let fade = smoothstep(px * 1.5, px * 4.0, r);
+        n = normalize(n + (nb - normalize(i.normal)) * fade);
+    }
 
     let ndl_raw = dot(n, l);
     let ndl = max(ndl_raw, 0.0);
@@ -690,8 +783,11 @@ fn fs_main(i: VOut) -> FOut {
     let shadow = mix(1.0, sun_visibility(i.world, i.normal), g.params.w);
     let sun = g.sun_color.rgb * g.sun_dir.w * 2.6;
 
-    // 해: 퍼지는 빛(램버트)과 반사광(GGX)
-    var diffuse_ndl = ndl;
+    // 해: 퍼지는 빛(램버트)과 반사광(GGX).
+    // 그림 같은 화풍: 빛이 물체를 감싸 돌아 경계가 부드럽고(둥글게 보인다), 명암이 살짝 계단처럼 나뉜다
+    let wrap = max((ndl_raw + 0.3) / 1.3, 0.0);
+    let painted = smoothstep(-0.02, 0.12, ndl_raw) * 0.7 + smoothstep(0.45, 0.6, ndl_raw) * 0.3;
+    var diffuse_ndl = mix(wrap, painted, STYLIZE * 0.45);
     if (skin) {
         // 피부: 빛이 살 속으로 스며 경계가 부드럽고 살짝 붉다
         diffuse_ndl = max((ndl_raw + 0.45) / 1.45, 0.0);
@@ -739,6 +835,8 @@ fn fs_main(i: VOut) -> FOut {
         let gf = mix(0.12, 0.85, pow(1.0 - ndv, 4.0));
         c = mix(c, sky_light(r) * 0.9 * pane + g.sun_color.rgb * ggx(ndh, 0.08) * 0.02 * ndl * shadow * g.sun_dir.w, gf * glass);
     }
+    // 둥근 테두리 빛: 모든 물체 가장자리가 하늘빛으로 은은하게 밝다 (덩어리가 둥글고 또렷해 보인다)
+    c += s.albedo * sky_light(n) * pow(1.0 - ndv, 4.0) * STYLIZE * 0.6 * ao;
     // 옷감: 가장자리가 부드럽게 빛난다
     if (i.material > 10.5 && i.material < 12.5) {
         c += s.albedo * sky_light(n) * pow(1.0 - ndv, 3.0) * 0.5;
@@ -748,8 +846,29 @@ fn fs_main(i: VOut) -> FOut {
     if (i.water > 0.0) {
         // 물의 프레넬: 내려다보면 물빛, 멀리 비스듬히 보면 하늘이 거울처럼
         let fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
-        c = mix(c, sky_light(r) * 1.05, clamp(fres * 0.9 + 0.08, 0.0, 1.0) * i.water);
+        // 비친 하늘은 물빛이 살짝 묻어 조금 짙다 (하늘이 그대로 하얗게 비치면 물이 종이처럼 보인다)
+        let tint = select(vec3<f32>(1.0), vec3<f32>(0.78, 0.88, 0.92), shore_of(i.water, i.uv) >= 0.0);
+        c = mix(c, sky_light(r) * 1.05 * tint, clamp(fres * 0.8 + 0.04, 0.0, 1.0) * i.water);
         c += g.sun_color.rgb * pow(ndh, 400.0) * 6.0 * shadow * g.sun_dir.w * i.water;
+        let shore = shore_of(i.water, i.uv);
+        if (shore >= 0.0) {
+            let sea = i.uv.y > 6.5;
+            let q = i.world.xz;
+            let lump = fbm(q * 0.45 + vec2<f32>(t * 0.05, -t * 0.03));
+            // 물가에 밀려왔다 빠지는 물거품 (바다는 크게, 호수는 잔잔히 찰랑)
+            let swash = select(0.35 + 0.15 * sin(t * 0.9 + q.x * 0.3 + q.y * 0.3),
+                               0.9 + 0.7 * sin(t * 0.55 + sin(q.x * 0.04) * 2.0), sea);
+            var foam = 1.0 - smoothstep(swash * 0.4, swash + 0.15, shore + (lump - 0.5) * 0.5);
+            // 바다: 물가로 밀려오는 파도 마루마다 부서지는 하얀 띠 (가까울수록 진하다)
+            if (sea) {
+                let crest = fract(shore * 0.42 / 6.2832 + t * 1.25 / 6.2832 + sin(q.x * 0.05) * 0.24 + 0.25);
+                let band = smoothstep(0.86, 0.95, crest) * (1.0 - smoothstep(0.95, 1.0, crest));
+                foam = max(foam, band * smoothstep(0.35, 0.6, lump) * (1.0 - smoothstep(3.0, 16.0, shore)));
+            }
+            foam = clamp(foam, 0.0, 1.0) * select(0.6, 0.95, sea);
+            let lit = sky_light(vec3<f32>(0.0, 1.0, 0.0)) * 1.1 + g.sun_color.rgb * g.sun_dir.w * 1.6 * mix(0.35, 1.0, shadow);
+            c = mix(c, vec3<f32>(0.93, 0.95, 0.96) * lit, foam);
+        }
     }
 
     // 빛나는 물체: 빛과 상관없이 제 색보다 밝게 (후처리에서 빛이 번진다)
@@ -768,8 +887,8 @@ fn vs_outline(v: VIn) -> VOut {
     var world = vec4<f32>(sway((model * vec4<f32>(v.pos, 1.0)).xyz, v.pos.y, v.surface.x), 1.0);
     let n = model_normal(model, v.smooth_normal);
     let dist = clamp(distance(world.xyz, g.camera_pos.xyz), 2.0, 60.0);
-    // 만화풍 사람은 선이 또렷하게 두 배 굵다
-    let width = select(1.0, 2.2, v.surface.w > 109.5);
+    // 만화풍 사람은 선이 또렷하게 두 배 굵다 (섬세한 인물은 조금 가늘게)
+    let width = select(1.0, select(2.2, 1.1, v.surface.z > 0.5), v.surface.w > 109.5);
     world = vec4<f32>(world.xyz + n * g.params.y * width * dist, 1.0);
     var o: VOut;
     o.clip = g.view_proj * world;

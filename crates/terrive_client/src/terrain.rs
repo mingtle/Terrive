@@ -67,7 +67,17 @@ pub fn height(x: f32, z: f32) -> f32 {
     // 남쪽은 바다: 해변 너머로 땅이 물 밑으로 가라앉는다
     let sea = smoothstep(0.42, 0.62, z / r.max(1.0)) * smoothstep(FLAT - 80.0, FLAT, z);
     let h = (hills + mountains) * (1.0 - sea) - 6.0 * sea;
-    if edge < FLAT { -0.05 } else { h }
+    // 해변 너머 마을 앞바다도 물 밑으로 (파도가 낮아질 때 땅이 비치지 않게)
+    let offshore = smoothstep(
+        terrive_shared::city::SEA_Z + 4.0,
+        terrive_shared::city::SEA_Z + 20.0,
+        z,
+    );
+    if edge < FLAT {
+        -0.05 - 3.0 * offshore
+    } else {
+        h.min(-0.05 - 3.0 * offshore + h.max(0.0) * (1.0 - offshore))
+    }
 }
 
 fn normal(x: f32, z: f32) -> Vec3 {

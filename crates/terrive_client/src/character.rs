@@ -4,13 +4,13 @@
 //! 모델이 없으면 기본 도형으로 조립한 2등신 캐릭터를 그린다.
 
 use terrive_math::{Mat4, Vec3};
-use terrive_render::{Draw, Rgb};
+use terrive_render::{Draw, DrawList, Rgb, Skin};
 use terrive_shared::components::{Motion, Pose, Transform};
 use terrive_shared::map::SEAT_HEIGHT;
 
 use crate::Meshes;
 use crate::components::{Accessory, CharacterLook, WalkAnim};
-use crate::models::{CharacterRig, Feature, Tint};
+use crate::models::{CharacterRig, Feature, HandShape, Paint, Tint};
 use crate::skeleton::{self, Blend, Bone, Drive};
 
 const EYE: Rgb = [0.08, 0.06, 0.10];
@@ -42,7 +42,7 @@ pub fn draw(
     stance: Stance,
     meshes: &Meshes,
     rig: Option<&CharacterRig>,
-    out: &mut Vec<Draw>,
+    out: &mut DrawList,
 ) {
     match rig {
         Some(rig) => draw_rigged(t, look, anim, motion, stance, meshes, rig, out),
@@ -50,14 +50,30 @@ pub fn draw(
     }
 }
 
-/// 바지 색: 옷 색을 어둡게, 남색 쪽으로
-fn pants_color(outfit: Rgb) -> Rgb {
-    let navy = [0.20, 0.23, 0.38];
-    [0, 1, 2].map(|i| outfit[i] * 0.35 + navy[i] * 0.65)
+/// 주인공 모델로 그리는 마을 사람의 색: 모델에 칠해진 색(주인공의 색)을 그 사람의 색 쪽으로 바꾼다.
+/// 주인공의 피부·머리색을 기준 색으로 보고 그 비율만큼 곱한다 (그늘·안쪽 면 같은 명암은 그대로)
+fn recolor(own: Rgb, tint: Tint, look: &CharacterLook) -> Rgb {
+    use crate::components::{HAIRS, SKINS};
+    let scale =
+        |to: Rgb, from: Rgb| [0, 1, 2].map(|i| (own[i] * to[i] / from[i].max(1e-3)).min(1.2));
+    match tint {
+        Tint::Skin => scale(look.skin, SKINS[0]),
+        Tint::Hair => scale(look.hair, HAIRS[0]),
+        // 흰 교복 상의는 옷 색을 옅게 (파스텔)
+        Tint::Outfit => [0, 1, 2].map(|i| own[i] * (0.55 + 0.45 * look.outfit[i])),
+        // 치마는 바지 색처럼 옷 색을 어두운 남색 쪽으로
+        Tint::Pants => scale(pants_color(look.outfit), NAVY),
+        _ => own,
+    }
 }
 
-/// 두 눈 가운데 (모델 좌표): 깜빡일 때 이 높이를 중심으로 납작해진다
-const EYE_CENTER: Vec3 = Vec3::new(0.0, 1.41, 0.385);
+const NAVY: Rgb = [0.20, 0.23, 0.38];
+
+/// 바지 색: 옷 색을 어둡게, 남색 쪽으로
+fn pants_color(outfit: Rgb) -> Rgb {
+    [0, 1, 2].map(|i| outfit[i] * 0.35 + NAVY[i] * 0.65)
+}
+
 /// 모자 방울이 매달린 곳 (모델 좌표)
 const POMPOM_ROOT: Vec3 = Vec3::new(0.0, 1.9, -0.04);
 
@@ -127,7 +143,7 @@ fn draw_rigged(
     stance: Stance,
     meshes: &Meshes,
     rig: &CharacterRig,
-    out: &mut Vec<Draw>,
+    out: &mut DrawList,
 ) {
     let blend = anim
         .blend
@@ -138,53 +154,111 @@ fn draw_rigged(
         time: anim.clock,
         vertical: motion.vertical_speed,
         hip_height: rig.pivots[Bone::Hips.index()].y,
+        pivots: rig.pivots,
+        dynamics: anim.body,
     });
-    let base = Mat4::from_translation(t.position) * Mat4::from_rotation_y(t.yaw);
-    let bones = body.part_matrices_with(base, &rig.pivots);
+    // 온몸 기울기는 발을 중심으로 (빨라지면 앞으로, 돌면 안쪽으로 눕는다)
+    let lean = if blend.resting() > 0.5 || blend.climb > 0.5 {
+        Mat4::IDENTITY
+    } else {
+        Mat4::from_rotation_x(anim.body.lean_forward) * Mat4::from_rotation_z(anim.body.lean_side)
+    };
+    // 앞구르기: 웅크린 몸의 가운데(엉덩이 높이 절반)를 중심으로 한 바퀴
+    let roll = if anim.body.roll > 0.0 {
+        let p = anim.body.roll;
+        let turn = std::f32::consts::TAU * (p * p * (3.0 - 2.0 * p));
+        let c = Vec3::Y * (rig.pivots[Bone::Hips.index()].y * 0.5);
+        Mat4::from_translation(c) * Mat4::from_rotation_x(turn) * Mat4::from_translation(-c)
+    } else {
+        Mat4::IDENTITY
+    };
+    let lean = lean * roll;
+    let base = Mat4::from_translation(t.position) * Mat4::from_rotation_y(t.yaw) * lean;
+    let mut bones = body.part_matrices_with(base, &rig.pivots);
+    if anim.body.roll > 0.0 {
+        // 구르는 동안 머리나 몸이 땅 밑으로 들어가면 그만큼 온몸을 들어 올린다
+        let sink = t.position.y - lowest_point(&bones, &rig.pivots);
+        if sink > 0.0 {
+            bones =
+                body.part_matrices_with(Mat4::from_translation(Vec3::Y * sink) * base, &rig.pivots);
+        }
+    }
+    // 이 캐릭터의 뼈 변환들 (부위 정점이 뼈 번호로 골라 무게대로 섞는다)
+    let palette = out.add_palette(&bones);
     let pants = pants_color(look.outfit);
     let seed = personal_seed(look);
     // 손 흔들기·박수·춤 중에는 입을 벌리고 웃는다
     let happy = blend.wave + blend.clap + blend.dance > 0.4;
-    let blink = Mat4::from_translation(EYE_CENTER)
+    let blink = Mat4::from_translation(rig.eye_center)
         * Mat4::from_scale(Vec3::new(
             1.0,
             1.0 - 0.9 * blink_amount(anim.clock, seed),
             1.0,
         ))
-        * Mat4::from_translation(-EYE_CENTER);
+        * Mat4::from_translation(-rig.eye_center);
     let pompom = pompom_swing(anim, motion, &blend, seed);
+    let hands = HandShape::for_motion(&blend);
+    // 머리 모양: 내 캐릭터는 기본(첫째), 마을 사람은 생김새로 하나
+    let style = match (rig.paint, rig.hair_styles.len()) {
+        (_, 0) => 0,
+        (Paint::Own, _) => rig.hair_styles[0],
+        (_, n) => rig.hair_styles[(look_index(look) as usize / 12) % n],
+    };
+    let outfit = match (rig.paint, rig.outfits.len()) {
+        (_, 0) => 0,
+        (Paint::Own, _) => rig.outfits[0],
+        (_, n) => rig.outfits[(look_index(look) as usize / 36) % n],
+    };
+    let accessory = worn_accessory(look.accessory, style);
     for rp in &rig.parts {
         let feature = match rp.feature {
             Feature::None => Mat4::IDENTITY,
             Feature::Blink => blink,
             Feature::Pompom => pompom,
+            Feature::HairStyle(i) if i != style => continue,
+            Feature::HairStyle(_) => Mat4::IDENTITY,
+            Feature::Outfit(i) if i != outfit => continue,
+            Feature::Outfit(_) => Mat4::IDENTITY,
+            Feature::Hand(shape) if shape != hands => continue,
+            Feature::Hand(_) => Mat4::IDENTITY,
+            Feature::Face { expr, .. } if expr != anim.mood.current => continue,
+            Feature::Face { blink: true, .. } => blink,
+            Feature::Face { .. } => Mat4::IDENTITY,
             Feature::MouthSmile if happy => continue,
             Feature::MouthOpen if !happy => continue,
             Feature::MouthSmile | Feature::MouthOpen => Mat4::IDENTITY,
-            Feature::Glasses if look.accessory != Accessory::Glasses => continue,
-            Feature::Scarf if look.accessory != Accessory::Scarf => continue,
-            Feature::Backpack if look.accessory != Accessory::Backpack => continue,
+            Feature::Glasses if accessory != Accessory::Glasses => continue,
+            Feature::Scarf if accessory != Accessory::Scarf => continue,
+            Feature::Backpack if accessory != Accessory::Backpack => continue,
             Feature::Glasses | Feature::Scarf | Feature::Backpack => Mat4::IDENTITY,
         };
-        let color = match rp.tint {
-            Some(Tint::Skin) => look.skin,
-            Some(Tint::Outfit) | Some(Tint::Any) | Some(Tint::Wall) | Some(Tint::Roof) => {
-                look.outfit
-            }
-            Some(Tint::Pants) => pants,
-            Some(Tint::Hat) => look.hat,
-            Some(Tint::Hair) => look.hair,
-            None => rp.part.color,
+        let color = match (rig.paint, rp.tint) {
+            (Paint::Own, _) | (_, None) => rp.part.color,
+            (Paint::Recolor, Some(tint)) => recolor(rp.part.color, tint, look),
+            (Paint::Look, Some(tint)) => match tint {
+                Tint::Skin => look.skin,
+                Tint::Outfit | Tint::Any | Tint::Wall | Tint::Roof => look.outfit,
+                Tint::Pants => pants,
+                Tint::Hat => look.hat,
+                Tint::Hair => look.hair,
+            },
         };
+        let pre = feature * rp.part.local;
         out.push(Draw {
             mesh: rp.part.mesh,
-            transform: bones[rp.bone.index()] * feature * rp.part.local,
+            // 화면 밖 고르기용 (주로 따르는 뼈), 그리는 위치는 스키닝이 정한다
+            transform: bones[rp.bone.index()] * pre,
             color,
             // 만화풍: 몸 덩어리에는 외곽선, 눈·입 같은 얼굴 그림에는 없음
-            outline: rp.feature == Feature::None,
+            outline: rp.part.outline
+                && matches!(
+                    rp.feature,
+                    Feature::None | Feature::Hand(_) | Feature::HairStyle(_) | Feature::Outfit(_)
+                ),
             glow: 0.0,
             surface: rp.part.surface,
             material: toon_material(rp.part.material, rp.feature),
+            skin: Some(Skin { palette, pre }),
         });
     }
 
@@ -233,6 +307,7 @@ fn fishing_rod(
             glow: 0.0,
             surface: terrive_render::Surface::Solid,
             material: terrive_render::Material::Plain,
+            skin: None,
         })
     };
     let dir = Vec3::new(0.0, ROD_ANGLE.sin(), ROD_ANGLE.cos());
@@ -317,6 +392,7 @@ fn draw_primitive(
             glow: 0.0,
             surface: terrive_render::Surface::Solid,
             material: terrive_render::Material::Plain,
+            skin: None,
         })
     };
 
@@ -454,7 +530,9 @@ fn arm_angles(pose: Pose, side: f32, time: f32, walk_swing: f32) -> (f32, f32) {
         // 두 팔을 번갈아 위로
         Pose::Dance => (2.0 + (time * 6.0 + side * 1.6).sin() * 0.6, 0.0),
         // 앉으면 무릎 위에 손
-        Pose::Sit => (0.1, -0.7),
+        Pose::Sit | Pose::SitGround => (0.1, -0.7),
+        // 엎드리면 팔을 앞으로 (간단한 모델)
+        Pose::Lie => (0.1, -1.4),
         // 두 손으로 낚싯대를 앞에 쥔다
         Pose::Fish => (0.05, -1.05),
     }
@@ -464,7 +542,15 @@ fn arm_angles(pose: Pose, side: f32, time: f32, walk_swing: f32) -> (f32, f32) {
 fn toon_material(m: terrive_render::Material, feature: Feature) -> terrive_render::Material {
     use terrive_render::Material;
     match m {
-        Material::Skin if feature == Feature::None => Material::ToonSkin,
+        // 얼굴 그림(눈·입·볼터치)도 피부처럼 따뜻한 그늘을 받는다 (차가운 그늘이면 멍처럼 보인다)
+        Material::Skin => Material::ToonSkin,
+        _ if matches!(
+            feature,
+            Feature::Blink | Feature::MouthSmile | Feature::MouthOpen | Feature::Face { .. }
+        ) =>
+        {
+            Material::ToonSkin
+        }
         Material::Hair => Material::ToonHair,
         _ => Material::ToonCloth,
     }
@@ -488,4 +574,67 @@ mod tests {
             assert!(samples.iter().any(|&b| b > 0.95));
         }
     }
+}
+
+/// 실제로 걸치는 장신구: 등까지 내려오는 머리(긴 생머리·포니테일)는 책가방과 겹치니 목도리를 한다
+fn worn_accessory(wanted: Accessory, hair_style: u8) -> Accessory {
+    let long_back = matches!(
+        crate::models::HAIR_STYLES.get(hair_style as usize),
+        Some(&"long") | Some(&"pony")
+    );
+    if wanted == Accessory::Backpack && long_back {
+        Accessory::Scarf
+    } else {
+        wanted
+    }
+}
+
+#[cfg(test)]
+mod accessory_tests {
+    use super::*;
+
+    #[test]
+    fn long_hair_does_not_wear_a_backpack() {
+        let style = |name| {
+            crate::models::HAIR_STYLES
+                .iter()
+                .position(|s| *s == name)
+                .unwrap() as u8
+        };
+        assert_eq!(
+            worn_accessory(Accessory::Backpack, style("long")),
+            Accessory::Scarf
+        );
+        assert_eq!(
+            worn_accessory(Accessory::Backpack, style("pony")),
+            Accessory::Scarf
+        );
+        assert_eq!(
+            worn_accessory(Accessory::Backpack, style("bob")),
+            Accessory::Backpack
+        );
+        assert_eq!(
+            worn_accessory(Accessory::Glasses, style("long")),
+            Accessory::Glasses
+        );
+    }
+}
+
+/// 자세를 잡은 몸에서 가장 낮은 곳 (관절은 살 두께만큼, 머리는 머리통 크기만큼 둥글게 본다)
+fn lowest_point(
+    bones: &[Mat4; skeleton::BONE_COUNT],
+    pivots: &[Vec3; skeleton::BONE_COUNT],
+) -> f32 {
+    let mut low = f32::INFINITY;
+    for bone in skeleton::BONES {
+        let i = bone.index();
+        let (point, radius) = match bone {
+            // 머리 관절은 목: 머리통 가운데는 그 위로
+            Bone::Head => (pivots[i] + Vec3::Y * 0.17, 0.19),
+            Bone::Hair | Bone::Skirt => continue,
+            _ => (pivots[i], 0.07),
+        };
+        low = low.min(bones[i].transform_point(point).y - radius);
+    }
+    low
 }

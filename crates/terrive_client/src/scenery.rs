@@ -84,8 +84,9 @@ const BOOKS: [Rgb; 4] = [
 ];
 const BEDDING: Rgb = [0.65, 0.80, 0.98];
 const PILLOW: Rgb = [1.0, 1.0, 1.0];
-const WATER: Rgb = [0.30, 0.62, 0.92];
-const WATER_DEEP: Rgb = [0.20, 0.48, 0.85];
+/// 깊은 물빛 (물가 쪽 얕은 물빛은 셰이더가 섞는다)
+const POND_DEEP: Rgb = [0.09, 0.27, 0.27];
+const LAKE_DEEP: Rgb = [0.06, 0.2, 0.22];
 const SAND: Rgb = [0.90, 0.82, 0.62];
 const REED: Rgb = [0.45, 0.62, 0.25];
 const AWNING: [Rgb; 2] = [[0.95, 0.40, 0.35], [1.0, 1.0, 1.0]];
@@ -113,55 +114,71 @@ fn part(mesh: MeshId, pos: Vec3, scale: Vec3, color: Rgb, outline: bool) -> Part
     }
 }
 
-/// 연못: 모래 둑, 물, 가운데 더 깊은 물, 갈대
-fn pond_parts(meshes: &Meshes) -> Vec<Part> {
-    let r = POND_RADIUS;
+/// 호수·연못: 물가 모래, 물 (물가는 얕은 물빛, 가운데는 짙다), 물가에 무리 지은 갈대
+#[allow(clippy::too_many_arguments)]
+fn water_body_parts(
+    meshes: &Meshes,
+    water: MeshId,
+    bank: MeshId,
+    r: f32,
+    inset: f32,
+    salt: u32,
+    deep: Rgb,
+    reeds: usize,
+) -> Vec<Part> {
     let mut parts = vec![
-        part(
-            meshes.sphere,
-            Vec3::Y * -0.02,
-            Vec3::new((r + 0.8) * 2.0, 0.1, (r + 0.8) * 2.0),
-            SAND,
-            false,
-        )
-        .material(terrive_render::Material::Sand),
-        part(
-            meshes.sphere,
-            Vec3::Y * 0.0,
-            Vec3::new(r * 2.0, 0.12, r * 2.0),
-            WATER,
-            false,
-        )
-        .surface(Surface::Water),
-        part(
-            meshes.sphere,
-            Vec3::Y * 0.01,
-            Vec3::new(r * 1.1, 0.12, r * 1.1),
-            WATER_DEEP,
-            false,
-        )
-        .surface(Surface::Water),
+        part(bank, Vec3::ZERO, Vec3::ONE, SAND, false).material(terrive_render::Material::Sand),
+        part(water, Vec3::ZERO, Vec3::ONE, deep, false).surface(Surface::Water),
     ];
-    for i in 0..9 {
-        let a = i as f32 * 0.7 + 2.2;
-        let at = Vec3::new(a.cos() * (r + 0.3), 0.45, a.sin() * (r + 0.3));
-        if i % 3 == 1 {
-            continue;
-        }
-        for k in 0..3 {
-            parts.push(
-                part(
-                    meshes.cube,
-                    at + Vec3::new(k as f32 * 0.15 - 0.15, k as f32 * 0.08, 0.0),
-                    Vec3::new(0.06, 0.9 + k as f32 * 0.15, 0.06),
-                    REED,
-                    true,
-                )
-                .surface(Surface::Foliage),
-            );
+    // 갈대: 물가 몇 군데에 무리 지어 (둘레를 고르게 두르지 않게)
+    let mut rng = terrive_core::Rng::new(0x7265_6564 ^ salt as u64);
+    let groups = reeds.div_ceil(6).max(1);
+    for gi in 0..groups {
+        let center = rng.range(0.0, std::f32::consts::TAU);
+        let spread = rng.range(0.15, 0.4) * 6.0 / r.max(6.0);
+        for _ in 0..6.min(reeds - gi * 6) {
+            let a = center + rng.range(-spread, spread);
+            let edge = crate::water::shore_radius(r, inset, a, salt) + rng.range(-0.3, 0.35);
+            let at = Vec3::new(a.cos() * edge, 0.0, a.sin() * edge);
+            let tall = rng.range(1.6, 2.6);
+            let w = rng.range(0.22, 0.38);
+            let mesh = meshes.grass_patches[rng.next_u64() as usize % meshes.grass_patches.len()];
+            let mut p = part(mesh, at, Vec3::new(w, tall, w), REED, false)
+                .surface(Surface::Foliage)
+                .material(terrive_render::Material::Blades);
+            p.local = Mat4::from_translation(at)
+                * Mat4::from_rotation_y(rng.range(0.0, std::f32::consts::TAU))
+                * Mat4::from_scale(Vec3::new(w, tall, w));
+            parts.push(p);
         }
     }
     parts
+}
+
+fn pond_parts(meshes: &Meshes) -> Vec<Part> {
+    water_body_parts(
+        meshes,
+        meshes.pond_water,
+        meshes.pond_bank,
+        POND_RADIUS,
+        crate::POND_INSET,
+        crate::POND_SALT,
+        POND_DEEP,
+        12,
+    )
+}
+
+fn lake_parts(meshes: &Meshes) -> Vec<Part> {
+    water_body_parts(
+        meshes,
+        meshes.lake_water,
+        meshes.lake_bank,
+        terrive_shared::city::LAKE_RADIUS,
+        crate::LAKE_INSET,
+        crate::LAKE_SALT,
+        LAKE_DEEP,
+        60,
+    )
 }
 
 /// 낚시터 매점 가판대: 계산대와 줄무늬 차양
@@ -210,7 +227,7 @@ fn stall_parts(meshes: &Meshes, awning: [Rgb; 2], goods: Goods) -> Vec<Part> {
             meshes.sphere,
             Vec3::new(0.3, 1.1, 0.0),
             Vec3::new(0.5, 0.18, 0.2),
-            WATER_DEEP,
+            [0.20, 0.48, 0.85],
             true,
         )),
         // 씨앗 봉투와 작은 화분
@@ -373,6 +390,7 @@ pub fn festival_draws(meshes: &Meshes, time: f32, out: &mut Vec<terrive_render::
             glow: 0.0,
             surface: terrive_render::Surface::Solid,
             material: terrive_render::Material::Plain,
+            skin: None,
         });
         tops.push(at + Vec3::Y * 3.1);
     }
@@ -392,6 +410,7 @@ pub fn festival_draws(meshes: &Meshes, time: f32, out: &mut Vec<terrive_render::
                 glow: 0.9,
                 surface: terrive_render::Surface::Solid,
                 material: terrive_render::Material::Plain,
+                skin: None,
             });
         }
     }
@@ -435,28 +454,6 @@ fn street_lamp_parts(meshes: &Meshes) -> Vec<Part> {
 fn spawn_model(world: &mut World, zone: u16, transform: Transform, parts: Vec<Part>) {
     let range = crate::components::ViewRange(crate::components::view_range(&parts));
     world.spawn_with((transform, Model { parts }, InZone(zone), range));
-}
-
-fn pond_like_parts(meshes: &Meshes, r: f32) -> Vec<Part> {
-    let mut parts = pond_parts(meshes);
-    // 연못 모양을 반지름 r로 키운다 (갈대는 그대로 크기, 둘레로 옮긴다)
-    let k = r / POND_RADIUS;
-    for p in &mut parts {
-        let c = &p.local.cols;
-        let at = Vec3::new(c[3][0], c[3][1], c[3][2]);
-        if p.surface == Surface::Water {
-            // 큰 호수는 깊어 더 짙다
-            p.color = [p.color[0] * 0.55, p.color[1] * 0.7, p.color[2] * 0.75];
-        }
-        if p.surface == Surface::Foliage {
-            p.local = Mat4::from_translation(
-                Vec3::new(at.x * k, 0.0, at.z * k) - Vec3::new(at.x, 0.0, at.z),
-            ) * p.local;
-        } else {
-            p.local = Mat4::from_scale(Vec3::new(k, 1.0, k)) * p.local;
-        }
-    }
-    parts
 }
 
 /// 도시 길: 보도, 차도, 가운데 선 (교차로 앞에서 끊긴다), 길 끝의 횡단보도
@@ -579,41 +576,33 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
     // 해변 모래밭과 바다 (수평선까지)
     {
         use terrive_shared::city::{BEACH_Z, SEA_Z};
-        let half = terrive_shared::WORLD_HALF;
-        let sand_d = SEA_Z - BEACH_Z + 1.0;
         spawn_model(
             world,
             OUTDOOR,
             Transform::default(),
             vec![
+                // 모래밭 (물가로 갈수록 젖어 짙다)
                 part(
-                    meshes.quad,
-                    Vec3::new(0.0, 0.01, BEACH_Z - 1.0 + sand_d / 2.0),
-                    Vec3::new(half * 2.0 + 6.0, 1.0, sand_d),
+                    meshes.beach,
+                    Vec3::new(0.0, 0.0, BEACH_Z - 1.0),
+                    Vec3::ONE,
                     BEACH_SAND,
                     false,
                 )
                 .material(terrive_render::Material::Sand),
-                // 물가: 젖어서 짙은 모래, 밀려드는 하얀 물거품
+                // 물가 띠: 얕은 물빛, 밀려오는 파도와 물거품
                 part(
-                    meshes.quad,
-                    Vec3::new(0.0, 0.015, SEA_Z - 3.0),
-                    Vec3::new(half * 2.0 + 6.0, 1.0, 6.0),
-                    WET_SAND,
-                    false,
-                )
-                .material(terrive_render::Material::Sand),
-                part(
-                    meshes.quad,
-                    Vec3::new(0.0, 0.035, SEA_Z + 0.35),
-                    Vec3::new(half * 2.0 + 6.0, 1.0, 1.1),
-                    FOAM,
+                    meshes.sea_strip,
+                    Vec3::new(0.0, 0.0, SEA_Z),
+                    Vec3::ONE,
+                    SEA,
                     false,
                 )
                 .surface(Surface::Water),
+                // 그 너머 수평선까지 넓은 바다
                 part(
                     meshes.quad,
-                    Vec3::new(0.0, 0.03, SEA_Z + 1500.0),
+                    Vec3::new(0.0, -0.02, SEA_Z + crate::SEA_STRIP - 2.0 + 1500.0),
                     Vec3::new(4000.0, 1.0, 3000.0),
                     SEA,
                     false,
@@ -761,7 +750,7 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
         world,
         OUTDOOR,
         Transform::at(terrive_shared::city::LAKE_CENTER),
-        pond_like_parts(meshes, terrive_shared::city::LAKE_RADIUS),
+        lake_parts(meshes),
     );
 
     spawn_model(
@@ -770,6 +759,15 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
         Transform::at(POND_CENTER),
         pond_parts(meshes),
     );
+    // 간판 판 (이름 글자는 hud가 판 앞면에 그린다)
+    for sign in crate::signs::all(map) {
+        spawn_model(
+            world,
+            OUTDOOR,
+            Transform::default(),
+            crate::signs::parts(&sign, meshes),
+        );
+    }
     crate::nature::spawn_all(world, map);
     spawn_model(world, OUTDOOR, Transform::at(FISHING_STALL), fish_stall);
     spawn_model(world, OUTDOOR, Transform::at(SEED_STALL), seed_stall);
@@ -804,8 +802,9 @@ pub fn spawn(world: &mut World, map: &WorldMap, meshes: &Meshes) {
     }
 }
 
-/// 나무 메시(크기 1 = 높이 6.5m 안팎)를 지도의 나무 크기에 맞추는 비율
-const TREE_SCALE: f32 = 0.85;
+/// 나무 메시(크기 1 = 높이 6.5m 안팎)를 지도의 나무 크기에 맞추는 비율.
+/// 실제 가로수·공원 나무처럼 9~11m: 사람(1.5~1.8m)이 나무 밑에서 작아 보이게
+const TREE_SCALE: f32 = 1.3;
 const LEAF_TINTS: [Rgb; 4] = [
     [1.0, 1.0, 1.0],
     [0.88, 1.0, 0.85],
@@ -921,8 +920,6 @@ const LANE_LINE: Rgb = [0.95, 0.82, 0.35];
 const ZEBRA: Rgb = [0.95, 0.95, 0.93];
 // 바다: 깊은 청록 (하늘이 비쳐 더 푸르게 보인다)
 const SEA: Rgb = [0.05, 0.2, 0.26];
-const WET_SAND: Rgb = [0.62, 0.56, 0.48];
-const FOAM: Rgb = [0.92, 0.94, 0.95];
 const BEACH_SAND: Rgb = [1.08, 0.98, 0.80];
 
 /// 도시 빌딩: 유리창이 줄지은 벽(셰이더가 층·칸을 그린다), 높으면 위층이 들어간다.

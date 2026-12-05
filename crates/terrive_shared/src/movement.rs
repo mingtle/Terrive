@@ -6,10 +6,27 @@ use terrive_math::{Vec3, lerp_angle};
 
 use crate::components::{Action, InZone, Motion, MoveInput, Mover, Transform};
 use crate::map::{
-    Rect, SEAT_REACH, SharedMap, WorldMap, ZoneDef, ZoneId, ZoneKind, horizontal_distance,
+    Nearby, Rect, SEAT_REACH, SharedMap, Solid, WorldMap, ZoneDef, ZoneId, ZoneKind,
+    horizontal_distance,
 };
 
+/// 올라갈 때 중력 (점프 키를 누르고 있을 때)
 pub const GRAVITY: f32 = 20.0;
+/// 점프 키를 일찍 떼면 더 세게 당겨 낮게 뛴다
+const SHORT_HOP_GRAVITY: f32 = 48.0;
+/// 내려올 때는 더 빨리 떨어진다 (둥실 뜨지 않고 시원하게 착지)
+const FALL_GRAVITY: f32 = 32.0;
+const MAX_FALL_SPEED: f32 = 30.0;
+/// 땅에서 빨라지는 정도 (m/s²): 걷기 속력까지 약 0.2초
+const GROUND_ACCEL: f32 = 28.0;
+/// 손을 떼면 서는 정도: 달리다 멈추면 살짝 미끄러진다
+const GROUND_DECEL: f32 = 30.0;
+/// 반대쪽으로 꺾을 때 (발로 버티며 방향을 바꾼다)
+const TURN_DECEL: f32 = 55.0;
+/// 공중에서는 조금만 조종된다 (뛴 기세가 이어진다)
+const AIR_ACCEL: f32 = 9.0;
+/// 점프를 미리 눌러 둘 수 있는 시간
+const JUMP_BUFFER: f32 = 0.15;
 
 /// 구역마다 지도 밖에서 더해진 장애물 (집에 놓은 가구 등).
 /// 서버와 클라이언트가 같은 내용을 가져야 예측이 서버 판정과 맞는다.
@@ -21,7 +38,9 @@ impl ZoneObstacles {
         self.0.get(&zone).map_or(&[], Vec::as_slice)
     }
 }
-const TURN_RATE: f32 = 12.0;
+/// 몸을 돌리는 빠르기 (땅, 공중)
+const TURN_RATE: f32 = 14.0;
+const AIR_TURN_RATE: f32 = 5.0;
 
 /// MoveInput을 가진 모든 Mover를 한 스텝 움직인다. 지도(SharedMap) 리소스가 필요하다.
 pub fn movement_system(world: &mut World, dt: f32) {
@@ -71,6 +90,34 @@ pub fn step(
     extra: &[Rect],
     dt: f32,
 ) {
+    // 몸 둘레 장애물만 골라 본다 (고르는 그릇은 스레드마다 하나를 다시 쓴다)
+    thread_local! {
+        static NEAR: std::cell::RefCell<Nearby> = std::cell::RefCell::new(Nearby::default());
+    }
+    let mut near = NEAR.with(|n| n.take());
+    if let Some(def) = map.zone(*zone) {
+        let reach = mover.body_radius + motion.velocity.length() * dt + NEAR_MARGIN;
+        def.nearby(t.position, reach, &mut near);
+    }
+    step_near(t, motion, zone, mover, input, map, extra, dt, &near);
+    NEAR.with(|n| n.replace(near));
+}
+
+/// 한 틱에 몸이 움직이거나 닿을 수 있는 거리보다 넉넉하게 (벽 타기·밀어내기 포함)
+const NEAR_MARGIN: f32 = 2.0;
+
+#[allow(clippy::too_many_arguments)]
+fn step_near(
+    t: &mut Transform,
+    motion: &mut Motion,
+    zone: &mut ZoneId,
+    mover: &Mover,
+    input: &MoveInput,
+    map: &WorldMap,
+    extra: &[Rect],
+    dt: f32,
+    near: &Nearby,
+) {
     let Some(def) = map.zone(*zone) else {
         // 없는 구역: 바깥 시작 지점으로 되돌린다
         *zone = crate::map::OUTDOOR;
@@ -101,6 +148,7 @@ pub fn step(
                 t.position = seat.position;
                 t.yaw = seat.yaw;
                 motion.vertical_speed = 0.0;
+                motion.velocity = Vec3::ZERO;
                 motion.ground_speed = 0.0;
                 motion.on_ground = true;
                 return;
@@ -111,36 +159,116 @@ pub fn step(
 
     let speed = if input.run {
         mover.run_speed
+    } else if input.walk {
+        mover.stroll_speed
     } else {
         mover.walk_speed
     };
 
-    if dir.length() > 0.01 {
-        t.position += dir * (speed * dt);
-        let target = dir.x.atan2(dir.z);
-        t.yaw = lerp_angle(t.yaw, target, (TURN_RATE * dt).min(1.0));
-        motion.ground_speed = speed * dir.length();
-    } else {
-        motion.ground_speed = 0.0;
+    let radius = mover.body_radius;
+    let floor_before = floor_at(t.position, &near.solids);
+    let grounded = t.position.y <= floor_before + 1e-4;
+
+    // 벽 타기 중: 벽에 붙어 오르내리고, 옆으로 옮기고, 꼭대기에서 올라서거나 박차고 뛴다
+    if motion.climb != Vec3::ZERO {
+        climb(t, motion, mover, input, dir, &near.solids, dt);
+        return;
     }
 
-    let grounded = t.position.y <= 0.0;
-    if input.jump && grounded {
+    // 수평: 목표 속도 쪽으로 가속한다 (땅에서는 빠르게, 공중에서는 조금만)
+    let target = dir * speed;
+    let rate = if !grounded {
+        AIR_ACCEL
+    } else if dir.length() <= 0.01 {
+        GROUND_DECEL
+    } else if target.dot(motion.velocity) < 0.0 {
+        TURN_DECEL
+    } else {
+        GROUND_ACCEL
+    };
+    let change = target - motion.velocity;
+    let most = rate * dt;
+    motion.velocity = if change.length() <= most {
+        target
+    } else {
+        motion.velocity + change.normalize() * most
+    };
+    motion.velocity.y = 0.0;
+    if dir.length() > 0.01 {
+        let turn = if grounded { TURN_RATE } else { AIR_TURN_RATE };
+        t.yaw = lerp_angle(t.yaw, dir.x.atan2(dir.z), (turn * dt).min(1.0));
+    }
+    let before = t.position;
+    t.position += motion.velocity * dt;
+
+    // 점프: 미리 눌러 둔 것도 땅에 닿으면 바로 뛴다
+    motion.jump_buffer = if input.jump {
+        JUMP_BUFFER
+    } else {
+        (motion.jump_buffer - dt).max(0.0)
+    };
+    // 벽 앞에서 벽 쪽으로 뛰면 벽에 붙는다 (점프 대신)
+    if motion.jump_buffer > 0.0
+        && grounded
+        && let Some(wall) = wall_ahead(t.position, radius, dir, &near.solids)
+    {
+        start_climb(t, motion, wall);
+        return;
+    }
+    if motion.jump_buffer > 0.0 && grounded {
         motion.vertical_speed = mover.jump_speed;
+        motion.jump_buffer = 0.0;
     }
-    motion.vertical_speed -= GRAVITY * dt;
+    let gravity = if motion.vertical_speed <= 0.0 {
+        FALL_GRAVITY
+    } else if input.jump_held {
+        GRAVITY
+    } else {
+        SHORT_HOP_GRAVITY
+    };
+    motion.vertical_speed = (motion.vertical_speed - gravity * dt).max(-MAX_FALL_SPEED);
+    let y_before = t.position.y;
     t.position.y += motion.vertical_speed * dt;
-    if t.position.y <= 0.0 {
-        t.position.y = 0.0;
-        motion.vertical_speed = 0.0;
-    }
-    motion.on_ground = t.position.y <= 0.0;
 
     for b in extra {
-        push_out_of_box(t, mover.body_radius, b);
+        push_out_of_box(t, radius, b);
     }
-    collide(t, mover.body_radius, def);
+    collide(t, radius, def, near);
+    push_out_of_solids(t, radius, y_before.max(t.position.y), &near.solids);
 
+    // 바닥: 땅이나 올라설 수 있는 것의 윗면. 걷던 중 조금 낮아지면 (지붕 비탈) 붙어 내려간다
+    let floor = floor_at(
+        Vec3::new(t.position.x, y_before.max(t.position.y), t.position.z),
+        &near.solids,
+    );
+    let snap = grounded && motion.vertical_speed <= 0.0 && t.position.y - floor < STEP;
+    if t.position.y <= floor || snap {
+        t.position.y = floor;
+        motion.vertical_speed = 0.0;
+    }
+    motion.on_ground = t.position.y <= floor + 1e-4;
+
+    // 공중에서 벽 쪽으로 밀면 벽을 잡는다
+    if !motion.on_ground
+        && let Some(wall) = wall_ahead(t.position, radius, dir, &near.solids)
+    {
+        start_climb(t, motion, wall);
+        return;
+    }
+
+    // 벽에 막힌 만큼 속도도 잃는다 (벽에 대고 달려도 속도가 쌓이지 않고, 벽을 따라 미끄러진다)
+    if dt > 0.0 {
+        let mut moved = (t.position - before) * (1.0 / dt);
+        moved.y = 0.0;
+        if moved.length() < motion.velocity.length() {
+            motion.velocity = moved;
+        }
+    }
+    motion.ground_speed = motion.velocity.length();
+
+    if t.position.y > 1.0 {
+        return; // 지붕 위에서는 문에 들어가지 않는다
+    }
     // 문: 트리거 영역에 들어가면 연결된 구역으로
     if let Some(door) = def
         .doors
@@ -151,13 +279,194 @@ pub fn step(
         t.position = door.to_position;
         t.yaw = door.to_yaw;
         motion.vertical_speed = 0.0;
+        motion.velocity = Vec3::ZERO;
         motion.on_ground = true;
     }
 }
 
-fn collide(t: &mut Transform, radius: f32, zone: &ZoneDef) {
+/// 이만큼 낮은 턱은 걸어서 올라선다
+const STEP: f32 = 0.35;
+/// 벽을 오르는 빠르기, 옆으로 옮기는 빠르기 (m/s)
+const CLIMB_SPEED: f32 = 2.6;
+const CLIMB_SIDE_SPEED: f32 = 1.5;
+/// 손이 꼭대기에 닿으면 (발에서 이만큼 위) 빠르게 끌어올린다
+const REACH: f32 = 1.3;
+const PULL_UP_SPEED: f32 = 4.5;
+/// 벽을 박차고 뛸 때 벽에서 멀어지는 빠르기
+const WALL_JUMP_PUSH: f32 = 5.5;
+
+/// 벽 하나에 닿은 정보
+#[derive(Debug, Clone, Copy)]
+struct Wall {
+    /// 벽 밖을 향하는 방향 (수평)
+    normal: Vec3,
+    /// 벽 위의 가장 가까운 점
+    contact: Vec3,
+    solid: usize,
+}
+
+/// (x, z)에서 설 수 있는 가장 높은 곳: 발보다 STEP 넘게 높은 것은 바닥이 아니다
+fn floor_at(p: Vec3, solids: &[Solid]) -> f32 {
+    solids
+        .iter()
+        .filter(|s| s.rect.grow(0.12).contains(p.x, p.z))
+        .map(|s| s.top_at(p.x, p.z))
+        .filter(|top| *top <= p.y + STEP)
+        .fold(0.0, f32::max)
+}
+
+/// 몸에 닿은, 오를 수 있는 벽 (가장 가까운 것). 벽 꼭대기가 발보다 `above` 넘게 높아야 한다
+fn touching_wall(p: Vec3, radius: f32, solids: &[Solid], above: f32) -> Option<Wall> {
+    let mut best: Option<(f32, Wall)> = None;
+    for (i, s) in solids.iter().enumerate() {
+        if !s.climbable {
+            continue;
+        }
+        let (cx, cz) = s.rect.clamp(p.x, p.z);
+        let (dx, dz) = (p.x - cx, p.z - cz);
+        let d = (dx * dx + dz * dz).sqrt();
+        if d < 1e-4 || d > radius + 0.12 || s.top_at(cx, cz) <= p.y + above {
+            continue;
+        }
+        if best.is_none_or(|(bd, _)| d < bd) {
+            let wall = Wall {
+                normal: Vec3::new(dx / d, 0.0, dz / d),
+                contact: Vec3::new(cx, 0.0, cz),
+                solid: i,
+            };
+            best = Some((d, wall));
+        }
+    }
+    best.map(|(_, w)| w)
+}
+
+/// 이동 방향이 벽을 똑바로 향하면 그 벽
+fn wall_ahead(p: Vec3, radius: f32, dir: Vec3, solids: &[Solid]) -> Option<Wall> {
+    if dir.length() < 0.3 {
+        return None;
+    }
+    touching_wall(p, radius, solids, STEP).filter(|w| dir.normalize().dot(w.normal) < -0.6)
+}
+
+fn start_climb(t: &mut Transform, motion: &mut Motion, wall: Wall) {
+    motion.climb = wall.normal;
+    motion.velocity = Vec3::ZERO;
+    motion.vertical_speed = 0.0;
+    motion.jump_buffer = 0.0;
+    motion.ground_speed = 0.0;
+    motion.on_ground = false;
+    t.yaw = (-wall.normal.x).atan2(-wall.normal.z);
+}
+
+/// 벽 타기 한 틱
+fn climb(
+    t: &mut Transform,
+    motion: &mut Motion,
+    mover: &Mover,
+    input: &MoveInput,
+    dir: Vec3,
+    solids: &[Solid],
+    dt: f32,
+) {
+    let radius = mover.body_radius;
+    let n = motion.climb;
+    let let_go = |motion: &mut Motion| {
+        motion.climb = Vec3::ZERO;
+        motion.vertical_speed = 0.0;
+    };
+    // 벽을 박차고 뒤로 뛴다
+    if input.jump {
+        motion.climb = Vec3::ZERO;
+        motion.velocity = n * WALL_JUMP_PUSH;
+        motion.vertical_speed = mover.jump_speed * 0.9;
+        motion.jump_buffer = 0.0;
+        t.yaw = n.x.atan2(n.z);
+        return;
+    }
+    // 벽 안쪽 방향과 벽을 따라가는 방향으로 입력을 나눈다
+    let into = dir.dot(-n);
+    let along = Vec3::new(-n.z, 0.0, n.x);
+    let side = dir.dot(along);
+    if into < -0.5 {
+        // 벽 반대로 밀면 놓는다
+        let_go(motion);
+        motion.velocity = n * 1.5;
+        return;
+    }
+    // 꼭대기에 올라설 때까지는 벽을 놓지 않는다 (발이 꼭대기 바로 아래여도)
+    let Some(wall) = touching_wall(t.position, radius, solids, -1.0)
+        .or_else(|| {
+            // 붙어 있던 벽이 몸에서 살짝 멀어졌으면 다시 붙인다
+            let back = t.position - n * 0.1;
+            touching_wall(back, radius, solids, -1.0)
+        })
+        .filter(|w| w.normal.dot(n) > 0.7)
+    else {
+        // 벽 모서리를 지나쳤다
+        let_go(motion);
+        return;
+    };
+    let top = solids[wall.solid].top_at(wall.contact.x, wall.contact.z);
+    let pulling = t.position.y + REACH >= top;
+    let up = if into > 0.3 {
+        if pulling { PULL_UP_SPEED } else { CLIMB_SPEED }
+    } else if into < -0.2 {
+        -CLIMB_SPEED
+    } else {
+        0.0 // 매달려 있다
+    };
+    motion.vertical_speed = up;
+    t.position.y = (t.position.y + up * dt).max(0.0);
+    let slide = if into.abs() < 0.9 {
+        side * CLIMB_SIDE_SPEED
+    } else {
+        0.0
+    };
+    // 벽에 몸을 붙인다 (벽을 따라 옆으로 옮긴 뒤)
+    let p = wall.contact + along * (slide * dt) + n * (radius + 0.02);
+    t.position.x = p.x;
+    t.position.z = p.z;
+    t.yaw = (-n.x).atan2(-n.z);
+    motion.climb = wall.normal;
+    motion.ground_speed = 0.0;
+    motion.on_ground = false;
+    if t.position.y <= 0.0 && up < 0.0 {
+        // 땅까지 내려왔다
+        let_go(motion);
+        motion.on_ground = true;
+        return;
+    }
+    if t.position.y >= top - 0.05 {
+        // 꼭대기: 위로 올라선다
+        let inside = wall.contact - n * (radius + 0.15);
+        t.position.x = inside.x;
+        t.position.z = inside.z;
+        t.position.y = solids[wall.solid].top_at(inside.x, inside.z);
+        motion.climb = Vec3::ZERO;
+        motion.vertical_speed = 0.0;
+        motion.on_ground = true;
+    }
+}
+
+/// 발보다 STEP 넘게 높은 장애물에서 밀어낸다 (윗면에 서 있으면 밀지 않는다)
+fn push_out_of_solids(t: &mut Transform, radius: f32, feet: f32, solids: &[Solid]) {
+    for s in solids {
+        let (cx, cz) = s.rect.clamp(t.position.x, t.position.z);
+        if s.top_at(cx, cz) <= feet + STEP {
+            continue;
+        }
+        if s.rect.contains(t.position.x, t.position.z)
+            && s.top_at(t.position.x, t.position.z) <= feet + STEP
+        {
+            continue;
+        }
+        push_out_of_box(t, radius, &s.rect);
+    }
+}
+
+fn collide(t: &mut Transform, radius: f32, zone: &ZoneDef, near: &Nearby) {
     // 원기둥 장애물에서 밀어내기
-    for (center, r) in &zone.circles {
+    for (center, r) in &near.circles {
         let dx = t.position.x - center.x;
         let dz = t.position.z - center.z;
         let min = r + radius;
@@ -169,7 +478,7 @@ fn collide(t: &mut Transform, radius: f32, zone: &ZoneDef) {
             t.position.z += dz * push;
         }
     }
-    for b in &zone.boxes {
+    for b in &near.boxes {
         push_out_of_box(t, radius, b);
     }
 
@@ -272,8 +581,130 @@ mod tests {
             movement_system(&mut w, 0.05);
         }
         let t = w.get::<Transform>(e).unwrap();
-        assert!((t.position.z - 5.0).abs() < 1e-3, "1초에 걷기 속도만큼");
-        assert!(w.get::<Motion>(e).unwrap().on_ground);
+        // 처음 0.2초 남짓은 빨라지는 중이라 조금 덜 간다
+        assert!(t.position.z > 4.3 && t.position.z < 5.0, "{}", t.position.z);
+        let m = w.get::<Motion>(e).unwrap();
+        assert!(m.on_ground);
+        assert!((m.ground_speed - 5.0).abs() < 1e-3, "다 빨라지면 걷기 속력");
+    }
+
+    /// 걷기를 켜면 천천히 걷고, 달리기 키가 걷기보다 먼저다.
+    /// 바닥에 앉기·엎드리기는 그 자리에서 유지되고, 움직이면 풀린다
+    #[test]
+    fn walk_toggle_and_resting_in_place() {
+        let slow = MoveInput {
+            walk: true,
+            ..walk(0.0, 1.0)
+        };
+        let (mut w, e) = world_with(map_with(open_field(), vec![]), slow);
+        for _ in 0..20 {
+            movement_system(&mut w, 0.05);
+        }
+        assert!((w.get::<Motion>(e).unwrap().ground_speed - 2.0).abs() < 1e-3);
+        w.insert(e, MoveInput { run: true, ..slow });
+        for _ in 0..20 {
+            movement_system(&mut w, 0.05);
+        }
+        assert!((w.get::<Motion>(e).unwrap().ground_speed - 9.0).abs() < 1e-3);
+        for action in [Action::SitGround, Action::Lie] {
+            w.insert(
+                e,
+                MoveInput {
+                    action,
+                    ..Default::default()
+                },
+            );
+            for _ in 0..30 {
+                movement_system(&mut w, 0.05);
+            }
+            assert_eq!(w.get::<Motion>(e).unwrap().action, action);
+            w.insert(
+                e,
+                MoveInput {
+                    action,
+                    ..walk(1.0, 0.0)
+                },
+            );
+            movement_system(&mut w, 0.05);
+            assert_eq!(w.get::<Motion>(e).unwrap().action, Action::None);
+        }
+    }
+
+    /// 손을 떼면 바로 서지 않고 조금 미끄러지다 선다
+    #[test]
+    fn slows_down_with_momentum() {
+        let (mut w, e) = world_with(map_with(open_field(), vec![]), walk(0.0, 1.0));
+        for _ in 0..20 {
+            movement_system(&mut w, 0.05);
+        }
+        w.insert(e, MoveInput::default());
+        let z0 = w.get::<Transform>(e).unwrap().position.z;
+        movement_system(&mut w, 0.05);
+        let m = *w.get::<Motion>(e).unwrap();
+        assert!(m.ground_speed > 0.0 && m.ground_speed < 5.0, "줄어드는 중");
+        for _ in 0..10 {
+            movement_system(&mut w, 0.05);
+        }
+        let z1 = w.get::<Transform>(e).unwrap().position.z;
+        assert!(z1 > z0 + 0.2 && z1 < z0 + 1.0, "조금 미끄러짐: {}", z1 - z0);
+        assert_eq!(w.get::<Motion>(e).unwrap().ground_speed, 0.0, "결국 선다");
+    }
+
+    /// 점프 키를 오래 누르면 높이, 짧게 누르면 낮게 뛴다
+    #[test]
+    fn held_jump_goes_higher() {
+        let peak = |held: bool| {
+            let (mut w, e) = world_with(
+                map_with(open_field(), vec![]),
+                MoveInput {
+                    jump: true,
+                    jump_held: true,
+                    ..Default::default()
+                },
+            );
+            movement_system(&mut w, 1.0 / 60.0);
+            w.insert(
+                e,
+                MoveInput {
+                    jump_held: held,
+                    ..Default::default()
+                },
+            );
+            let mut top: f32 = 0.0;
+            for _ in 0..120 {
+                movement_system(&mut w, 1.0 / 60.0);
+                top = top.max(w.get::<Transform>(e).unwrap().position.y);
+            }
+            top
+        };
+        let (high, low) = (peak(true), peak(false));
+        assert!(high > 1.1 && high < 1.5, "높이 뛰기: {high}");
+        assert!(low < high * 0.6, "낮게 뛰기: {low} / {high}");
+    }
+
+    /// 착지 직전에 누른 점프도 땅에 닿자마자 뛴다
+    #[test]
+    fn buffered_jump_fires_on_landing() {
+        let (mut w, e) = world_with(map_with(open_field(), vec![]), MoveInput::default());
+        w.insert(e, Transform::at(Vec3::new(0.0, 0.15, 0.0)));
+        w.insert(
+            e,
+            MoveInput {
+                jump: true,
+                ..Default::default()
+            },
+        );
+        movement_system(&mut w, 1.0 / 60.0);
+        w.insert(e, MoveInput::default());
+        let mut jumped = false;
+        let mut landed = false;
+        for _ in 0..30 {
+            movement_system(&mut w, 1.0 / 60.0);
+            let m = *w.get::<Motion>(e).unwrap();
+            landed |= m.on_ground;
+            jumped |= landed && m.vertical_speed > 0.0;
+        }
+        assert!(jumped, "미리 누른 점프가 착지 때 나감");
     }
 
     #[test]
@@ -392,6 +823,183 @@ mod tests {
         assert_eq!(w.get::<Transform>(e).unwrap().position.y, 0.0);
     }
 
+    fn run_ticks(w: &mut World, n: usize) {
+        for _ in 0..n {
+            movement_system(w, 1.0 / 60.0);
+        }
+    }
+
+    /// 벽(4m 집)으로 뛰어 붙어 기어오르고, 꼭대기에서 지붕 위로 올라선다
+    #[test]
+    fn climbs_wall_and_pulls_up_onto_roof() {
+        let mut zone = open_field();
+        zone.solids
+            .push(Solid::flat(Rect::new(-5.0, 2.0, 5.0, 8.0), 4.0, true));
+        let (mut w, e) = world_with(map_with(zone, vec![]), walk(0.0, 1.0));
+        run_ticks(&mut w, 60);
+        assert!(
+            w.get::<Transform>(e).unwrap().position.z < 2.0,
+            "벽 앞에서 멈춤"
+        );
+        assert_eq!(
+            w.get::<Motion>(e).unwrap().climb,
+            Vec3::ZERO,
+            "그냥 걸어서는 안 붙는다"
+        );
+        w.insert(
+            e,
+            MoveInput {
+                jump: true,
+                ..walk(0.0, 1.0)
+            },
+        );
+        run_ticks(&mut w, 1);
+        let m = *w.get::<Motion>(e).unwrap();
+        assert!(
+            (m.climb - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-3,
+            "벽에 붙음: {m:?}"
+        );
+        // 손을 떼면 매달려 있다
+        w.insert(e, MoveInput::default());
+        run_ticks(&mut w, 30);
+        let y = w.get::<Transform>(e).unwrap().position.y;
+        assert!(y.abs() < 1e-3 && w.get::<Motion>(e).unwrap().climb != Vec3::ZERO);
+        // 계속 밀면 올라가 지붕 위에 선다
+        w.insert(e, walk(0.0, 1.0));
+        run_ticks(&mut w, 150);
+        let t = *w.get::<Transform>(e).unwrap();
+        let m = *w.get::<Motion>(e).unwrap();
+        assert!((t.position.y - 4.0).abs() < 1e-3, "지붕 위: {t:?}");
+        assert!(t.position.z > 2.0 && m.on_ground && m.climb == Vec3::ZERO);
+        // 지붕 끝에서 걸어 나가면 떨어져 땅에 내려온다
+        w.insert(e, walk(0.0, -1.0));
+        run_ticks(&mut w, 120);
+        let t = *w.get::<Transform>(e).unwrap();
+        assert!(t.position.y == 0.0 && t.position.z < 2.0, "{t:?}");
+    }
+
+    /// 벽에서 점프하면 벽을 박차고 뒤로 뛴다
+    #[test]
+    fn wall_jump_pushes_away() {
+        let mut zone = open_field();
+        zone.solids
+            .push(Solid::flat(Rect::new(-5.0, 2.0, 5.0, 8.0), 10.0, true));
+        let (mut w, e) = world_with(map_with(zone, vec![]), walk(0.0, 1.0));
+        w.insert(e, Transform::at(Vec3::new(0.0, 0.0, 1.6)));
+        w.insert(
+            e,
+            MoveInput {
+                jump: true,
+                ..walk(0.0, 1.0)
+            },
+        );
+        run_ticks(&mut w, 1);
+        w.insert(e, walk(0.0, 1.0));
+        run_ticks(&mut w, 40);
+        let y = w.get::<Transform>(e).unwrap().position.y;
+        assert!(y > 1.0, "올라감: {y}");
+        w.insert(
+            e,
+            MoveInput {
+                jump: true,
+                ..Default::default()
+            },
+        );
+        run_ticks(&mut w, 1);
+        let m = *w.get::<Motion>(e).unwrap();
+        assert_eq!(m.climb, Vec3::ZERO);
+        assert!(m.velocity.z < -4.0 && m.vertical_speed > 4.0, "{m:?}");
+    }
+
+    /// 낮은 울타리(오를 수 없는 것)는 뛰어넘고, 벤치 위에는 올라설 수 있다
+    #[test]
+    fn hops_over_fence_and_stands_on_bench() {
+        let mut zone = open_field();
+        zone.solids
+            .push(Solid::flat(Rect::new(-5.0, 2.0, 5.0, 2.25), 0.95, false));
+        let (mut w, e) = world_with(map_with(zone, vec![]), walk(0.0, 1.0));
+        run_ticks(&mut w, 40);
+        assert!(
+            w.get::<Transform>(e).unwrap().position.z < 2.0,
+            "울타리에 막힘"
+        );
+        assert_eq!(
+            w.get::<Motion>(e).unwrap().climb,
+            Vec3::ZERO,
+            "울타리는 못 탄다"
+        );
+        // 달려와서 뛴다
+        w.insert(e, Transform::at(Vec3::new(0.0, 0.0, -2.0)));
+        w.insert(e, Motion::default());
+        run_ticks(&mut w, 30);
+        w.insert(
+            e,
+            MoveInput {
+                jump: true,
+                jump_held: true,
+                ..walk(0.0, 1.0)
+            },
+        );
+        run_ticks(&mut w, 1);
+        w.insert(
+            e,
+            MoveInput {
+                jump_held: true,
+                ..walk(0.0, 1.0)
+            },
+        );
+        run_ticks(&mut w, 90);
+        let t = *w.get::<Transform>(e).unwrap();
+        assert!(t.position.z > 3.0 && t.position.y == 0.0, "넘어감: {t:?}");
+
+        let mut zone = open_field();
+        zone.solids
+            .push(Solid::flat(Rect::new(-2.0, 0.5, 2.0, 3.0), 0.5, false));
+        let (mut w, e) = world_with(map_with(zone, vec![]), MoveInput::default());
+        w.insert(
+            e,
+            MoveInput {
+                jump: true,
+                ..walk(0.0, 1.0)
+            },
+        );
+        run_ticks(&mut w, 1);
+        w.insert(e, walk(0.0, 1.0));
+        run_ticks(&mut w, 15);
+        w.insert(e, MoveInput::default());
+        run_ticks(&mut w, 40);
+        let t = *w.get::<Transform>(e).unwrap();
+        assert!((t.position.y - 0.5).abs() < 1e-3, "벤치 위: {t:?}");
+        assert!(w.get::<Motion>(e).unwrap().on_ground);
+    }
+
+    /// 박공지붕 위를 걸으면 비탈을 따라 오르내린다
+    #[test]
+    fn walks_along_gable_roof() {
+        let mut zone = open_field();
+        zone.solids.push(Solid {
+            rect: Rect::new(-5.0, -4.0, 5.0, 4.0),
+            roof: crate::map::Roof::Gable {
+                eave: 4.0,
+                rise: 2.0,
+                ridge_z: 0.0,
+            },
+            climbable: true,
+        });
+        let (mut w, e) = world_with(map_with(zone, vec![]), walk(0.0, 1.0));
+        w.insert(e, Transform::at(Vec3::new(0.0, 4.0, -3.8)));
+        let mut top: f32 = 0.0;
+        for _ in 0..50 {
+            run_ticks(&mut w, 1);
+            top = top.max(w.get::<Transform>(e).unwrap().position.y);
+            assert!(
+                w.get::<Motion>(e).unwrap().on_ground,
+                "비탈에서 붕 뜨지 않는다"
+            );
+        }
+        assert!((top - 6.0).abs() < 0.15, "용마루: {top}");
+    }
+
     #[test]
     fn stays_inside_world() {
         let (mut w, e) = world_with(
@@ -406,5 +1014,112 @@ mod tests {
             movement_system(&mut w, 0.05);
         }
         assert!(w.get::<Transform>(e).unwrap().position.x <= 99.0);
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::map::OUTDOOR;
+
+    /// 격자로 가까운 장애물만 봐도 전부 보는 것과 결과가 똑같다 (서버·클라이언트 판정이 어긋나지 않게)
+    #[test]
+    fn grid_matches_full_scan() {
+        let map = WorldMap::build();
+        let mut plain = map.clone();
+        for z in &mut plain.zones {
+            z.grid = Default::default();
+        }
+        let mover = Mover::default();
+        // 도시 곳곳에서 출발해 달리고 뛰고 벽을 탄다
+        for (k, start) in [
+            (0.0, 0.0),
+            (40.0, 25.0),
+            (170.0, 80.0),
+            (-40.0, -300.0),
+            (20.0, -120.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut a = (
+                Transform::at(Vec3::new(start.0, 0.0, start.1)),
+                Motion::default(),
+                OUTDOOR,
+            );
+            let mut b = a;
+            for i in 0..3000 {
+                let ang = i as f32 * 0.004 + k as f32;
+                let input = MoveInput {
+                    direction: Vec3::new(ang.sin(), 0.0, ang.cos()),
+                    run: i % 300 < 200,
+                    jump: i % 37 == 0,
+                    jump_held: i % 37 < 20,
+                    ..Default::default()
+                };
+                step(
+                    &mut a.0,
+                    &mut a.1,
+                    &mut a.2,
+                    &mover,
+                    &input,
+                    &map,
+                    &[],
+                    1.0 / 60.0,
+                );
+                step(
+                    &mut b.0,
+                    &mut b.1,
+                    &mut b.2,
+                    &mover,
+                    &input,
+                    &plain,
+                    &[],
+                    1.0 / 60.0,
+                );
+                assert_eq!(a, b, "{k}번 출발 {i}틱에서 달라짐");
+            }
+        }
+    }
+
+    /// 실제 도시 지도에서 이동 한 틱이 얼마나 걸리는지 (cargo test --release -- --ignored --nocapture)
+    #[test]
+    #[ignore]
+    fn step_cost_on_city_map() {
+        let map = WorldMap::build();
+        let zone = map.zone(OUTDOOR).unwrap();
+        eprintln!(
+            "장애물: 원 {}, 상자 {}, 높이 있는 것 {}",
+            zone.circles.len(),
+            zone.boxes.len(),
+            zone.solids.len()
+        );
+        let mover = Mover::default();
+        let mut t = Transform::at(Vec3::new(30.0, 0.0, 30.0));
+        let mut m = Motion::default();
+        let mut z = OUTDOOR;
+        let n = 20_000;
+        let start = std::time::Instant::now();
+        for i in 0..n {
+            let a = i as f32 * 0.01;
+            let input = MoveInput {
+                direction: Vec3::new(a.sin(), 0.0, a.cos()),
+                run: true,
+                jump: i % 50 == 0,
+                ..Default::default()
+            };
+            step(
+                &mut t,
+                &mut m,
+                &mut z,
+                &mover,
+                &input,
+                &map,
+                &[],
+                1.0 / 60.0,
+            );
+        }
+        let per = start.elapsed().as_secs_f64() / n as f64 * 1e6;
+        eprintln!("한 틱: {per:.2}µs (위치 {:?})", t.position);
     }
 }

@@ -210,16 +210,20 @@ mod tests {
     #[test]
     fn server_disagreement_is_corrected() {
         let mut client = Predictor::new(Body::at(Vec3::ZERO));
-        for _ in 0..30 {
+        let mut server = Predictor::new(Body::at(Vec3::ZERO));
+        for i in 0..30 {
             client.predict(walk(0.0, 1.0), &field(vec![]), TICK_DT);
+            if i < 20 {
+                server.predict(walk(0.0, 1.0), &field(vec![]), TICK_DT);
+            }
         }
+        let expect_z = client.body.transform.position.z;
         // 서버에서는 20번 입력까지 처리했는데 무언가에 밀려 x로 1m 옆에 있다
-        let mut server_body = Body::at(Vec3::new(1.0, 0.0, 20.0 * TICK_DT * 5.0));
-        server_body.motion.ground_speed = 5.0;
+        let mut server_body = server.body;
+        server_body.transform.position.x += 1.0;
         let fix = client.reconcile(20, server_body, &field(vec![]), TICK_DT);
         assert!((fix.x - 1.0).abs() < 1e-4, "{fix:?}");
         assert!(fix.z.abs() < 1e-3);
-        let expect_z = 30.0 * TICK_DT * 5.0;
         assert!((client.body.transform.position.z - expect_z).abs() < 1e-3);
         assert_eq!(client.pending_count(), 10);
         assert_eq!(client.unacked(4).first().map(|f| f.seq), Some(27));

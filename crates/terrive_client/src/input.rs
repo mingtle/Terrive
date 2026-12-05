@@ -16,6 +16,8 @@ pub struct Input {
     pub right_mouse: bool,
     pub mouse_delta: (f32, f32),
     pub scroll: f32,
+    /// 걷기 키로 켠 천천히 걷기
+    pub walk_mode: bool,
 }
 
 impl Input {

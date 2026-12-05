@@ -231,6 +231,8 @@ pub const START_COINS: i64 = 1000;
 pub const MAX_STACK: u32 = 99;
 /// 가방 칸 수 (물건 종류 수)
 pub const MAX_SLOTS: usize = 24;
+/// 바닥에 놓인 물건을 주울 수 있는 거리 (m)
+pub const TAKE_REACH: f32 = 2.2;
 
 /// 지갑과 가방
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

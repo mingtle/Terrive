@@ -66,7 +66,7 @@ mod tests {
         for p in CHECKPOINTS.iter().chain([&START]) {
             assert!(p.x.abs() < zone.half_x - 2.0 && p.z.abs() < zone.half_z - 2.0);
             assert!(
-                !zone.boxes.iter().any(|b| b.grow(1.0).contains(p.x, p.z)),
+                !zone.blockers().any(|b| b.grow(1.0).contains(p.x, p.z)),
                 "깃발이 건물·가판대에 막혀 있음: {p:?}"
             );
             assert!(

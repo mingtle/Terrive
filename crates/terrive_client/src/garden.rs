@@ -42,6 +42,7 @@ fn draw(
         glow: 0.0,
         surface: terrive_render::Surface::Solid,
         material: terrive_render::Material::Plain,
+        skin: None,
     });
 }
 

@@ -263,7 +263,16 @@ impl Meadow {
                     .clamp(0.0, 0.999);
                 let color = BLADE_GREENS[(k * BLADE_GREENS.len() as f32) as usize];
                 let pick = (cell_hash(i, j, 4) * 997.0) as usize;
-                let mesh = meshes.grass_patches[pick % meshes.grass_patches.len()];
+                // 멀수록 성긴 조각 (멀리서는 풀잎 하나하나가 보이지 않는다)
+                let d2 = dx * dx + dz * dz;
+                let set = if d2 < 20.0 * 20.0 {
+                    &meshes.grass_patches
+                } else if d2 < 36.0 * 36.0 {
+                    &meshes.grass_patches_lod[0]
+                } else {
+                    &meshes.grass_patches_lod[1]
+                };
+                let mesh = set[pick % set.len()];
                 let yaw = (pick % 4) as f32 * FRAC_PI_2;
                 let scale = 0.8 + cell_hash(i, j, 5) * 0.45;
                 out.push(blade_draw(mesh, Vec3::new(x, 0.0, z), yaw, scale, color));
@@ -301,6 +310,7 @@ fn blade_draw(
         glow: 0.0,
         surface: p.surface,
         material: p.material,
+        skin: None,
     }
 }
 
@@ -314,7 +324,7 @@ fn grass(ground: &Ground, models: &Models, rng: &mut Rng, out: &mut Vec<(Vec3, f
         for _ in 0..n {
             let x = cx + rng.range(-1.1, 1.1);
             let z = cz + rng.range(-1.1, 1.1);
-            let scale = rng.range(0.9, 1.6);
+            let scale = rng.range(0.6, 1.0);
             let yaw = rng.range(0.0, TAU);
             if !ground.open(x, z, 0.1) {
                 continue;

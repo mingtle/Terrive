@@ -104,7 +104,7 @@ const ACCESSORIES: [Accessory; 4] = [
     Accessory::Scarf,
     Accessory::Backpack,
 ];
-const HAIRS: [Rgb; 5] = [
+pub const HAIRS: [Rgb; 5] = [
     [0.30, 0.20, 0.14],
     [0.12, 0.10, 0.10],
     [0.55, 0.35, 0.18],
@@ -132,7 +132,7 @@ const HATS: [Rgb; 8] = [
     [0.98, 0.85, 0.35],
     [0.85, 0.30, 0.55],
 ];
-const SKINS: [Rgb; 4] = [
+pub const SKINS: [Rgb; 4] = [
     [1.00, 0.84, 0.70],
     [0.92, 0.72, 0.56],
     [0.75, 0.55, 0.40],
@@ -173,6 +173,10 @@ pub struct WalkAnim {
     pub clock: f32,
     /// 동작별 비중 (처음 그릴 때 정해진다)
     pub blend: Option<crate::skeleton::Blend>,
+    /// 온몸 기울기와 착지 충격 (속도 변화·회전·착지에서 생긴다)
+    pub body: crate::skeleton::BodyDynamics,
+    /// 얼굴 표정
+    pub mood: crate::expression::Mood,
 }
 
 /// 이 클라이언트의 키보드·마우스로 조종되는 엔티티

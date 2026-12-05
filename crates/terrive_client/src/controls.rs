@@ -7,7 +7,9 @@
 use std::path::PathBuf;
 
 use terrive_platform::Key;
-use terrive_render::{Anchor, Overlay, Panel, Text};
+use terrive_render::{Anchor, Icon, Overlay, Panel, ShapeKind, Text};
+
+use crate::ui;
 
 /// 바꿀 수 있는 동작
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -17,27 +19,39 @@ pub enum Control {
     Left,
     Right,
     Run,
+    Walk,
     Jump,
+    SitDown,
+    LieDown,
     TurnLeft,
     TurnRight,
     Interact,
     Bag,
     BigMap,
+    Profile,
+    People,
+    Journal,
 }
 
 impl Control {
-    pub const ALL: [Control; 11] = [
+    pub const ALL: [Control; 17] = [
         Control::Forward,
         Control::Back,
         Control::Left,
         Control::Right,
         Control::Run,
+        Control::Walk,
         Control::Jump,
+        Control::SitDown,
+        Control::LieDown,
         Control::TurnLeft,
         Control::TurnRight,
         Control::Interact,
         Control::Bag,
         Control::BigMap,
+        Control::Profile,
+        Control::People,
+        Control::Journal,
     ];
 
     pub fn label(self) -> &'static str {
@@ -47,12 +61,18 @@ impl Control {
             Control::Left => "왼쪽으로",
             Control::Right => "오른쪽으로",
             Control::Run => "달리기",
+            Control::Walk => "걷기 (누를 때마다 켜고 끄기)",
             Control::Jump => "점프",
+            Control::SitDown => "제자리에 앉기",
+            Control::LieDown => "제자리에 엎드리기",
             Control::TurnLeft => "시점 왼쪽으로 돌리기",
             Control::TurnRight => "시점 오른쪽으로 돌리기",
-            Control::Interact => "상호작용 (앉기·가게·집·낚시)",
+            Control::Interact => "상호작용 (앉기·가게·집·낚시·줍기)",
             Control::Bag => "가방",
             Control::BigMap => "큰 지도",
+            Control::Profile => "내 정보",
+            Control::People => "사람들",
+            Control::Journal => "수첩 (오늘 할 일)",
         }
     }
 
@@ -64,12 +84,18 @@ impl Control {
             Control::Left => "left",
             Control::Right => "right",
             Control::Run => "run",
+            Control::Walk => "walk",
             Control::Jump => "jump",
+            Control::SitDown => "sit_down",
+            Control::LieDown => "lie_down",
             Control::TurnLeft => "turn_left",
             Control::TurnRight => "turn_right",
             Control::Interact => "interact",
             Control::Bag => "bag",
             Control::BigMap => "big_map",
+            Control::Profile => "profile",
+            Control::People => "people",
+            Control::Journal => "journal",
         }
     }
 
@@ -80,12 +106,18 @@ impl Control {
             Control::Left => Key::A,
             Control::Right => Key::D,
             Control::Run => Key::Shift,
+            Control::Walk => Key::Ctrl,
             Control::Jump => Key::Space,
+            Control::SitDown => Key::C,
+            Control::LieDown => Key::Z,
             Control::TurnLeft => Key::Q,
             Control::TurnRight => Key::E,
             Control::Interact => Key::F,
             Control::Bag => Key::I,
             Control::BigMap => Key::M,
+            Control::Profile => Key::P,
+            Control::People => Key::O,
+            Control::Journal => Key::J,
         }
     }
 }
@@ -200,23 +232,6 @@ impl Bindings {
         if let Err(e) = std::fs::write(&path, self.to_text()) {
             eprintln!("[controls] 저장 실패: {e}");
         }
-    }
-
-    /// 화면 아래 조작 안내
-    pub fn hint(&self) -> String {
-        let k = |c| self.key(c).name();
-        format!(
-            "{}{}{}{} 이동 · {} 달리기 · {} 점프 · 마우스 시점 · Enter 채팅 · 1 손 흔들기 · 2 박수 · 3 춤 · {} 상호작용 · {} 가방 · {} 지도 · Esc 메뉴",
-            k(Control::Forward),
-            k(Control::Left),
-            k(Control::Back),
-            k(Control::Right),
-            k(Control::Run),
-            k(Control::Jump),
-            k(Control::Interact),
-            k(Control::Bag),
-            k(Control::BigMap),
-        )
     }
 }
 
@@ -414,13 +429,6 @@ impl Menu {
         // 메뉴 위로 이름표·안내 글이 비치지 않게 다른 화면 글은 지운다
         out.clear();
         // 뒤 화면을 어둡게
-        out.panels.push(Panel {
-            x: 0.0,
-            y: 0.0,
-            width: w,
-            height: h,
-            color: [0.0, 0.0, 0.0, 0.55],
-        });
         let items: Vec<(String, String)> = match self.page {
             Page::Closed => Vec::new(),
             Page::Main => MAIN_ITEMS
@@ -428,7 +436,7 @@ impl Menu {
                 .enumerate()
                 .map(|(i, s)| {
                     let value = match i {
-                        2 => format!("◀ {:.1} ▶", bindings.sensitivity),
+                        2 => format!("◀  {:.1}  ▶", bindings.sensitivity),
                         3 => (if bindings.invert_y {
                             "켜짐"
                         } else {
@@ -457,102 +465,234 @@ impl Menu {
                 ])
                 .collect(),
         };
-        let title = match self.page {
-            Page::Keys => "조작 키 바꾸기",
-            _ => "메뉴",
-        };
-        let row_h = 40.0;
-        let panel_w = 520.0f32.min(w - 40.0);
-        let panel_h = 90.0 + row_h * items.len() as f32 + 40.0;
-        let x0 = (w - panel_w) / 2.0;
-        let y0 = ((h - panel_h) / 2.0).max(10.0);
-        out.panels.push(Panel {
-            x: x0,
-            y: y0,
-            width: panel_w,
-            height: panel_h,
-            color: [0.02, 0.025, 0.035, 0.97],
-        });
-        out.panels.push(Panel {
-            x: x0,
-            y: y0,
-            width: panel_w,
-            height: 4.0,
-            color: [0.95, 0.72, 0.30, 1.0],
-        });
-        let mut t = Text::new(
-            title,
-            Anchor::Screen {
-                x: x0 + 28.0,
-                y: y0 + 26.0,
-            },
-            26.0,
-            [1.0, 0.95, 0.85, 1.0],
+        if self.page == Page::Main {
+            self.draw_main(&items, w, h, out);
+        } else {
+            self.draw_keys(&items, w, h, out);
+        }
+    }
+
+    /// 첫 화면: 왼쪽에 제목, 오른쪽에 큰 그림표 칸들
+    fn draw_main(&mut self, items: &[(String, String)], w: f32, h: f32, out: &mut Overlay) {
+        // 왼쪽이 더 짙은 바탕
+        out.panels
+            .push(Panel::new(0.0, 0.0, w, h, [0.0, 0.002, 0.006, 0.93]).fade(1.0, 0.85, 0.75));
+        let tx = (w * 0.08).max(48.0);
+        let ty = h * 0.34;
+        ui::label(out, "일시정지", tx, ty, 34.0, ui::CREAM);
+        ui::ornament(out, tx, ty + 56.0, 260.0, ui::alpha(ui::GOLD, 0.6));
+        ui::label(out, "Terrive", tx + 2.0, ty + 70.0, 15.0, ui::GOLD);
+        ui::label(
+            out,
+            "잠깐 쉬어 가는 중이에요. 세상은 계속 흘러가요.",
+            tx + 2.0,
+            ty + 96.0,
+            13.0,
+            ui::DIM,
         );
-        t.pivot = (0.0, 0.0);
-        out.texts.push(t);
+        let icons = [
+            Icon::Play,
+            Icon::Keyboard,
+            Icon::Mouse,
+            Icon::Swap,
+            Icon::Power,
+        ];
+        // 오른쪽에 칸 (한 줄에 3개, 다음 줄 2개)
+        let tile = 132.0f32.min((w * 0.5 - 60.0) / 3.0);
+        let gap = 16.0;
+        let grid_w = tile * 3.0 + gap * 2.0;
+        let gx = (w * 0.56).max(tx + 320.0).min(w - grid_w - 30.0);
+        let gy = h / 2.0 - tile - gap / 2.0;
         for (i, (label, value)) in items.iter().enumerate() {
-            let y = y0 + 80.0 + i as f32 * row_h;
-            let rx = x0 + 16.0;
-            let rw = panel_w - 32.0;
-            self.rows.push((rx, y, rw, row_h - 4.0));
-            if i == self.selected {
-                out.panels.push(Panel {
-                    x: rx,
-                    y,
-                    width: rw,
-                    height: row_h - 4.0,
-                    color: [0.95, 0.72, 0.30, 0.22],
-                });
-            }
-            let color = if i == self.selected {
-                [1.0, 0.92, 0.70, 1.0]
-            } else {
-                [0.88, 0.88, 0.9, 1.0]
-            };
-            let mut l = Text::new(
-                label.clone(),
-                Anchor::Screen {
-                    x: rx + 14.0,
-                    y: y + 8.0,
+            let (col, row) = (i % 3, i / 3);
+            let x = gx + col as f32 * (tile + gap);
+            let y = gy + row as f32 * (tile + gap);
+            self.rows.push((x, y, tile, tile));
+            let selected = i == self.selected;
+            let quit = i == MAIN_ITEMS.len() - 1;
+            let mut card = Panel::new(
+                x,
+                y,
+                tile,
+                tile,
+                ui::alpha(ui::INK, if selected { 0.92 } else { 0.7 }),
+            )
+            .round(12.0)
+            .shadow(0.8);
+            card = card.border(
+                if selected {
+                    ui::alpha(ui::GOLD, 0.95)
+                } else {
+                    [1.0, 1.0, 1.0, 0.1]
                 },
-                19.0,
-                color,
+                if selected { 2.0 } else { 1.0 },
             );
-            l.pivot = (0.0, 0.0);
-            out.texts.push(l);
+            out.panels.push(card);
+            let accent = if quit {
+                [0.95, 0.32, 0.26, 1.0]
+            } else if selected {
+                ui::GOLD
+            } else {
+                ui::CREAM
+            };
+            let (cx, cy) = (x + tile / 2.0, y + tile * 0.4);
+            ui::shape(
+                out,
+                ShapeKind::Dot,
+                cx,
+                cy,
+                tile * 0.22,
+                ui::alpha(accent, 0.1),
+            );
+            ui::shape(
+                out,
+                ShapeKind::Ring(0.05),
+                cx,
+                cy,
+                tile * 0.22,
+                ui::alpha(accent, 0.5),
+            );
+            out.icon(icons[i], cx, cy, tile * 0.24, accent);
+            // 이름이 길면 줄을 나눈다
+            let name = label
+                .replace("마우스 위아래 뒤집기", "위아래 뒤집기")
+                .replace("조작 키 바꾸기", "조작 키");
+            ui::label_at(out, name, cx, y + tile * 0.74, 14.0, accent, (0.5, 0.5));
             if !value.is_empty() {
-                let mut v = Text::new(
+                ui::label_at(
+                    out,
                     value.clone(),
-                    Anchor::Screen {
-                        x: rx + rw - 14.0,
-                        y: y + 8.0,
-                    },
-                    19.0,
-                    [0.95, 0.80, 0.45, 1.0],
+                    cx,
+                    y + tile * 0.89,
+                    12.0,
+                    ui::alpha(ui::GOLD, 0.9),
+                    (0.5, 0.5),
                 );
-                v.pivot = (1.0, 0.0);
-                out.texts.push(v);
             }
         }
-        let help = match self.page {
-            Page::Keys if self.waiting => "바꿀 키를 누르세요 (Esc 취소)",
-            Page::Keys => {
-                "고른 뒤 Enter나 클릭 → 새 키 누르기 · 같은 키를 쓰던 동작과는 서로 바뀝니다"
-            }
-            _ => "↑↓ 고르기 · Enter/클릭 실행 · ←→ 값 바꾸기 · Esc 닫기",
+        // 아래 안내
+        let help = "방향키 고르기 · Enter 실행 · ←→ 값 바꾸기 · Esc 돌아가기";
+        ui::label_at(out, help, w / 2.0, h - 34.0, 13.0, ui::DIM, (0.5, 0.5));
+    }
+
+    /// 키 바꾸기: 두 칸 목록 카드
+    fn draw_keys(&mut self, items: &[(String, String)], w: f32, h: f32, out: &mut Overlay) {
+        out.panels
+            .push(Panel::new(0.0, 0.0, w, h, [0.0, 0.002, 0.006, 0.85]));
+        let fixed = 2;
+        let list = items.len() - fixed;
+        let row_h = 36.0;
+        let per_col = list.div_ceil(2);
+        let gap = 14.0;
+        let panel_w = 820.0f32.min(w - 32.0);
+        let col_w = (panel_w - 48.0 - gap) / 2.0;
+        let head = 70.0;
+        let panel_h = head + row_h * per_col as f32 + 58.0 + 40.0;
+        let x0 = (w - panel_w) / 2.0;
+        let y0 = ((h - panel_h) / 2.0).max(12.0);
+        ui::card(out, x0, y0, panel_w, panel_h);
+        let hh = ui::card_header(out, Icon::Keyboard, "조작 키 바꾸기", x0, y0, panel_w);
+        let sub = if self.waiting {
+            "바꿀 키를 누르세요 · Esc 취소"
+        } else {
+            "고른 뒤 Enter · 같은 키를 쓰던 동작과는 서로 바뀌어요"
         };
-        let mut hint = Text::new(
-            help,
-            Anchor::Screen {
-                x: x0 + panel_w / 2.0,
-                y: y0 + panel_h - 30.0,
-            },
-            15.0,
-            [0.7, 0.72, 0.76, 1.0],
+        ui::label_at(
+            out,
+            sub,
+            x0 + panel_w - 24.0,
+            y0 + 30.0,
+            12.0,
+            ui::DIM,
+            (1.0, 0.5),
         );
-        hint.pivot = (0.5, 0.0);
-        out.texts.push(hint);
+        for (i, (label, value)) in items.iter().enumerate() {
+            let selected = i == self.selected;
+            let (rx, ry, rw, rh) = if i < list {
+                let (c, r) = (i / per_col, i % per_col);
+                (
+                    x0 + 24.0 + c as f32 * (col_w + gap),
+                    y0 + hh + 6.0 + r as f32 * row_h,
+                    col_w,
+                    row_h - 4.0,
+                )
+            } else {
+                let k = i - list;
+                let bw = 200.0;
+                let bx = x0 + panel_w / 2.0 - bw - gap / 2.0 + k as f32 * (bw + gap);
+                (bx, y0 + hh + 6.0 + per_col as f32 * row_h + 12.0, bw, 36.0)
+            };
+            self.rows.push((rx, ry, rw, rh));
+            if i < list {
+                if selected {
+                    out.panels.push(
+                        Panel::new(rx, ry, rw, rh, ui::alpha(ui::GOLD, 0.12))
+                            .round(6.0)
+                            .border(ui::alpha(ui::GOLD, 0.8), 1.0),
+                    );
+                } else {
+                    ui::band(out, rx, ry, rw, rh, 0.7);
+                }
+                ui::bullet(out, rx + 12.0, ry + rh / 2.0);
+                let color = if selected { ui::GOLD } else { ui::CREAM };
+                ui::label_at(
+                    out,
+                    label.clone(),
+                    rx + 24.0,
+                    ry + rh / 2.0,
+                    14.0,
+                    color,
+                    (0.0, 0.5),
+                );
+                if self.waiting && selected {
+                    ui::label_at(
+                        out,
+                        value.clone(),
+                        rx + rw - 12.0,
+                        ry + rh / 2.0,
+                        12.0,
+                        ui::GOLD,
+                        (1.0, 0.5),
+                    );
+                } else {
+                    let kw = ui::text_width(value, 12.0) + 12.0 * 0.9;
+                    ui::keycap(
+                        out,
+                        value,
+                        rx + rw - 10.0 - kw.max(18.6),
+                        ry + rh / 2.0 - 9.3,
+                        12.0,
+                    );
+                }
+            } else {
+                out.panels.push(
+                    Panel::new(
+                        rx,
+                        ry,
+                        rw,
+                        rh,
+                        ui::alpha(
+                            if selected { ui::GOLD } else { ui::CREAM },
+                            if selected { 0.9 } else { 0.1 },
+                        ),
+                    )
+                    .round(18.0)
+                    .border(ui::alpha(ui::GOLD, 0.5), 1.0),
+                );
+                let color = if selected { ui::INK } else { ui::CREAM };
+                let mut t = Text::new(
+                    label.clone(),
+                    Anchor::Screen {
+                        x: rx + rw / 2.0,
+                        y: ry + rh / 2.0,
+                    },
+                    14.0,
+                    color,
+                );
+                t.pivot = (0.5, 0.5);
+                out.texts.push(t);
+            }
+        }
     }
 }
 

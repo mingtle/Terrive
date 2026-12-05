@@ -2,6 +2,8 @@
 //! 창 쪽은 표준 인터페이스(raw-window-handle)만 요구하므로 특정 창 라이브러리에 묶이지 않는다.
 
 mod batch;
+mod gpu_timer;
+mod icons;
 mod material;
 mod mesh;
 pub mod model;
@@ -15,9 +17,10 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use terrive_math::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
+pub use icons::Icon;
 pub use material::{BLADE_DISTANCE, Material, MaterialImages};
-pub use mesh::MeshData;
-pub use model::{ModelPart, load_glb};
+pub use mesh::{MeshData, SkinWeights};
+pub use model::{ModelPart, load_glb, load_glb_markers};
 pub use post::PostSettings;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -39,6 +42,53 @@ pub struct Draw {
     pub surface: Surface,
     /// 사진 같은 재질 (텍스처). 색이 텍스처에 곱해진다.
     pub material: Material,
+    /// 뼈를 따르는 메시 (캐릭터): 정점마다 뼈 4개까지의 변환을 무게로 섞는다 (GPU 스키닝).
+    /// 없으면 transform만 쓴다.
+    pub skin: Option<Skin>,
+}
+
+/// 스키닝으로 그리기: 정점 = Σ 무게 × 팔레트[palette + 뼈 번호] × pre × 위치.
+/// transform은 화면 밖 고르기에만 쓴다 (주로 따르는 뼈의 변환).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Skin {
+    /// 이 캐릭터 뼈 변환들이 `DrawList::bones`에서 시작하는 자리
+    pub palette: u32,
+    /// 뼈 변환 전에 모델 좌표에서 먼저 거는 변환 (눈 깜빡임처럼 부위만 움직이는 것)
+    pub pre: Mat4,
+}
+
+/// 한 프레임에 그릴 것들과 캐릭터 뼈 변환(팔레트). `Vec<Draw>`처럼 쓸 수 있다.
+#[derive(Debug, Clone, Default)]
+pub struct DrawList {
+    pub draws: Vec<Draw>,
+    pub bones: Vec<Mat4>,
+}
+
+impl DrawList {
+    pub fn clear(&mut self) {
+        self.draws.clear();
+        self.bones.clear();
+    }
+
+    /// 뼈 변환들을 올리고 그 시작 자리를 돌려준다 (Skin::palette에 쓴다)
+    pub fn add_palette(&mut self, bones: &[Mat4]) -> u32 {
+        let at = self.bones.len() as u32;
+        self.bones.extend_from_slice(bones);
+        at
+    }
+}
+
+impl std::ops::Deref for DrawList {
+    type Target = Vec<Draw>;
+    fn deref(&self) -> &Vec<Draw> {
+        &self.draws
+    }
+}
+
+impl std::ops::DerefMut for DrawList {
+    fn deref_mut(&mut self) -> &mut Vec<Draw> {
+        &mut self.draws
+    }
 }
 
 /// 표면의 움직임과 질감
@@ -52,16 +102,19 @@ pub enum Surface {
     Cloth,
     /// 물: 잔물결과 반짝임
     Water,
+    /// 섬세한 만화풍 인물: 외곽선을 가늘게
+    Fine,
 }
 
 impl Surface {
-    /// 셰이더에 넘기는 값: (흔들림 세기, 물, 돌길)
+    /// 셰이더에 넘기는 값: (흔들림 세기, 물, 가는 외곽선)
     fn params(self) -> [f32; 3] {
         match self {
             Surface::Solid => [0.0, 0.0, 0.0],
             Surface::Foliage => [1.0, 0.0, 0.0],
             Surface::Cloth => [0.35, 0.0, 0.0],
             Surface::Water => [0.0, 1.0, 0.0],
+            Surface::Fine => [0.0, 0.0, 1.0],
         }
     }
 }
@@ -104,6 +157,8 @@ pub struct Scene<'a> {
     pub time: f32,
     pub lighting: Lighting,
     pub draws: &'a [Draw],
+    /// 캐릭터 뼈 변환 (Draw::skin의 팔레트가 가리키는 곳)
+    pub bones: &'a [Mat4],
     /// 3D 위에 겹쳐 그리는 2D (글자, 사각형)
     pub overlay: &'a Overlay,
 }
@@ -120,6 +175,11 @@ pub struct Overlay {
     pub maps: Vec<MapView>,
     /// 점·화살표 표시 (지도 위)
     pub shapes: Vec<Shape>,
+    /// 그림표 (표시 다음, 글자 앞에 그린다)
+    pub icons: Vec<IconMark>,
+    /// 이 위에 차례로 겹쳐 그리는 층 (겹친 창: 뒤 창의 글자가 앞 창 위로 비치지 않게).
+    /// 층 안의 층은 그리지 않는다
+    pub layers: Vec<Overlay>,
 }
 
 impl Overlay {
@@ -128,7 +188,42 @@ impl Overlay {
         self.texts.clear();
         self.maps.clear();
         self.shapes.clear();
+        self.icons.clear();
+        self.layers.clear();
     }
+
+    /// 지금까지 그린 것 위에 새 층을 연다 (그 위에 그릴 것을 담는다)
+    pub fn layer(&mut self) -> &mut Overlay {
+        self.layers.push(Overlay::default());
+        self.layers.last_mut().expect("방금 연 층")
+    }
+
+    /// 그림표 하나 (가운데 x, y, 크기 px)
+    pub fn icon(&mut self, icon: Icon, x: f32, y: f32, size: f32, color: Rgba) -> &mut IconMark {
+        self.icons.push(IconMark {
+            icon,
+            x,
+            y,
+            size,
+            color,
+            outline: None,
+        });
+        self.icons.last_mut().expect("방금 넣은 그림표")
+    }
+}
+
+/// 화면에 놓은 그림표
+#[derive(Debug, Clone, Copy)]
+pub struct IconMark {
+    pub icon: Icon,
+    /// 가운데 (px)
+    pub x: f32,
+    pub y: f32,
+    /// 한 변 (px)
+    pub size: f32,
+    pub color: Rgba,
+    /// 테두리 (색, 두께 px)
+    pub outline: Option<(Rgba, f32)>,
 }
 
 /// 지도 그림의 한 변 (px). 월드 ±`MAP_HALF_METERS`를 덮는다.
@@ -185,6 +280,10 @@ pub enum ShapeKind {
     Dot,
     /// 끝이 뾰족한 화살표 (`direction` 쪽을 가리킨다)
     Arrow,
+    /// 마름모 (장식). `direction`으로 돌린다
+    Diamond,
+    /// 고리: 두께는 반지름에 대한 비율
+    Ring(f32),
 }
 
 /// 지도 표시
@@ -200,14 +299,56 @@ pub struct Shape {
     pub color: Rgba,
 }
 
-/// 단색 사각형
-#[derive(Debug, Clone, Copy)]
+/// 단색 사각형 (모서리를 둥글게, 아래에 그늘을 깔 수 있다)
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Panel {
     pub x: f32,
     pub y: f32,
     pub width: f32,
     pub height: f32,
     pub color: Rgba,
+    /// 모서리 반지름 (px)
+    pub radius: f32,
+    /// 아래로 번지는 그늘 진하기 (0 없음)
+    pub shadow: f32,
+    /// 테두리 (색, 두께 px)
+    pub border: Option<(Rgba, f32)>,
+    /// 가로로 옅어지기: 왼쪽 끝, 가운데, 오른쪽 끝의 진하기 (없으면 고르게)
+    pub fade: Option<[f32; 3]>,
+}
+
+impl Panel {
+    /// 가로로 옅어지기 (왼쪽, 가운데, 오른쪽 진하기)
+    pub fn fade(mut self, left: f32, middle: f32, right: f32) -> Self {
+        self.fade = Some([left, middle, right]);
+        self
+    }
+
+    pub fn new(x: f32, y: f32, width: f32, height: f32, color: Rgba) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+            color,
+            ..Default::default()
+        }
+    }
+
+    pub fn round(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    pub fn shadow(mut self, strength: f32) -> Self {
+        self.shadow = strength;
+        self
+    }
+
+    pub fn border(mut self, color: Rgba, width: f32) -> Self {
+        self.border = Some((color, width));
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -216,6 +357,14 @@ pub enum Anchor {
     Screen { x: f32, y: f32 },
     /// 3D 위치를 화면에 투영한 점에서 위로 `lift` px
     World { position: Vec3, lift: f32 },
+    /// 3D 면 위에 쓴 글자 (간판): 글 상자 가운데가 `center`, 글자 가로 `right`, 위 `up` (단위 벡터),
+    /// 글자 크기 1em이 `em` 미터. 면 뒤에서 보면 그리지 않는다.
+    Plane {
+        center: Vec3,
+        right: Vec3,
+        up: Vec3,
+        em: f32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +382,8 @@ pub struct Text {
     pub pivot: (f32, f32),
     /// 이 폭(px)을 넘으면 줄을 바꾼다
     pub max_width: Option<f32>,
+    /// 아래로 살짝 번진 그늘 (테두리보다 부드럽다)
+    pub shadow: Option<Rgba>,
 }
 
 impl Text {
@@ -246,6 +397,7 @@ impl Text {
             background: None,
             pivot: (0.0, 0.0),
             max_width: None,
+            shadow: None,
         }
     }
 }
@@ -254,17 +406,21 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const GLOBALS_FLOATS: usize = 16 * 3 + 4 * 10;
 /// 해 그림자 지도 한 변 (텍셀)
 const SHADOW_SIZE: u32 = 4096;
-const INSTANCE_FLOATS: usize = 16 + 4 + 4;
+const INSTANCE_FLOATS: usize = 16 + 4 + 4 + 4;
 const OUTLINE_WIDTH: f32 = 0.0022;
 const NEAR: f32 = 0.1;
 const FAR: f32 = 2600.0;
 
-const MESH_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
-    0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 9 => Float32x3, 10 => Float32x2
+const MESH_ATTRS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
+    0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 9 => Float32x3, 10 => Float32x2,
+    11 => Float32x4, 13 => Float32x4
 ];
-const INSTANCE_ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
-    3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4
+const INSTANCE_ATTRS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
+    3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4,
+    12 => Float32x4
 ];
+/// 뼈 변환 버퍼의 처음 크기 (행렬 수)
+const BONE_START: usize = 256;
 
 struct GpuMesh {
     vertices: wgpu::Buffer,
@@ -309,6 +465,10 @@ pub struct Renderer {
     post: post::Post,
     globals: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
+    globals_layout: wgpu::BindGroupLayout,
+    /// 캐릭터 뼈 변환 (정점 셰이더가 읽는 저장 버퍼)
+    bones: wgpu::Buffer,
+    bone_capacity: usize,
     shadow_view: wgpu::TextureView,
     shadow_bind: wgpu::BindGroup,
     /// 그림자 그리기용: 잎 모양 텍스처만
@@ -330,6 +490,14 @@ pub struct Renderer {
     ui: UiResources,
     glyphs: Option<text::GlyphCache>,
     stats: FrameStats,
+    /// GPU 단계별 시간 (TERRIVE_GPU_TIMES일 때만)
+    gpu_timer: Option<gpu_timer::GpuTimer>,
+    /// 성능 실험용으로 빼고 그릴 재질 이름 (TERRIVE_SKIP)
+    debug_skip: Vec<String>,
+    /// 이때까지 기다렸다가 화면에 낸다 (프레임을 고른 간격으로 내기)
+    present_at: Option<std::time::Instant>,
+    /// 마지막 프레임이 화면에 낼 준비가 된 때
+    ready_at: std::time::Instant,
 }
 
 /// 지난 프레임을 그리는 데 든 비용 (성능 표시용)
@@ -339,6 +507,16 @@ pub struct FrameStats {
     pub acquire_ms: f32,
     /// 명령을 만들고 보내는 데 든 CPU 시간
     pub encode_ms: f32,
+    /// 그 가운데 명령 만들기 (버퍼 올리기 포함)
+    pub record_ms: f32,
+    /// 보내기 (submit)
+    pub submit_ms: f32,
+    /// 화면에 내기 (present: GPU가 밀리면 여기서 기다린다)
+    pub present_ms: f32,
+    /// 기록 가운데: 보이는 것 고르기·묶기, 물체 정보 올리기, 화면 글자
+    pub cull_ms: f32,
+    pub instances_ms: f32,
+    pub overlay_ms: f32,
     /// 그리기 호출 수 (그림자, 본 그림, 외곽선 합)
     pub draw_calls: u32,
     /// 그릴 물체 수
@@ -354,10 +532,33 @@ struct UiResources {
     vertices: wgpu::Buffer,
     vertex_capacity: usize,
     vertex_count: u32,
+    /// 3D 장면 안에서 그리는 글자 (간판): 깊이 검사, 장면과 같은 표본 수
+    world_pipeline: wgpu::RenderPipeline,
+    world_vertices: wgpu::Buffer,
+    world_capacity: usize,
+    world_count: u32,
 }
 
 /// 2D 정점: 위치(px) 2 + uv 2 + 색 4
-const UI_FLOATS: usize = 8;
+/// 정확히 기다리기: 대부분은 잠들고, 마지막 조금은 돌면서 기다린다
+fn wait_until(t: std::time::Instant) {
+    use std::time::{Duration, Instant};
+    loop {
+        let now = Instant::now();
+        if now >= t {
+            return;
+        }
+        let left = t - now;
+        if left > Duration::from_micros(1500) {
+            std::thread::sleep(left - Duration::from_micros(1000));
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// 화면 정점: 위치 2, uv 2, 색 4, 둥근 상자 4 (반폭, 반높이, 반지름, 흐림 px; 반폭 0이면 아님)
+const UI_FLOATS: usize = 12;
 
 impl Renderer {
     pub fn new<W>(target: W, width: u32, height: u32) -> Result<Self>
@@ -394,7 +595,10 @@ impl Renderer {
             return Err(last_error);
         };
         let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: gpu_timer::wanted(&adapter),
+                ..Default::default()
+            }))?;
         let config = surface
             .get_default_config(&adapter, width.max(1), height.max(1))
             .ok_or("이 그래픽 장치는 창 출력을 지원하지 않습니다")?;
@@ -444,15 +648,16 @@ impl Renderer {
         height: u32,
         output: Output,
     ) -> Result<Self> {
-        let sample_count = if adapter
-            .get_texture_format_features(post::HDR_FORMAT)
-            .flags
-            .sample_count_supported(4)
-        {
-            4
-        } else {
-            1
-        };
+        // 성능 실험: TERRIVE_MSAA=1/2/4
+        let want: u32 = std::env::var("TERRIVE_MSAA")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+        let flags = adapter.get_texture_format_features(post::HDR_FORMAT).flags;
+        let sample_count = [want, 4, 2, 1]
+            .into_iter()
+            .find(|&n| n <= want && (n == 1 || flags.sample_count_supported(n)))
+            .unwrap_or(1);
 
         let info = adapter.get_info();
         println!(
@@ -468,25 +673,33 @@ impl Renderer {
         });
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                // 캐릭터 뼈 변환 (스키닝)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
-        let globals_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("globals"),
-            layout: &bind_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: globals.as_entire_binding(),
-            }],
-        });
+        let bone_capacity = BONE_START;
+        let bones = create_bone_buffer(&device, bone_capacity);
+        let globals_bind = globals_bind_group(&device, &bind_layout, &globals, &bones);
         // 그림자 지도: 해 쪽에서 본 깊이. 본 그리기에서 비교 샘플러로 읽는다.
         let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shadow map"),
@@ -763,7 +976,8 @@ impl Renderer {
             &[],
             None,
             false,
-            wgpu::CompareFunction::Always,
+            // 다른 것을 다 그린 뒤 빈 곳(깊이 1)만 채운다: 가려진 하늘을 계산하지 않게
+            wgpu::CompareFunction::LessEqual,
         );
         let main_pipeline = make(
             "main",
@@ -784,7 +998,8 @@ impl Renderer {
             wgpu::CompareFunction::Less,
         );
 
-        let ui = create_ui(&device, format, 1);
+        let gpu_timer = gpu_timer::GpuTimer::new(&device, &queue);
+        let ui = create_ui(&device, format, 1, sample_count);
         let post = post::Post::new(&device, format, width, height, sample_count);
         let instance_capacity = 1024;
         let instances = create_instance_buffer(&device, instance_capacity);
@@ -801,6 +1016,9 @@ impl Renderer {
             post,
             globals,
             globals_bind,
+            globals_layout: bind_layout,
+            bones,
+            bone_capacity,
             shadow_view,
             shadow_bind,
             cutout_bind,
@@ -815,6 +1033,12 @@ impl Renderer {
             ui,
             glyphs: None,
             stats: FrameStats::default(),
+            gpu_timer,
+            present_at: None,
+            ready_at: std::time::Instant::now(),
+            debug_skip: std::env::var("TERRIVE_SKIP")
+                .map(|v| v.split(',').map(|s| s.trim().to_lowercase()).collect())
+                .unwrap_or_default(),
             bounds: Vec::new(),
             order: Vec::new(),
             camera_batches: Vec::new(),
@@ -936,6 +1160,21 @@ impl Renderer {
         self.stats
     }
 
+    /// 다음 프레임을 이 시각까지 기다렸다가 화면에 낸다 (한 번만 쓴다)
+    pub fn set_present_at(&mut self, at: std::time::Instant) {
+        self.present_at = Some(at);
+    }
+
+    /// 마지막 프레임이 화면에 낼 준비가 된 때 (그리기 명령을 다 보낸 때)
+    pub fn ready_at(&self) -> std::time::Instant {
+        self.ready_at
+    }
+
+    /// 마지막 프레임의 GPU 단계별 시간 (ms). `TERRIVE_GPU_TIMES`를 켰을 때만 찬다
+    pub fn gpu_times(&self) -> &[(&'static str, f32)] {
+        self.gpu_timer.as_ref().map_or(&[], |t| &t.last)
+    }
+
     /// 수직 동기화 켜기/끄기 (끄면 화면 주사율보다 빨리 그린다: 성능 측정용)
     pub fn set_vsync(&mut self, on: bool) {
         if let Output::Window { surface, config } = &mut self.output {
@@ -968,10 +1207,27 @@ impl Renderer {
             (None, Output::Window { .. }) => unreachable!(),
         };
         let acquired = std::time::Instant::now();
-        let encoder = self.encode(scene, &target);
-        self.queue.submit([encoder.finish()]);
+        let mut encoder = self.encode(scene, &target);
+        if let Some(t) = &self.gpu_timer {
+            t.resolve(&mut encoder);
+        }
+        let commands = encoder.finish();
+        let recorded = std::time::Instant::now();
+        self.queue.submit([commands]);
+        let submitted = std::time::Instant::now();
+        self.ready_at = submitted;
+        if let Some(at) = self.present_at.take() {
+            wait_until(at);
+        }
+        let submitted = std::time::Instant::now().max(submitted);
         if let Some(f) = frame {
             f.present();
+        }
+        self.stats.record_ms = (recorded - acquired).as_secs_f32() * 1000.0;
+        self.stats.submit_ms = (submitted - recorded).as_secs_f32() * 1000.0;
+        self.stats.present_ms = submitted.elapsed().as_secs_f32() * 1000.0;
+        if let Some(t) = &mut self.gpu_timer {
+            t.collect(&self.device);
         }
         self.stats.acquire_ms = (acquired - started).as_secs_f32() * 1000.0;
         self.stats.encode_ms = acquired.elapsed().as_secs_f32() * 1000.0;
@@ -1045,9 +1301,17 @@ impl Renderer {
 
     fn encode(&mut self, scene: &Scene, target: &wgpu::Texture) -> wgpu::CommandEncoder {
         self.write_globals(scene);
+        let t0 = std::time::Instant::now();
         self.prepare_batches(scene);
+        let t1 = std::time::Instant::now();
         self.write_instances(scene.draws);
+        self.write_bones(scene.bones);
+        let t2 = std::time::Instant::now();
         self.write_overlay(scene);
+        let t3 = std::time::Instant::now();
+        self.stats.cull_ms = (t1 - t0).as_secs_f32() * 1000.0;
+        self.stats.instances_ms = (t2 - t1).as_secs_f32() * 1000.0;
+        self.stats.overlay_ms = (t3 - t2).as_secs_f32() * 1000.0;
         let frame = self.frame_view(scene);
         self.post
             .write_params(&self.queue, &scene.lighting.post, &frame);
@@ -1068,6 +1332,9 @@ impl Renderer {
                 label: Some("frame"),
             });
         let mut calls = 0u32;
+        if let Some(t) = &mut self.gpu_timer {
+            t.mark(&mut encoder, "시작");
+        }
         {
             // 해 쪽에서 본 깊이 (빛나는 것·입자는 그림자를 드리우지 않는다)
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1097,6 +1364,9 @@ impl Renderer {
                     calls += 1;
                 }
             }
+        }
+        if let Some(t) = &mut self.gpu_timer {
+            t.mark(&mut encoder, "그림자");
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1138,9 +1408,6 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_bind, &[]);
             pass.set_bind_group(1, &self.shadow_bind, &[]);
 
-            pass.set_pipeline(&self.sky_pipeline);
-            pass.draw(0..3, 0..1);
-
             pass.set_vertex_buffer(1, self.instances.slice(..));
             pass.set_pipeline(&self.main_pipeline);
             for b in &self.camera_batches {
@@ -1153,10 +1420,11 @@ impl Renderer {
 
             pass.set_pipeline(&self.outline_pipeline);
             let outlines = scene.lighting.outlines;
+            let skip_outline = self.debug_skip.iter().any(|s| s == "outline");
             for b in self
                 .camera_batches
                 .iter()
-                .filter(|b| b.toon || (b.outline && outlines))
+                .filter(|b| !skip_outline && (b.toon || (b.outline && outlines)))
             {
                 let m = &self.meshes[b.mesh];
                 pass.set_vertex_buffer(0, m.vertices.slice(..));
@@ -1164,9 +1432,30 @@ impl Renderer {
                 pass.draw_indexed(0..m.index_count, 0, b.first..b.first + b.count);
                 calls += 1;
             }
+            // 하늘은 맨 나중에: 물체에 가려진 곳은 깊이 검사로 건너뛴다
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.set_bind_group(1, &self.shadow_bind, &[]);
+            pass.draw(0..3, 0..1);
+            calls += 1;
+            if self.ui.world_count > 0 {
+                pass.set_pipeline(&self.ui.world_pipeline);
+                pass.set_bind_group(0, &self.ui.bind, &[]);
+                pass.set_vertex_buffer(0, self.ui.world_vertices.slice(..));
+                pass.draw(0..self.ui.world_count, 0..1);
+                calls += 1;
+            }
+        }
+        if let Some(t) = &mut self.gpu_timer {
+            t.mark(&mut encoder, "장면");
         }
         calls += self.post.effects(&mut encoder, &scene.lighting.post);
+        if let Some(t) = &mut self.gpu_timer {
+            t.mark(&mut encoder, "후처리");
+        }
         calls += self.post.bloom(&mut encoder);
+        if let Some(t) = &mut self.gpu_timer {
+            t.mark(&mut encoder, "번짐");
+        }
         {
             // 톤 커브·색 보정을 거쳐 화면에, 그 위에 글자와 사각형
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1191,6 +1480,9 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.ui.vertices.slice(..));
                 pass.draw(0..self.ui.vertex_count, 0..1);
             }
+        }
+        if let Some(t) = &mut self.gpu_timer {
+            t.mark(&mut encoder, "화면·UI");
         }
         self.stats.draw_calls = calls;
         self.stats.draws = scene.draws.len() as u32;
@@ -1242,17 +1534,45 @@ impl Renderer {
         let (w, h) = (self.width as f32, self.height as f32);
         let view_proj = self.view_proj(&scene.camera);
         let mut v: Vec<f32> = Vec::new();
-        for p in &scene.overlay.panels {
-            push_quad(&mut v, p.x, p.y, p.width, p.height, None, p.color);
-        }
-        for m in &scene.overlay.maps {
-            push_map(&mut v, m);
-        }
-        for s in &scene.overlay.shapes {
-            push_shape(&mut v, s);
-        }
-        if let Some(cache) = &mut self.glyphs {
-            for t in &scene.overlay.texts {
+        let mut world_text: Vec<f32> = Vec::new();
+        let layers = std::iter::once(scene.overlay).chain(scene.overlay.layers.iter());
+        for o in layers {
+            for p in &o.panels {
+                push_panel(&mut v, p);
+            }
+            for m in &o.maps {
+                push_map(&mut v, m);
+            }
+            for s in &o.shapes {
+                push_shape(&mut v, s);
+            }
+            for m in &o.icons {
+                push_icon(&mut v, m);
+            }
+            let Some(cache) = &mut self.glyphs else {
+                continue;
+            };
+            for t in &o.texts {
+                if let Anchor::Plane {
+                    center,
+                    right,
+                    up,
+                    em,
+                } = t.anchor
+                {
+                    push_plane_text(
+                        &mut world_text,
+                        cache,
+                        t,
+                        center,
+                        right,
+                        up,
+                        em,
+                        scene.camera.position,
+                        &view_proj,
+                    );
+                    continue;
+                }
                 let (ax, ay) = match t.anchor {
                     Anchor::Screen { x, y } => (x, y),
                     Anchor::World { position, lift } => {
@@ -1261,6 +1581,7 @@ impl Renderer {
                         };
                         (x, y - lift)
                     }
+                    Anchor::Plane { .. } => unreachable!(),
                 };
                 let lay = text::layout(cache, &t.text, t.size, t.max_width);
                 let pad = if t.background.is_some() {
@@ -1275,7 +1596,16 @@ impl Renderer {
                     continue;
                 }
                 if let Some(bg) = t.background {
-                    push_quad(&mut v, left, top, bw, bh, None, bg);
+                    push_round(
+                        &mut v,
+                        left,
+                        top,
+                        bw,
+                        bh,
+                        (bh * 0.5).min(t.size * 0.55),
+                        1.0,
+                        bg,
+                    );
                 }
                 let (ox, oy) = (left + pad, top + pad);
                 let glyphs = |dx: f32, dy: f32, color: Rgba, v: &mut Vec<f32>| {
@@ -1295,6 +1625,15 @@ impl Renderer {
                         );
                     }
                 };
+                if let Some(sc) = t.shadow {
+                    // 아래로 1~2px, 옆으로 번진 그늘
+                    let d = (t.size / 12.0).max(1.0);
+                    let soft = [sc[0], sc[1], sc[2], sc[3] * 0.45];
+                    for (dx, dy) in [(-0.7, d), (0.7, d), (0.0, d + 0.8)] {
+                        glyphs(dx, dy, soft, &mut v);
+                    }
+                    glyphs(0.0, d * 0.6, sc, &mut v);
+                }
                 if let Some(oc) = t.outline {
                     let d = (t.size / 14.0).round().max(1.0);
                     for (dx, dy) in [
@@ -1312,28 +1651,35 @@ impl Renderer {
                 }
                 glyphs(0.0, 0.0, t.color, &mut v);
             }
-            if cache.dirty {
-                cache.dirty = false;
-                self.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.ui.atlas,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &cache.pixels,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(text::ATLAS_SIZE),
-                        rows_per_image: Some(text::ATLAS_SIZE),
-                    },
-                    wgpu::Extent3d {
-                        width: text::ATLAS_SIZE,
-                        height: text::ATLAS_SIZE,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
+        }
+        if let Some(cache) = &mut self.glyphs
+            && cache.dirty
+        {
+            cache.dirty = false;
+            // 바뀐 줄만 올린다 (새 글자 하나에 4MB 전체를 올리면 프레임이 튄다)
+            let (y0, y1) = cache.dirty_rows;
+            let y1 = y1.min(text::ATLAS_SIZE).max(y0 + 1);
+            let start = (y0 * text::ATLAS_SIZE) as usize;
+            let end = (y1 * text::ATLAS_SIZE) as usize;
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.ui.atlas,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y: y0, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &cache.pixels[start..end],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(text::ATLAS_SIZE),
+                    rows_per_image: Some(y1 - y0),
+                },
+                wgpu::Extent3d {
+                    width: text::ATLAS_SIZE,
+                    height: y1 - y0,
+                    depth_or_array_layers: 1,
+                },
+            );
         }
 
         self.queue
@@ -1347,6 +1693,16 @@ impl Renderer {
             self.queue.write_buffer(&self.ui.vertices, 0, f32_bytes(&v));
         }
         self.ui.vertex_count = count as u32;
+        let count = world_text.len() / UI_FLOATS;
+        if count > self.ui.world_capacity {
+            self.ui.world_capacity = count.next_power_of_two();
+            self.ui.world_vertices = create_ui_vertex_buffer(&self.device, self.ui.world_capacity);
+        }
+        if !world_text.is_empty() {
+            self.queue
+                .write_buffer(&self.ui.world_vertices, 0, f32_bytes(&world_text));
+        }
+        self.ui.world_count = count as u32;
     }
 
     fn write_globals(&self, scene: &Scene) {
@@ -1393,15 +1749,24 @@ impl Renderer {
         let cam = &scene.camera;
         let view = batch::Frustum::from_view_proj(&self.view_proj(cam));
         let eye = cam.position;
+        // 성능 실험: TERRIVE_SKIP=blades,foliage,... 로 재질을 빼고 그린다
+        let skip = &self.debug_skip;
+        let skipped = |d: &Draw| {
+            !skip.is_empty()
+                && skip
+                    .iter()
+                    .any(|s| format!("{:?}", d.material).to_lowercase() == *s)
+        };
         batch::build(
             scene.draws,
             &self.bounds,
             &view,
             // 풀잎은 가까이에서만
             |d| {
-                d.material != Material::Blades
-                    || (d.transform.transform_point(Vec3::ZERO) - eye).length()
-                        < BLADE_DISTANCE + 4.0
+                !skipped(d)
+                    && (d.material != Material::Blades
+                        || (d.transform.transform_point(Vec3::ZERO) - eye).length()
+                            < BLADE_DISTANCE + 4.0)
             },
             &mut self.order,
             &mut self.camera_batches,
@@ -1409,15 +1774,38 @@ impl Renderer {
         if scene.lighting.shadow_strength > 0.0 {
             let sun = scene.lighting.sun_dir.normalize();
             let light = batch::Frustum::from_view_proj(&light_view_proj(cam, sun));
-            // 빛나는 것·입자는 그림자를 드리우지 않는다
+            // 빛나는 것·입자는 그림자를 드리우지 않는다.
+            // 만화풍 머리카락도: 앞머리 그림자가 얼굴 한가운데 얼룩으로 진다 (머리통은 그대로 드리운다)
             batch::build(
                 scene.draws,
                 &self.bounds,
                 &light,
-                |d| d.glow <= 0.0 && d.material != Material::Blades,
+                |d| {
+                    d.glow <= 0.0
+                        && !matches!(d.material, Material::Blades | Material::ToonHair)
+                        && !skipped(d)
+                },
                 &mut self.order,
                 &mut self.shadow_batches,
             );
+        }
+    }
+
+    /// 캐릭터 뼈 변환을 올린다 (모자라면 버퍼를 키우고 묶음을 다시 만든다)
+    fn write_bones(&mut self, bones: &[Mat4]) {
+        if bones.len() > self.bone_capacity {
+            self.bone_capacity = bones.len().next_power_of_two();
+            self.bones = create_bone_buffer(&self.device, self.bone_capacity);
+            self.globals_bind = globals_bind_group(
+                &self.device,
+                &self.globals_layout,
+                &self.globals,
+                &self.bones,
+            );
+        }
+        if !bones.is_empty() {
+            let data: Vec<f32> = bones.iter().flat_map(|m| m.to_flat()).collect();
+            self.queue.write_buffer(&self.bones, 0, f32_bytes(&data));
         }
     }
 
@@ -1429,10 +1817,16 @@ impl Renderer {
         }
         let mut data = Vec::with_capacity(count * INSTANCE_FLOATS);
         for d in self.order.iter().map(|&i| &draws[i as usize]) {
-            data.extend_from_slice(&d.transform.to_flat());
+            // 스키닝: 셰이더가 팔레트의 뼈 변환을 섞은 뒤 pre를 곱한다 (팔레트 자리 < 0이면 뼈 없음)
+            let (m, palette) = match d.skin {
+                Some(s) => (s.pre, s.palette as f32),
+                None => (d.transform, -1.0),
+            };
+            data.extend_from_slice(&m.to_flat());
             data.extend_from_slice(&[d.color[0], d.color[1], d.color[2], d.glow]);
             let [sway, water, paving] = d.surface.params();
             data.extend_from_slice(&[sway, water, paving, d.material.id()]);
+            data.extend_from_slice(&[palette, 0.0, 0.0, 0.0]);
         }
         if !data.is_empty() {
             self.queue
@@ -1482,6 +1876,61 @@ fn project(view_proj: &Mat4, p: Vec3, w: f32, h: f32) -> Option<(f32, f32)> {
     Some(((x / cw * 0.5 + 0.5) * w, (1.0 - (y / cw * 0.5 + 0.5)) * h))
 }
 
+fn clip_of(view_proj: &Mat4, p: Vec3) -> [f32; 4] {
+    let c = &view_proj.cols;
+    std::array::from_fn(|r| c[0][r] * p.x + c[1][r] * p.y + c[2][r] * p.z + c[3][r])
+}
+
+/// 면 위 글자: 3D 장면 안에서 그린다 (깊이 검사를 해서 앞의 나무·사람에 가려진다).
+/// 정점의 마지막 네 값이 클립 좌표다
+#[allow(clippy::too_many_arguments)]
+fn push_plane_text(
+    v: &mut Vec<f32>,
+    cache: &mut text::GlyphCache,
+    t: &Text,
+    center: Vec3,
+    right: Vec3,
+    up: Vec3,
+    em: f32,
+    camera: Vec3,
+    view_proj: &Mat4,
+) {
+    // 뒤에서 보면 그리지 않는다
+    let normal = right.cross(up);
+    if (camera - center).dot(normal) <= 0.0 {
+        return;
+    }
+    let lay = text::layout(cache, &t.text, t.size, t.max_width);
+    let s = em / t.size.max(1.0);
+    let (hw, hh) = (lay.width * 0.5, lay.height * 0.5);
+    let at = |x: f32, y: f32| center + right * ((x - hw) * s) - up * ((y - hh) * s);
+    let glyphs = |dx: f32, dy: f32, color: Rgba, v: &mut Vec<f32>| {
+        for g in &lay.glyphs {
+            if g.glyph.width <= 0.0 {
+                continue;
+            }
+            let (x0, y0) = (g.x + dx, g.y + dy);
+            let (x1, y1) = (x0 + g.glyph.width, y0 + g.glyph.height);
+            let p = [at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1)].map(|c| clip_of(view_proj, c));
+            let [u0, v0, u1, v1] = g.glyph.uv;
+            let uv = [(u0, v0), (u1, v0), (u0, v1), (u1, v1)];
+            for i in [0, 1, 2, 1, 3, 2] {
+                let (q, (u, vv)) = (p[i], uv[i]);
+                v.extend_from_slice(&[
+                    0.0, 0.0, u, vv, color[0], color[1], color[2], color[3], q[0], q[1], q[2], q[3],
+                ]);
+            }
+        }
+    };
+    if let Some(oc) = t.outline {
+        let d = (t.size / 16.0).max(1.0);
+        for (dx, dy) in [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d)] {
+            glyphs(dx, dy, oc, v);
+        }
+    }
+    glyphs(0.0, 0.0, t.color, v);
+}
+
 /// 사각형 하나 = 삼각형 둘. uv가 없으면 단색.
 fn push_quad(v: &mut Vec<f32>, x: f32, y: f32, w: f32, h: f32, uv: Option<[f32; 4]>, c: Rgba) {
     let [u0, v0, u1, v1] = uv.unwrap_or([-1.0, -1.0, -1.0, -1.0]);
@@ -1494,7 +1943,127 @@ fn push_quad(v: &mut Vec<f32>, x: f32, y: f32, w: f32, h: f32, uv: Option<[f32; 
         (x, y + h, u0, v1),
     ];
     for (px, py, u, vv) in corners {
-        v.extend_from_slice(&[px, py, u, vv, c[0], c[1], c[2], c[3]]);
+        v.extend_from_slice(&[px, py, u, vv, c[0], c[1], c[2], c[3], 0.0, 0.0, 0.0, 0.0]);
+    }
+}
+
+/// 둥근 상자: uv에 상자 가운데에서 잰 px 좌표를 담고, 셰이더가 모서리를 깎는다.
+/// `soft`만큼 가장자리가 번진다 (1이면 또렷, 크면 그늘)
+#[allow(clippy::too_many_arguments)]
+fn push_round(v: &mut Vec<f32>, x: f32, y: f32, w: f32, h: f32, radius: f32, soft: f32, c: Rgba) {
+    push_round_fade(v, x, y, w, h, radius, soft, c, [1.0; 3]);
+}
+
+/// 둥근 상자를 왼쪽·가운데·오른쪽 진하기를 달리해 (가로 그러데이션) 그린다
+#[allow(clippy::too_many_arguments)]
+fn push_round_fade(
+    v: &mut Vec<f32>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    soft: f32,
+    c: Rgba,
+    fade: [f32; 3],
+) {
+    let (hw, hh) = (w * 0.5, h * 0.5);
+    let r = radius.min(hw).min(hh).max(0.0);
+    let grow = soft.max(1.0);
+    let (cx, cy) = (x + hw, y + hh);
+    let (ex, ey) = (hw + grow, hh + grow);
+    // 음수면 고리 두께 (흐림 없음)
+    let soft = if soft < 0.0 { soft } else { soft.max(1.0) };
+    // 왼쪽 반, 오른쪽 반 (가운데에서 진하기가 이어진다)
+    for (xa, xb, fa, fb) in [(-ex, 0.0, fade[0], fade[1]), (0.0, ex, fade[1], fade[2])] {
+        let corners = [
+            (xa, -ey, fa),
+            (xb, -ey, fb),
+            (xa, ey, fa),
+            (xb, -ey, fb),
+            (xb, ey, fb),
+            (xa, ey, fa),
+        ];
+        for (lx, ly, f) in corners {
+            v.extend_from_slice(&[
+                cx + lx,
+                cy + ly,
+                lx,
+                ly,
+                c[0],
+                c[1],
+                c[2],
+                c[3] * f,
+                hw,
+                hh,
+                r,
+                soft,
+            ]);
+        }
+    }
+}
+
+/// 그림표: 거리 그림을 문턱값으로 자른다 (문턱이 낮을수록 굵다 = 테두리)
+fn push_icon(v: &mut Vec<f32>, m: &IconMark) {
+    let [u0, v0, u1, v1] = m.icon.uv();
+    let mut one = |color: Rgba, threshold: f32| {
+        let h = m.size * 0.5;
+        let corners = [
+            (-h, -h, u0, v0),
+            (h, -h, u1, v0),
+            (-h, h, u0, v1),
+            (h, -h, u1, v0),
+            (h, h, u1, v1),
+            (-h, h, u0, v1),
+        ];
+        for (lx, ly, u, w) in corners {
+            v.extend_from_slice(&[
+                m.x + lx,
+                m.y + ly,
+                u,
+                w,
+                color[0],
+                color[1],
+                color[2],
+                color[3],
+                -1.0,
+                threshold,
+                0.0,
+                0.0,
+            ]);
+        }
+    };
+    if let Some((oc, width)) = m.outline {
+        // 화면 px → 칸 px → 거리 값
+        let cell_px = width * icons::CELL as f32 / m.size.max(1.0);
+        one(oc, (0.5 - cell_px / (icons::SPREAD * 2.0)).max(0.04));
+    }
+    one(m.color, 0.5);
+}
+
+fn push_panel(v: &mut Vec<f32>, p: &Panel) {
+    if p.shadow > 0.0 {
+        let blur = 14.0;
+        push_round(
+            v,
+            p.x,
+            p.y + 5.0,
+            p.width,
+            p.height,
+            p.radius + 4.0,
+            blur,
+            [0.0, 0.0, 0.0, 0.45 * p.shadow * p.color[3].min(1.0)],
+        );
+    }
+    if p.radius > 0.0 || p.border.is_some() || p.fade.is_some() {
+        let fade = p.fade.unwrap_or([1.0; 3]);
+        push_round_fade(v, p.x, p.y, p.width, p.height, p.radius, 1.0, p.color, fade);
+    } else {
+        push_quad(v, p.x, p.y, p.width, p.height, None, p.color);
+    }
+    if let Some((bc, bw)) = p.border {
+        // 테두리는 고리로 (속이 비쳐도 테두리 색이 안을 채우지 않게): 흐림 자리에 음수 두께
+        push_round(v, p.x, p.y, p.width, p.height, p.radius, -bw, bc);
     }
 }
 
@@ -1502,7 +2071,7 @@ fn push_quad(v: &mut Vec<f32>, x: f32, y: f32, w: f32, h: f32, uv: Option<[f32; 
 fn push_corners(v: &mut Vec<f32>, p: [(f32, f32); 4], uv: [(f32, f32); 4], c: [Rgba; 4]) {
     for i in [0, 1, 2, 1, 3, 2] {
         let ((x, y), (u, w), k) = (p[i], uv[i], c[i]);
-        v.extend_from_slice(&[x, y, u, w, k[0], k[1], k[2], k[3]]);
+        v.extend_from_slice(&[x, y, u, w, k[0], k[1], k[2], k[3], 0.0, 0.0, 0.0, 0.0]);
     }
 }
 
@@ -1568,10 +2137,11 @@ fn push_shape(v: &mut Vec<f32>, s: &Shape) {
     // 모양의 위(-y)가 direction, 오른쪽(+x)은 그에 수직
     let (rx, ry) = (-fy, fx);
     let local = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
-    let shift = if s.kind == ShapeKind::Arrow {
-        10.0
-    } else {
-        0.0
+    let (shift, ring) = match s.kind {
+        ShapeKind::Dot => (0.0, 0.0),
+        ShapeKind::Arrow => (10.0, 0.0),
+        ShapeKind::Diamond => (30.0, 0.0),
+        ShapeKind::Ring(t) => (50.0, t.clamp(0.01, 1.0)),
     };
     let mut p = [(0.0, 0.0); 4];
     let mut uv = [(0.0, 0.0); 4];
@@ -1581,7 +2151,12 @@ fn push_shape(v: &mut Vec<f32>, s: &Shape) {
         p[i] = (x, y);
         uv[i] = (lx - 20.0, ly + shift);
     }
+    let start = v.len();
     push_corners(v, p, uv, [s.color; 4]);
+    // 고리 두께는 둥근 상자 값의 두 번째 자리에 (첫 값이 0이라 둥근 상자로 읽히지 않는다)
+    for k in 0..6 {
+        v[start + k * UI_FLOATS + 9] = ring;
+    }
 }
 
 fn create_ui_vertex_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -1593,7 +2168,12 @@ fn create_ui_vertex_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buff
     })
 }
 
-fn create_ui(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u32) -> UiResources {
+fn create_ui(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    sample_count: u32,
+    world_samples: u32,
+) -> UiResources {
     let screen = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("ui screen"),
         size: 16,
@@ -1726,8 +2306,8 @@ fn create_ui(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u
         bind_group_layouts: &[&layout],
         push_constant_ranges: &[],
     });
-    const ATTRS: [wgpu::VertexAttribute; 3] =
-        wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
+    const ATTRS: [wgpu::VertexAttribute; 4] =
+        wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4];
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("ui"),
         layout: Some(&pipeline_layout),
@@ -1762,6 +2342,53 @@ fn create_ui(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u
         multiview: None,
         cache: None,
     });
+    let world_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("ui world text"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_world"),
+            compilation_options: Default::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: (UI_FLOATS * 4) as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &ATTRS,
+            }],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: world_samples,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_ui"),
+            compilation_options: Default::default(),
+            // 색만 쓰고 거리 버퍼(두 번째)는 건드리지 않는다
+            targets: &[
+                Some(wgpu::ColorTargetState {
+                    format: post::HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: post::GBUF_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::empty(),
+                }),
+            ],
+        }),
+        multiview: None,
+        cache: None,
+    });
     UiResources {
         pipeline,
         bind,
@@ -1771,6 +2398,10 @@ fn create_ui(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u
         vertices: create_ui_vertex_buffer(device, 1024),
         vertex_capacity: 1024,
         vertex_count: 0,
+        world_pipeline,
+        world_vertices: create_ui_vertex_buffer(device, 1024),
+        world_capacity: 1024,
+        world_count: 0,
     }
 }
 
@@ -1854,6 +2485,37 @@ fn write_material_layer(queue: &wgpu::Queue, texture: &wgpu::Texture, layer: u32
             size /= 2;
         }
     }
+}
+
+fn create_bone_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("bones"),
+        size: (capacity * 16 * 4) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn globals_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    globals: &wgpu::Buffer,
+    bones: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("globals"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: bones.as_entire_binding(),
+            },
+        ],
+    })
 }
 
 fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {

@@ -108,6 +108,15 @@ pub struct StreetItem {
 }
 
 impl StreetItem {
+    /// 윗면 높이 (벤치는 앉는 판, 차는 지붕)
+    pub fn height(&self) -> f32 {
+        match self.kind {
+            StreetItemKind::Bench => 0.5,
+            StreetItemKind::Bin => 1.0,
+            StreetItemKind::Car(_) => 1.45,
+        }
+    }
+
     /// 지나갈 수 없는 상자 (길을 따라 놓여 축에 나란하다)
     pub fn collider(&self) -> Rect {
         let (long, short) = match self.kind {

@@ -23,17 +23,58 @@ pub struct WindowConfig {
     pub title: String,
     pub width: u32,
     pub height: u32,
+    /// 마우스 커서 그림을 만든다 (화면 배율을 받는다). 없으면 운영체제 기본 커서
+    pub cursors: Option<fn(f64) -> Vec<CursorImage>>,
+}
+
+/// 커서 그림: RGBA (곧은 알파), 가리키는 점(hot)
+#[derive(Debug, Clone)]
+pub struct CursorImage {
+    pub rgba: Vec<u8>,
+    pub width: u16,
+    pub height: u16,
+    pub hot_x: u16,
+    pub hot_y: u16,
 }
 
 /// Terrive 창. 복제해도 같은 창을 가리킨다.
 #[derive(Clone)]
-pub struct Window(Arc<winit::window::Window>);
+pub struct Window(Arc<winit::window::Window>, Arc<Cursors>);
+
+/// 만들어 둔 커서들과 지금 보이는 것
+struct Cursors {
+    list: Vec<winit::window::CustomCursor>,
+    shown: std::sync::atomic::AtomicUsize,
+}
 
 impl Window {
     /// 실제 픽셀 크기 (가로, 세로)
     pub fn size(&self) -> (u32, u32) {
         let s = self.0.inner_size();
         (s.width, s.height)
+    }
+
+    /// 창이 놓인 화면의 주사율 (Hz). 모르면 60
+    pub fn refresh_hz(&self) -> f64 {
+        self.0
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .map_or(60.0, |mhz| mhz as f64 / 1000.0)
+            .clamp(30.0, 360.0)
+    }
+
+    /// 미리 만든 커서 그림 가운데 `index`번을 보인다 (같은 것이면 아무것도 하지 않는다)
+    pub fn set_cursor_image(&self, index: usize) {
+        use std::sync::atomic::Ordering;
+        let c = &self.1;
+        if index < c.list.len() && c.shown.swap(index, Ordering::Relaxed) != index {
+            self.0.set_cursor(c.list[index].clone());
+        }
+    }
+
+    /// 화면 배율 (글자·커서 크기)
+    pub fn scale_factor(&self) -> f64 {
+        self.0.scale_factor()
     }
 
     pub fn set_title(&self, title: &str) {
@@ -362,7 +403,29 @@ impl<A: App> ApplicationHandler for Runner<A> {
             .with_title(self.config.title.clone())
             .with_inner_size(LogicalSize::new(self.config.width, self.config.height));
         let window = match event_loop.create_window(attrs) {
-            Ok(w) => Window(Arc::new(w)),
+            Ok(w) => {
+                let mut list = Vec::new();
+                if let Some(make) = self.config.cursors {
+                    for img in make(w.scale_factor()) {
+                        match winit::window::CustomCursor::from_rgba(
+                            img.rgba, img.width, img.height, img.hot_x, img.hot_y,
+                        ) {
+                            Ok(src) => list.push(event_loop.create_custom_cursor(src)),
+                            Err(e) => eprintln!("커서 그림 오류: {e}"),
+                        }
+                    }
+                }
+                if let Some(first) = list.first() {
+                    w.set_cursor(first.clone());
+                }
+                Window(
+                    Arc::new(w),
+                    Arc::new(Cursors {
+                        list,
+                        shown: std::sync::atomic::AtomicUsize::new(0),
+                    }),
+                )
+            }
             Err(e) => {
                 eprintln!("창 생성 실패: {e}");
                 event_loop.exit();

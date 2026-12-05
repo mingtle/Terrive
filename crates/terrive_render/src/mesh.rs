@@ -1,13 +1,55 @@
 //! 메시 데이터와 기본 도형. 정점 = 위치(3) + 법선(3) + 외곽선용 부드러운 법선(3) + 정점 색(3) + 텍스처 좌표(2)
+//! + 뼈 번호(4) + 뼈 무게(4)
 
 use std::collections::HashMap;
 
 use terrive_math::{Mat4, Vec3};
 
-pub(crate) const FLOATS_PER_VERTEX: usize = 14;
+pub(crate) const FLOATS_PER_VERTEX: usize = 22;
+
+/// 정점 하나가 따르는 뼈 (최대 4개): 뼈 번호와 무게. 무게의 합은 1.
+/// 뼈 번호는 그릴 때 넘기는 뼈 변환 목록(팔레트) 안의 자리다.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkinWeights {
+    pub joints: [u8; 4],
+    pub weights: [f32; 4],
+}
+
+impl SkinWeights {
+    /// 뼈 하나만 그대로 따른다
+    pub fn rigid(joint: u8) -> Self {
+        Self {
+            joints: [joint, 0, 0, 0],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        }
+    }
+
+    /// (뼈, 무게) 목록에서 무게가 큰 넷을 골라 합이 1이 되게 맞춘다
+    pub fn from_pairs(pairs: &[(u8, f32)]) -> Self {
+        let mut top: Vec<(u8, f32)> = pairs.iter().copied().filter(|p| p.1 > 0.0).collect();
+        top.sort_by(|a, b| b.1.total_cmp(&a.1));
+        top.truncate(4);
+        let sum: f32 = top.iter().map(|p| p.1).sum();
+        let mut out = Self {
+            joints: [0; 4],
+            weights: [0.0; 4],
+        };
+        if sum <= 0.0 {
+            out.weights[0] = 1.0;
+            return out;
+        }
+        for (i, (j, w)) in top.into_iter().enumerate() {
+            out.joints[i] = j;
+            out.weights[i] = w / sum;
+        }
+        out
+    }
+}
 
 /// 텍스처 좌표가 없는 정점 (셰이더가 위치로 펼친다)
 const NO_UV: [f32; 2] = [-1.0, -1.0];
+/// 모서리를 둥글게 칠할 상자 표시 (텍스처 좌표는 없는 것과 같다)
+const ROUND_UV: [f32; 2] = [-2.0, -2.0];
 
 #[derive(Debug, Clone, Default)]
 pub struct MeshData {
@@ -17,6 +59,8 @@ pub struct MeshData {
     colors: Vec<[f32; 3]>,
     /// 텍스처 좌표 (잎 카드처럼 그림을 오려 붙이는 것만). 비어 있으면 없음.
     uvs: Vec<[f32; 2]>,
+    /// 정점마다 따르는 뼈 (캐릭터). 비어 있으면 뼈 없이 물체 변환만 쓴다.
+    skin: Vec<SkinWeights>,
     pub(crate) indices: Vec<u32>,
 }
 
@@ -37,6 +81,51 @@ impl MeshData {
         }
         self.uvs = uvs;
         Ok(self)
+    }
+
+    /// 정점마다 따르는 뼈를 붙인다 (정점 수와 같아야 한다)
+    pub fn with_skin(mut self, skin: Vec<SkinWeights>) -> Result<MeshData, String> {
+        if skin.len() != self.positions.len() {
+            return Err("정점 뼈 수가 정점 수와 다름".into());
+        }
+        self.skin = skin;
+        Ok(self)
+    }
+
+    /// 두 뼈 사이에서 휘는 옛 방식 (뼈 0 = 붙은 뼈, 뼈 1 = 휘는 쪽 뼈, 정점마다 뼈 1 쪽 무게)
+    pub fn with_bend_weights(self, weights: Vec<f32>) -> Result<MeshData, String> {
+        let skin = weights
+            .into_iter()
+            .map(|w| {
+                let w = w.clamp(0.0, 1.0);
+                SkinWeights {
+                    joints: [0, 1, 0, 0],
+                    weights: [1.0 - w, w, 0.0, 0.0],
+                }
+            })
+            .collect();
+        self.with_skin(skin)
+    }
+
+    /// 뼈 번호를 바꾼다 (모델 파일의 뼈 자리 → 그릴 때의 팔레트 자리). 정점 뼈가 없으면 모두 rigid
+    pub fn map_joints(&mut self, map: impl Fn(u8) -> u8, rigid: u8) {
+        if self.skin.is_empty() {
+            self.skin = vec![SkinWeights::rigid(rigid); self.positions.len()];
+            return;
+        }
+        for s in &mut self.skin {
+            for (j, w) in s.joints.iter_mut().zip(s.weights) {
+                *j = if w > 0.0 { map(*j) } else { 0 };
+            }
+        }
+    }
+
+    pub fn has_skin(&self) -> bool {
+        !self.skin.is_empty()
+    }
+
+    pub fn skin_of(&self, i: usize) -> SkinWeights {
+        self.skin.get(i).copied().unwrap_or(SkinWeights::rigid(0))
     }
 
     fn uv(&self, i: usize) -> [f32; 2] {
@@ -87,6 +176,7 @@ impl MeshData {
                 normals,
                 colors: Vec::new(),
                 uvs: Vec::new(),
+                skin: Vec::new(),
                 indices,
             }),
             Some(_) => Err("법선 수가 정점 수와 다름".into()),
@@ -117,6 +207,12 @@ impl MeshData {
             self.colors
                 .extend((0..other.positions.len()).map(|i| other.color(i)));
         }
+        if !self.skin.is_empty() || !other.skin.is_empty() {
+            self.skin
+                .resize(self.positions.len(), SkinWeights::rigid(0));
+            self.skin
+                .extend((0..other.positions.len()).map(|i| other.skin_of(i)));
+        }
         if !self.uvs.is_empty() || !other.uvs.is_empty() {
             self.uvs.resize(self.positions.len(), NO_UV);
             self.uvs
@@ -146,7 +242,7 @@ impl MeshData {
         self.indices.extend(other.indices.iter().map(|i| i + base));
     }
 
-    pub(crate) fn positions(&self) -> &[Vec3] {
+    pub fn positions(&self) -> &[Vec3] {
         &self.positions
     }
 
@@ -208,6 +304,14 @@ impl MeshData {
             let corner = n * 0.5 - u * 0.5 - v * 0.5;
             m.push_quad(corner, u, v);
         }
+        m
+    }
+
+    /// 한 변 1, 중심 원점. 셰이더가 늘린 크기에 맞춰 모서리를 둥글게 칠한다
+    /// (모양은 상자 그대로, 모서리 가까이에서 법선만 둥글게 휜다).
+    pub fn rounded_box() -> MeshData {
+        let mut m = MeshData::cube();
+        m.uvs = vec![ROUND_UV; m.positions.len()];
         m
     }
 
@@ -274,9 +378,30 @@ impl MeshData {
             let smooth = sums[&key(*p)].normalize();
             let c = self.color(i);
             let uv = self.uv(i);
+            let s = self.skin_of(i);
             out.extend_from_slice(&[
-                p.x, p.y, p.z, n.x, n.y, n.z, smooth.x, smooth.y, smooth.z, c[0], c[1], c[2],
-                uv[0], uv[1],
+                p.x,
+                p.y,
+                p.z,
+                n.x,
+                n.y,
+                n.z,
+                smooth.x,
+                smooth.y,
+                smooth.z,
+                c[0],
+                c[1],
+                c[2],
+                uv[0],
+                uv[1],
+                s.joints[0] as f32,
+                s.joints[1] as f32,
+                s.joints[2] as f32,
+                s.joints[3] as f32,
+                s.weights[0],
+                s.weights[1],
+                s.weights[2],
+                s.weights[3],
             ]);
         }
         out
@@ -294,6 +419,36 @@ mod tests {
             let face = (b - a).cross(c - a);
             assert!(face.dot(m.normals[t[0] as usize]) > 0.0, "뒤집힌 삼각형");
         }
+    }
+
+    /// 정점 뼈는 합쳐도 정점마다 그대로 남고, 뼈 없는 조각은 뼈 0을 그대로 따른다
+    #[test]
+    fn append_keeps_skin() {
+        let a = MeshData::cube();
+        let n = a.positions.len();
+        let b = MeshData::cube().with_bend_weights(vec![0.25; n]).unwrap();
+        let mut m = a.clone();
+        m.append(&b, Mat4::IDENTITY);
+        assert_eq!(m.skin_of(0), SkinWeights::rigid(0));
+        assert_eq!(m.skin_of(n).weights, [0.75, 0.25, 0.0, 0.0]);
+        let floats = m.vertex_floats();
+        assert_eq!(floats.len(), m.positions.len() * FLOATS_PER_VERTEX);
+        let v = &floats[n * FLOATS_PER_VERTEX..(n + 1) * FLOATS_PER_VERTEX];
+        assert_eq!(&v[14..], &[0.0, 1.0, 0.0, 0.0, 0.75, 0.25, 0.0, 0.0]);
+    }
+
+    /// 무게가 큰 넷만 남기고 합을 1로, 번호는 팔레트 자리로 바뀐다
+    #[test]
+    fn skin_weights_keep_four_strongest() {
+        let s = SkinWeights::from_pairs(&[(1, 0.1), (2, 0.4), (3, 0.2), (4, 0.2), (5, 0.1)]);
+        assert_eq!(s.joints[0], 2);
+        assert!((s.weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        let mut m = MeshData::cube().with_skin(vec![s; 24]).unwrap();
+        m.map_joints(|j| j + 10, 0);
+        assert_eq!(m.skin_of(0).joints[0], 12);
+        let mut rigid = MeshData::cube();
+        rigid.map_joints(|j| j, 7);
+        assert_eq!(rigid.skin_of(3), SkinWeights::rigid(7));
     }
 
     /// 붙인 조각은 변환된 위치에 있고, 늘려도 법선이 면에 수직이며 감김이 유지된다
@@ -317,6 +472,7 @@ mod tests {
     #[test]
     fn winding() {
         assert_outward(&MeshData::cube());
+        assert_outward(&MeshData::rounded_box());
         assert_outward(&MeshData::plane(10.0, 4));
         assert_outward(&MeshData::cone(8));
         let s = MeshData::sphere(12, 8);

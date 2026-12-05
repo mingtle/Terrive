@@ -118,7 +118,8 @@ pub fn lighting(clock: &WorldClock) -> Lighting {
         outline_color: [0.04, 0.04, 0.08],
         show_sun_disc: true,
         outlines: false,
-        shadow_strength: 0.85,
+        // 그림자는 조금 옅게 (그늘 속도 하늘빛이 비쳐 밝고 맑게)
+        shadow_strength: 0.75,
         cloud_cover: 0.0,
         wind: 0.35,
         post: PostSettings {
@@ -126,9 +127,12 @@ pub fn lighting(clock: &WorldClock) -> Lighting {
             bloom_strength: 0.3 + 0.6 * (1.0 - day),
             bloom_threshold: 1.6 - 0.8 * (1.0 - day),
             exposure: 0.84 + 0.16 * (1.0 - day),
-            warmth: 0.15 + 0.35 * golden,
+            warmth: 0.2 + 0.35 * golden,
             // 햇살 줄기는 해가 낮을 때(아침·저녁) 가장 잘 보인다
             sun_rays: 0.3 * day + 0.6 * golden,
+            // 화사한 그림 같은 색: 채도는 조금 높이고 대비는 살짝 눌러 그늘이 부드럽게
+            saturation: 1.12,
+            contrast: 0.95,
             ..PostSettings::default()
         },
     }

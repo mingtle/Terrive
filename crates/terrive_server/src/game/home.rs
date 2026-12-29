@@ -8,6 +8,8 @@ use std::net::SocketAddr;
 
 use terrive_math::Vec3;
 use terrive_shared::components::{InZone, Motion, Transform};
+use terrive_shared::daily::Task;
+use terrive_shared::guide::Guide;
 use terrive_shared::home::{self, DecorPiece, MAX_DECOR, PICKUP_REACH};
 use terrive_shared::items::{self, ItemId, object_particle};
 use terrive_shared::map::{
@@ -118,6 +120,7 @@ impl Server {
         for zone in zones {
             self.send_decor_to_zone(zone);
             self.send_garden_to_zone(zone);
+            self.send_notes_to_zone(zone);
         }
     }
 
@@ -201,13 +204,20 @@ impl Server {
         if let Some(c) = self.clients.get_mut(&from) {
             c.return_to = entrance;
         }
-        self.teleport(from, target, map.home_arrival, std::f32::consts::PI);
-        self.send(from, &self.decor_msg(target));
-        self.send_garden_to_zone(target);
+        self.arrive_home(from, target);
         match owner_name {
             None => self.notice(from, "집에 왔어요. 가방(I)에서 가구를 쓰면 놓을 수 있어요"),
             Some(name) => self.notice(from, format!("{name}님 집에 놀러 왔어요")),
         }
+    }
+
+    /// 집 안으로 옮기고 그 집의 모습을 알려준다
+    pub(super) fn arrive_home(&mut self, from: SocketAddr, target: ZoneId) {
+        let arrival = self.world.resource::<SharedMap>().home_arrival;
+        self.teleport(from, target, arrival, std::f32::consts::PI);
+        self.send(from, &self.decor_msg(target));
+        self.send_garden_to_zone(target);
+        self.send_notes_to_zone(target);
     }
 
     pub(super) fn on_leave_home(&mut self, from: SocketAddr, request: u32) {
@@ -329,6 +339,8 @@ impl Server {
                 object_particle(def.name)
             ),
         );
+        self.guide_event(from, Guide::Place);
+        self.did(from, Task::Decorate, 1);
         true
     }
 

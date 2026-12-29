@@ -10,6 +10,8 @@ use crate::items::{self, ItemId};
 use crate::map::{HOME_HALF_X, Rect};
 
 /// 집마다 있는 화분 수
+/// 이웃 화분에 물을 주면 받는 코인
+pub const NEIGHBOR_PAY: i64 = 10;
 pub const PLOTS: usize = 3;
 /// 화분 앞 이 거리 안에서 돌볼 수 있다
 pub const TEND_REACH: f32 = 1.6;

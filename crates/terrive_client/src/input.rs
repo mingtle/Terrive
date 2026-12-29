@@ -2,7 +2,10 @@ use std::collections::HashSet;
 
 use terrive_platform::{Event, Key, MouseButton};
 
+use terrive_shared::components::{Action, Stance};
+
 use crate::controls::{Bindings, Control};
+use crate::wheel::Wheel;
 
 /// 현재 눌린 키와 이번 프레임의 마우스 이동량
 #[derive(Default)]
@@ -16,8 +19,18 @@ pub struct Input {
     pub right_mouse: bool,
     pub mouse_delta: (f32, f32),
     pub scroll: f32,
-    /// 걷기 키로 켠 천천히 걷기
-    pub walk_mode: bool,
+    /// 지금 하려는 몸 자세
+    pub stance: Stance,
+    /// 기울이기 (-1 왼쪽, 1 오른쪽)
+    pub lean: i8,
+    pub auto_run: bool,
+    /// '눌러서 바꾸기'로 켜 둔 달리기·어깨 시점
+    pub run_on: bool,
+    pub aim_on: bool,
+    right_pressed: bool,
+    pub wheel: Wheel,
+    /// 감정 표현 바퀴에서 막 고른 것
+    pub chosen: Option<Action>,
 }
 
 impl Input {
@@ -37,7 +50,10 @@ impl Input {
             Event::MouseButton {
                 button: MouseButton::Right,
                 pressed,
-            } => self.right_mouse = pressed,
+            } => {
+                self.right_pressed |= pressed && !self.right_mouse;
+                self.right_mouse = pressed;
+            }
             Event::MouseMotion { dx, dy } => {
                 self.mouse_delta.0 += dx;
                 self.mouse_delta.1 += dy;
@@ -66,10 +82,18 @@ impl Input {
         self.pressed_this_frame.contains(&key)
     }
 
+    /// 마우스 오른쪽 단추를 이번 프레임에 새로 눌렀는지
+    pub fn right_pressed(&self) -> bool {
+        self.right_pressed
+    }
+
     /// 모든 키를 놓은 것으로 (채팅창을 열 때)
     pub fn release_all(&mut self) {
         self.held.clear();
         self.pressed_this_frame.clear();
+        self.right_mouse = false;
+        self.wheel.open = false;
+        self.auto_run = false;
     }
 
     /// 프레임 끝에 호출
@@ -77,5 +101,6 @@ impl Input {
         self.pressed_this_frame.clear();
         self.mouse_delta = (0.0, 0.0);
         self.scroll = 0.0;
+        self.right_pressed = false;
     }
 }

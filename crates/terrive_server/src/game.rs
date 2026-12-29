@@ -3,8 +3,11 @@
 mod garden;
 mod ground;
 mod home;
+mod people;
 mod play;
+mod profile;
 mod race;
+mod social;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -15,7 +18,10 @@ use terrive_core::ecs::{Entity, World};
 use terrive_core::sha256::sha256;
 use terrive_math::Vec3;
 use terrive_net::secure::SecureServer;
+use terrive_shared::avatar::Avatar;
 use terrive_shared::components::{Action, InZone, Motion, MoveInput, Mover, Transform};
+use terrive_shared::daily::Task;
+use terrive_shared::guide::{self, Guide};
 use terrive_shared::home::DecorPiece;
 use terrive_shared::items::{self, Inventory, ItemId, format_coins, object_particle};
 use terrive_shared::map::{
@@ -52,7 +58,7 @@ const WALLET_RESEND_TICKS: u32 = TICK_RATE * 2;
 
 /// 서버 쪽 플레이어 정보
 #[derive(Debug, Clone, Copy)]
-struct PlayerLook(u8);
+struct PlayerLook(Avatar, u32);
 
 struct Client {
     /// 계정 번호
@@ -70,6 +76,8 @@ struct Client {
     starved: u32,
     /// 마지막으로 처리한 동작 (입력이 끊겼을 때 유지)
     last_action: Action,
+    /// 마지막 입력 (소식이 끊겨도 자세와 시선은 그대로 둔다)
+    last_input: MoveInput,
     /// 받은 채팅 중 가장 최근 순번 (중복 제거용)
     last_chat_seq: u32,
     last_chat_tick: Option<u32>,
@@ -134,6 +142,16 @@ pub struct Server {
     festival_earned: HashMap<u64, (u64, i64)>,
     /// 달리기 순위표 (계정, 이름, 밀리초), 빠른 순
     race_board: Vec<(u64, String, u32)>,
+    /// 계정별 진행 기록 (접속한 적 있는 사람의 것을 기억한다: 없을 때도 방명록을 남길 수 있게)
+    profiles: HashMap<u64, terrive_shared::profile::Profile>,
+    /// 대답을 기다리는 친구 신청과 초대
+    asks: Vec<social::Ask>,
+    /// 마을 주민
+    residents: Vec<people::Walker>,
+    /// 누가 이름을 바꿨다: 모두에게 이름을 다시 알린다
+    names_changed: bool,
+    /// 계정별 오늘 공차기로 받은 코인 (날짜, 금액)
+    goal_earned: HashMap<u64, (u64, i64)>,
     /// 바닥에 놓인 물건
     ground: Vec<ground::Dropped>,
     next_ground_id: u32,
@@ -171,15 +189,12 @@ impl Server {
         world.insert_resource(clock);
 
         let map = WorldMap::shared();
-        for z in &map.zones {
-            println!(
-                "[server] 구역 {} {}: 장애물 {}개, 문 {}개",
-                z.id,
-                z.name,
-                z.circles.len() + z.boxes.len() + z.solids.len(),
-                z.doors.len()
-            );
-        }
+        println!(
+            "[server] 지도: 구역 {}곳, 문 {}개, 가게 {}곳",
+            map.zones.len(),
+            map.zones.iter().map(|z| z.doors.len()).sum::<usize>(),
+            map.shops.len()
+        );
         world.insert_resource::<SharedMap>(map);
         // 집에 놓인 가구처럼 지도 밖에서 더해지는 장애물
         world.insert_resource(terrive_shared::movement::ZoneObstacles::default());
@@ -208,6 +223,11 @@ impl Server {
             festival_was_on,
             festival_earned: HashMap::new(),
             race_board,
+            profiles: HashMap::new(),
+            asks: Vec::new(),
+            residents: Vec::new(),
+            names_changed: false,
+            goal_earned: HashMap::new(),
             ground: Vec::new(),
             next_ground_id: 1,
         }
@@ -282,6 +302,16 @@ impl Server {
                 count,
             } => self.on_drop(from, request, item, count),
             ClientMsg::Take { request, id } => self.on_take(from, request, id),
+            ClientMsg::SetLook {
+                request,
+                name,
+                avatar,
+            } => self.on_set_look(from, request, &name, avatar),
+            ClientMsg::Talk { request, entity } => self.on_talk(from, request, entity),
+            ClientMsg::Social { request, op, who } => self.on_social(from, request, op, who),
+            ClientMsg::Whisper { request, to, text } => self.on_whisper(from, request, to, &text),
+            ClientMsg::WriteNote { request, text } => self.on_write_note(from, request, &text),
+            ClientMsg::GiveUp { request, guide } => self.on_give_up(from, request, guide),
         }
     }
 
@@ -369,6 +399,9 @@ impl Server {
                 println!("[shop] {} → {} ({}코인)", c.name, def.name, price);
                 self.wallet_changed(from);
                 self.send(from, &notice(text));
+                if def.furniture.is_some() {
+                    self.guide_event(from, Guide::Buy);
+                }
             }
             Err(text) => self.send(from, &notice(text)),
         }
@@ -381,7 +414,12 @@ impl Server {
         let Some(def) = items::item(item) else {
             return;
         };
-        if self.try_plant(from, item) || self.try_place(from, item) {
+        if self.try_plant(from, item) || self.try_place(from, item) || self.try_wear(from, item) {
+            return;
+        }
+        // 입지 못하는 옷과 전해 줄 꾸러미는 써도 없어지지 않는다
+        if terrive_shared::avatar::wearable(item) || item == items::PARCEL {
+            self.notice(from, def.use_text);
             return;
         }
         let Some(c) = self.clients.get_mut(&from) else {
@@ -395,6 +433,9 @@ impl Server {
                     text: def.use_text.into(),
                 },
             );
+            if item == items::COFFEE {
+                self.did(from, Task::Coffee, 1);
+            }
         } else {
             self.send(
                 from,
@@ -490,18 +531,49 @@ impl Server {
         }
     }
 
+    /// 모두에게 접속한 사람들의 이름을 알린다
+    fn send_all_names(&self) {
+        let all: Vec<(u64, String, Avatar)> = self
+            .clients
+            .values()
+            .map(|c| (c.entity.to_bits(), c.name.clone(), self.look_of(c.entity)))
+            .collect();
+        for entries in all.chunks(MAX_WHOIS) {
+            let msg = ServerMsg::Names {
+                entries: entries.to_vec(),
+            };
+            for addr in self.clients.keys() {
+                self.send(*addr, &msg);
+            }
+        }
+    }
+
+    fn look_of(&self, e: Entity) -> Avatar {
+        self.world
+            .get::<PlayerLook>(e)
+            .map_or(Avatar::default(), |l| l.0)
+    }
+
     fn on_whois(&self, from: SocketAddr, ids: &[u64]) {
         if !self.clients.contains_key(&from) {
             return;
         }
-        let entries: Vec<(u64, String)> = ids
+        let entries: Vec<(u64, String, Avatar)> = ids
             .iter()
             .take(MAX_WHOIS)
             .filter_map(|&id| {
                 self.clients
                     .values()
                     .find(|c| c.entity.to_bits() == id)
-                    .map(|c| (id, c.name.clone()))
+                    .map(|c| (id, c.name.clone(), self.look_of(c.entity)))
+                    .or_else(|| {
+                        let i = self
+                            .residents
+                            .iter()
+                            .position(|w| w.entity.to_bits() == id)?;
+                        let r = &terrive_shared::people::ALL[i];
+                        Some((id, r.name.to_string(), r.avatar))
+                    })
             })
             .collect();
         if !entries.is_empty() {
@@ -640,6 +712,8 @@ impl Server {
                 character: record,
             });
         }
+        self.load_profile(id, account.profile.as_deref());
+        let avatar = self.profiles[&id].me.avatar;
         let entity = self.world.spawn_with((
             Transform::at(record.position).with_yaw(record.yaw),
             Mover::default(),
@@ -647,7 +721,7 @@ impl Server {
                 on_ground: record.position.y <= 0.0,
                 ..Default::default()
             },
-            PlayerLook(record.look),
+            PlayerLook(avatar, avatar.tag() as u32),
             InZone(record.zone),
         ));
         // 지갑: 처음이면 시작 돈과 선물, 아니면 저장된 것을 정리해서
@@ -715,6 +789,7 @@ impl Server {
             inputs: VecDeque::new(),
             starved: 0,
             last_action: Action::None,
+            last_input: MoveInput::default(),
             last_chat_seq: 0,
             last_chat_tick: None,
             wallet,
@@ -740,11 +815,12 @@ impl Server {
             self.send(addr, &work_msg(c));
         }
         self.send(addr, &self.race_board_msg());
+        self.send_me(addr);
+        self.send_friends(addr);
     }
 
     fn character_record(&self, c: &Client) -> Option<CharacterRecord> {
         let t = self.world.get::<Transform>(c.entity)?;
-        let look = self.world.get::<PlayerLook>(c.entity)?;
         let zone = self
             .world
             .get::<InZone>(c.entity)
@@ -755,7 +831,8 @@ impl Server {
             // 공중에서 나가면 땅에서 다시 시작
             position: Vec3::new(t.position.x, 0.0, t.position.z),
             yaw: t.yaw,
-            look: look.0,
+            // 외형은 진행 기록에 있다 (이 칸은 옛 저장 형식)
+            look: 0,
         })
     }
 
@@ -812,9 +889,19 @@ impl Server {
                 self.send(*addr, &wallet_msg(c));
                 self.send(*addr, &work_msg(c));
                 self.send_ground(*addr);
+                self.send_me(*addr);
+                self.send_friends(*addr);
             }
             self.resend_decor();
             self.expire_ground();
+            self.expire_asks();
+        }
+
+        if self.tick.is_multiple_of(TICK_RATE) {
+            self.update_profiles();
+        }
+        if std::mem::take(&mut self.names_changed) {
+            self.send_all_names();
         }
 
         // 말 한 번 더 보내기
@@ -850,6 +937,7 @@ impl Server {
                         }
                     }
                     c.last_action = input.action;
+                    c.last_input = input;
                     self.world.insert(c.entity, input);
                 }
                 None => {
@@ -863,7 +951,10 @@ impl Server {
                             c.entity,
                             MoveInput {
                                 action: c.last_action,
-                                ..Default::default()
+                                direction: Vec3::ZERO,
+                                run: false,
+                                jump: false,
+                                ..c.last_input
                             },
                         );
                     } else {
@@ -877,6 +968,7 @@ impl Server {
         }
 
         self.world.resource_mut::<WorldClock>().advance(dt as f64);
+        self.update_residents();
         movement_system(&mut self.world, dt);
         self.update_work(dt);
         self.update_play(dt);
@@ -899,6 +991,8 @@ impl Server {
             let mut notices: Vec<String> = Vec::new();
             let mut changed = false;
             let mut paid = 0;
+            let guide = self.profiles.get(&c.id).map_or(Guide::Done, |p| p.me.guide);
+            let mut hours_done = 0;
 
             if c.work.day != day {
                 c.work = WorkDay::new(day);
@@ -911,7 +1005,10 @@ impl Server {
                 .unwrap_or_default()
                 .0
                 == terrive_shared::map::OFFICE;
-            if in_office && c.work.clock_in.is_none() && hour >= work::CLOCK_IN_FROM_HOUR {
+            if in_office
+                && c.work.clock_in.is_none()
+                && (hour >= work::CLOCK_IN_FROM_HOUR || guide.working())
+            {
                 c.work.clock_in = Some(minute);
                 changed = true;
                 notices.push(if c.work.late() {
@@ -943,8 +1040,9 @@ impl Server {
                     Action::Sit(i) => map.seat(i),
                     _ => None,
                 });
-            let working =
-                in_office && work::is_work_hour(hour) && seat.is_some_and(|s| s.kind.is_work());
+            let working = in_office
+                && (work::is_work_hour(hour) || guide.working())
+                && seat.is_some_and(|s| s.kind.is_work());
             if working {
                 let hours_before = c.work.worked_seconds / 3600;
                 paid = c.work.add_work(game_seconds);
@@ -954,6 +1052,7 @@ impl Server {
                 }
                 let hours = c.work.worked_seconds / 3600;
                 if hours > hours_before {
+                    hours_done = (hours - hours_before) as u16;
                     notices.push(format!(
                         "오늘 {hours}시간 일했어요 · 오늘 번 돈 {}코인",
                         format_coins(c.work.earned)
@@ -965,6 +1064,7 @@ impl Server {
                 changed = true;
             }
 
+            let first_pay = working && c.work.worked_seconds >= guide::FIRST_PAY_SECONDS;
             if changed {
                 self.store.submit(Job::SaveWorkDay {
                     account: c.id,
@@ -978,6 +1078,15 @@ impl Server {
             }
             for text in notices {
                 self.send(addr, &ServerMsg::Notice { text });
+            }
+            if in_office {
+                self.guide_event(addr, Guide::ClockIn);
+            }
+            if first_pay {
+                self.guide_event(addr, Guide::Work);
+            }
+            if hours_done > 0 {
+                self.did(addr, Task::Work, hours_done);
             }
         }
     }
@@ -1007,8 +1116,13 @@ impl Server {
                     jump_buffer: m.jump_buffer,
                     climb: m.climb,
                     on_ground: m.on_ground,
-                    look: look.0,
+                    look: look.1,
                     pose: m.action.pose(),
+                    stance: m.stance,
+                    look_at: m.look,
+                    face_look: m.face_look,
+                    lean: m.lean,
+                    vault: m.vault,
                 })
             })
             .collect();
@@ -1088,6 +1202,7 @@ mod tests {
     use terrive_net::secure::{SecureClient, ServerIdentity};
     use terrive_net::{Conditions, Endpoint};
     use terrive_shared::TICK_DT;
+    use terrive_shared::components::{Look, Stance};
     use terrive_shared::prediction::{Body, Predictor};
     use terrive_shared::protocol::{MAX_INPUTS_PER_PACKET, Snapshot, TOKEN_LEN};
     use terrive_store::MemoryStore;
@@ -1194,6 +1309,10 @@ mod tests {
             walk: false,
             jump: false,
             jump_held: false,
+            stance: Stance::Stand,
+            look: None,
+            face_look: false,
+            lean: 0,
             action: Action::None,
         }
     }
@@ -1531,7 +1650,7 @@ mod tests {
         assert_eq!(
             msgs.iter().find(|m| matches!(m, ServerMsg::Names { .. })),
             Some(&ServerMsg::Names {
-                entries: vec![(other.to_bits(), "테스터".into())]
+                entries: vec![(other.to_bits(), "테스터".into(), Avatar::default())]
             }),
             "모르는 번호는 빼고 답한다"
         );
@@ -1825,6 +1944,13 @@ mod tests {
         deliver(&mut server);
         assert_eq!(wallet(&server).count(items::FISHING_ROD), 1);
 
+        // 제철 물고기도 낚인다
+        let is_fish = |i| {
+            play::FISH
+                .iter()
+                .chain(&play::SEASON_FISH)
+                .any(|f| f.item == i)
+        };
         // 연못가에서 낚싯대를 드리운다
         server.world.insert(
             me,
@@ -1846,12 +1972,7 @@ mod tests {
         // 너무 일찍 당기면 놓친다
         send(&mut client, ClientMsg::Reel { request: 2 });
         deliver(&mut server);
-        assert!(
-            wallet(&server)
-                .items
-                .iter()
-                .all(|(i, _)| play::FISH.iter().all(|f| f.item != *i))
-        );
+        assert!(wallet(&server).items.iter().all(|(i, _)| !is_fish(*i)));
 
         // 물었을 때 당기면 잡는다
         let now = server.tick;
@@ -1871,7 +1992,7 @@ mod tests {
         let caught: Vec<_> = wallet(&server)
             .items
             .iter()
-            .filter(|(i, _)| play::FISH.iter().any(|f| f.item == *i))
+            .filter(|(i, _)| is_fish(*i))
             .copied()
             .collect();
         assert_eq!(caught.len(), 1, "물고기 한 마리");
@@ -2564,6 +2685,61 @@ mod tests {
         );
     }
 
+    /// 가게 문으로 걸어 들어가 점원 앞에서 사고, 바깥에서는 살 수 없다
+    #[test]
+    fn walking_into_a_shop_and_buying_from_the_keeper() {
+        let (mut server, server_addr) = new_server(&MemoryStore::new());
+        let mut client = client_of(server_addr);
+        let (me, _) = join(&mut server, server_addr, &mut client, 5);
+        let map = server.world.resource::<SharedMap>().clone();
+        let (index, shop) = map
+            .shops
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.name == "생활용품점")
+            .unwrap();
+        let door = shop.outside.unwrap();
+        let b = map
+            .buildings
+            .iter()
+            .find(|b| b.interior == Some(shop.zone))
+            .unwrap();
+        server.world.insert(me, Transform::at(door));
+        let buy = |request| ClientMsg::Buy {
+            request,
+            shop: index as u16,
+            item: shop.stock[0].0,
+        };
+        let coins = |server: &Server| server.clients.values().next().unwrap().wallet.coins;
+        let before = coins(&server);
+        client.send(server_addr, &buy(1).encode());
+        deliver(&mut server);
+        assert_eq!(coins(&server), before, "문밖에서는 살 수 없다");
+
+        let mut seq = 0;
+        let mut walk = |server: &mut Server, z: f32, count: u32| {
+            for _ in 0..count {
+                seq += 1;
+                client.send(
+                    server_addr,
+                    &ClientMsg::Input {
+                        frames: vec![frame(seq, 0.0, z)],
+                    }
+                    .encode(),
+                );
+                deliver(server);
+                server.tick(TICK_DT);
+            }
+        };
+        walk(&mut server, -b.door_side, 30);
+        let zone = |server: &Server| server.world.get::<InZone>(me).unwrap().0;
+        assert_eq!(zone(&server), shop.zone, "문에 닿으면 들어간다");
+        server.world.insert(me, Transform::at(shop.position));
+        client.send(server_addr, &buy(2).encode());
+        deliver(&mut server);
+        assert_eq!(coins(&server), before - shop.stock[0].1);
+    }
+
     #[test]
     fn rejects_wrong_version() {
         let (mut server, server_addr) = new_server(&MemoryStore::new());
@@ -2600,6 +2776,17 @@ mod tests {
                     direction: Vec3::new((i as f32 * 0.07).sin(), 0.0, 1.0).normalize(),
                     run: i > 80,
                     jump: i % 40 == 10,
+                    stance: if (40..60).contains(&i) {
+                        Stance::Crouch
+                    } else {
+                        Stance::Stand
+                    },
+                    look: Some(Look {
+                        yaw: i as f32 * 0.03,
+                        pitch: 0.2,
+                    }),
+                    face_look: i > 100,
+                    lean: 1,
                     ..Default::default()
                 }
             } else {
@@ -2631,19 +2818,7 @@ mod tests {
                     continue;
                 }
                 last_ack = s.ack_input;
-                let body = Body {
-                    transform: Transform::at(st.position).with_yaw(st.yaw),
-                    motion: Motion {
-                        velocity: st.velocity,
-                        jump_buffer: st.jump_buffer,
-                        climb: st.climb,
-                        vertical_speed: st.vertical_speed,
-                        ground_speed: st.ground_speed,
-                        on_ground: st.on_ground,
-                        ..Default::default()
-                    },
-                    zone: st.zone,
-                };
+                let body = Body::from_state(st);
                 let fix = predictor.reconcile(s.ack_input, body, &obstacles, TICK_DT);
                 worst_fix = worst_fix.max(fix.length());
             }
@@ -2663,5 +2838,256 @@ mod tests {
         // 가만히 서 있는 지금, 예측 위치와 서버 위치가 같다
         let gap = (predictor.body.transform.position - position(&server, me)).length();
         assert!(gap < 0.01, "최종 위치 차이 {gap}m");
+    }
+
+    // ───────── 주민·안내·친구 ─────────
+
+    fn put(server: &mut Server, e: Entity, zone: terrive_shared::map::ZoneId, at: Vec3) {
+        server.world.insert(e, Transform::at(at));
+        server.world.insert(e, InZone(zone));
+    }
+
+    fn addr_of_account(server: &Server, account: u64) -> SocketAddr {
+        server.addr_of(account).expect("접속해 있어야 한다")
+    }
+
+    #[test]
+    fn residents_keep_their_routine_all_day() {
+        let store = MemoryStore::new();
+        let (mut server, _) = new_server(&store);
+        server.spawn_residents();
+        let map: SharedMap = server.world.resource::<SharedMap>().clone();
+        // 하루와 조금 더 (게임 하루는 24분)
+        let minutes = 26;
+        for minute in 0..minutes * 2 {
+            for _ in 0..TICK_RATE * 30 {
+                server.tick(TICK_DT);
+            }
+            let hour = server.clock().hour();
+            for (i, w) in server.residents.iter().enumerate() {
+                let (spot, _) = terrive_shared::people::plan(i, hour);
+                // 일과가 바뀐 지 게임 두 시간이 지났으면 도착해 있어야 한다
+                let settled = hour >= 2.0
+                    && (0..=8)
+                        .all(|q| terrive_shared::people::plan(i, hour - q as f64 * 0.25).0 == spot);
+                if !settled {
+                    continue;
+                }
+                let zone = server.world.get::<InZone>(w.entity).unwrap().0;
+                let at = server.world.get::<Transform>(w.entity).unwrap().position;
+                let name = terrive_shared::people::ALL[i].name;
+                if matches!(spot, terrive_shared::people::Spot::Home(_)) {
+                    assert!(
+                        map.zone(zone).is_none(),
+                        "{name} {hour:.1}시 집에 없음 {zone} {:?} 집 {:?}",
+                        server.world.get::<Transform>(w.entity).unwrap().position,
+                        map.house_entrances
+                    );
+                    continue;
+                }
+                let (want_zone, want) = terrive_shared::people::spot_position(spot, &map).unwrap();
+                assert_eq!(zone, want_zone, "{minute} {name} {hour:.1}시 {at:?}");
+                let d = terrive_shared::map::horizontal_distance(at, want);
+                assert!(
+                    d < 1.8,
+                    "{name} {hour:.1}시: {d:.1}m 떨어짐 {at:?} / {want:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn guide_runs_from_look_to_first_furniture() {
+        use terrive_shared::people;
+        let store = MemoryStore::new();
+        let (mut server, addr) = new_server(&store);
+        server.spawn_residents();
+        let mut c = client_of(addr);
+        let (e, account) = join(&mut server, addr, &mut c, 1);
+        let me = addr_of_account(&server, account);
+        let guide = |s: &Server| s.profiles[&account].me.guide;
+        assert_eq!(guide(&server), Guide::Look);
+
+        // 갖고 있지 않은 옷은 입을 수 없다
+        use terrive_shared::avatar::Field;
+        let avatar = Avatar::default()
+            .with(Field::Hair, 1)
+            .with(Field::Eyes, 5)
+            .with(Field::Outfit, 1)
+            .with(Field::Back, 1);
+        server.on_set_look(me, 1, "하루", avatar);
+        assert_eq!(server.clients[&me].name, "테스터", "주민 이름은 쓸 수 없다");
+        server.on_set_look(me, 2, "  민트 ", avatar);
+        assert_eq!(server.clients[&me].name, "민트");
+        let saved = server.profiles[&account].me.avatar;
+        let want = Avatar::default().with(Field::Hair, 1).with(Field::Eyes, 5);
+        assert_eq!(saved, want);
+        assert_eq!(guide(&server), Guide::Meet);
+
+        let greeter = server.residents[people::GREETER as usize].entity;
+        put(&mut server, e, OUTDOOR, Vec3::new(40.0, 0.0, 0.0));
+        server.on_talk(me, 3, greeter.to_bits());
+        assert_eq!(guide(&server), Guide::Meet, "멀리서는 말을 걸 수 없다");
+        put(&mut server, e, OUTDOOR, people::GREETER_SPOT + Vec3::X);
+        server.on_talk(me, 4, greeter.to_bits());
+        assert_eq!(guide(&server), Guide::ClockIn);
+
+        // 한밤이라도 안내 중에는 일할 수 있다
+        server
+            .world
+            .resource_mut::<WorldClock>()
+            .set(0, 23.0 * 3600.0);
+        let map: SharedMap = server.world.resource::<SharedMap>().clone();
+        let seat = map
+            .seats
+            .iter()
+            .position(|s| s.kind == terrive_shared::map::SeatKind::Desk)
+            .unwrap();
+        put(
+            &mut server,
+            e,
+            terrive_shared::map::OFFICE,
+            map.seats[seat].position,
+        );
+        let before = server.clients[&me].wallet.coins;
+        for _ in 0..TICK_RATE * 40 {
+            // 앉기 입력을 보낸 뒤 그대로 있는 것과 같다
+            let c = server.clients.get_mut(&me).unwrap();
+            c.last_action = Action::Sit(seat as u16);
+            c.last_heard = Instant::now();
+            server.tick(TICK_DT);
+        }
+        assert_eq!(guide(&server), Guide::Buy);
+        assert!(server.clients[&me].wallet.coins >= before + guide::FIRST_PAY);
+
+        let shop = map
+            .shops
+            .iter()
+            .position(|s| s.name == "생활용품점")
+            .unwrap();
+        put(
+            &mut server,
+            e,
+            map.shops[shop].zone,
+            map.shops[shop].position,
+        );
+        server.on_buy(me, 5, shop as u16, items::RUG);
+        assert_eq!(guide(&server), Guide::Place);
+        put(&mut server, e, OUTDOOR, map.house_entrances[0]);
+        server.on_enter_home(me, 6, None);
+        server.on_use(me, 7, items::RUG);
+        assert_eq!(guide(&server), Guide::Done);
+
+        // 다시 접속해도 그대로
+        let (mut again, addr) = {
+            std::thread::sleep(Duration::from_millis(100));
+            new_server(&store)
+        };
+        let mut c = client_of(addr);
+        let (_, id) = join(&mut again, addr, &mut c, 1);
+        assert_eq!(again.profiles[&id].me.guide, Guide::Done);
+        assert_eq!(again.clients[&addr_of_account(&again, id)].name, "민트");
+    }
+
+    #[test]
+    fn favours_are_taken_done_and_paid_once() {
+        let store = MemoryStore::new();
+        let (mut server, addr) = new_server(&store);
+        server.spawn_residents();
+        let mut c = client_of(addr);
+        let (e, account) = join(&mut server, addr, &mut c, 1);
+        let me = addr_of_account(&server, account);
+        server.on_give_up(me, 1, true);
+        let greeter = server.residents[0].entity;
+        let at = server.world.get::<Transform>(greeter).unwrap().position;
+        put(&mut server, e, OUTDOOR, at + Vec3::X);
+        server.on_talk(me, 2, greeter.to_bits());
+        let f = server.profiles[&account].me.favour.expect("부탁");
+        assert_eq!(f.from, 0);
+        // 꾸러미는 버리거나 써서 없앨 수 없다
+        server
+            .clients
+            .get_mut(&me)
+            .unwrap()
+            .wallet
+            .add(items::PARCEL, 1);
+        let parcels = server.clients[&me].wallet.count(items::PARCEL);
+        server.on_drop(me, 3, items::PARCEL, 1);
+        server.on_use(me, 4, items::PARCEL);
+        assert_eq!(server.clients[&me].wallet.count(items::PARCEL), parcels);
+
+        // 받을 사람에게 가져다준다
+        server
+            .clients
+            .get_mut(&me)
+            .unwrap()
+            .wallet
+            .add(f.item, f.count);
+        let target = server.residents[f.to as usize].entity;
+        put(&mut server, target, OUTDOOR, at);
+        let before = server.clients[&me].wallet.coins;
+        server.on_talk(me, 5, target.to_bits());
+        assert!(server.profiles[&account].me.favour.is_none());
+        assert!(server.clients[&me].wallet.coins >= before + f.reward);
+        // 오늘은 같은 사람에게서 또 받지 않는다
+        put(&mut server, greeter, OUTDOOR, at);
+        server.on_talk(me, 6, greeter.to_bits());
+        assert!(server.profiles[&account].me.favour.is_none());
+    }
+
+    #[test]
+    fn friends_whisper_invite_and_guestbook() {
+        use terrive_shared::protocol::SocialOp;
+        let store = MemoryStore::new();
+        let (mut server, addr) = new_server(&store);
+        let (mut a, mut b) = (client_of(addr), client_of(addr));
+        let (ea, ida) = join(&mut server, addr, &mut a, 1);
+        let (eb, idb) = join(&mut server, addr, &mut b, 2);
+        let (pa, pb) = (addr_of_account(&server, ida), addr_of_account(&server, idb));
+
+        // 친구가 아니면 귓속말도 초대도 되지 않는다
+        drain(&mut b);
+        server.on_whisper(pa, 1, idb, "안녕");
+        server.on_social(pa, 2, SocialOp::Invite, idb);
+        server.on_social(pb, 1, SocialOp::AcceptInvite, ida);
+        assert_eq!(server.place_of(pb).unwrap().0, OUTDOOR);
+        // 신청하지 않은 사람을 멋대로 친구로 만들 수 없다
+        server.on_social(pb, 2, SocialOp::AcceptFriend, ida);
+        assert!(!server.profiles[&idb].is_friend(ida));
+
+        server.on_social(pa, 3, SocialOp::AskFriend, eb.to_bits());
+        server.on_social(pb, 3, SocialOp::AcceptFriend, ida);
+        assert!(server.profiles[&ida].is_friend(idb) && server.profiles[&idb].is_friend(ida));
+        server.on_whisper(pa, 4, idb, "놀러 와요");
+        let got = pump_for(&mut server, &mut b, |m| {
+            matches!(m, ServerMsg::Whisper { .. })
+        });
+        assert!(got.iter().any(
+            |m| matches!(m, ServerMsg::Whisper { text, mine: false, .. } if text == "놀러 와요")
+        ));
+
+        // 집에 있을 때만 초대할 수 있고, 초대받으면 어디서든 들어간다
+        server.on_social(pa, 5, SocialOp::Invite, idb);
+        server.on_social(pb, 4, SocialOp::AcceptInvite, ida);
+        assert_eq!(server.place_of(pb).unwrap().0, OUTDOOR);
+        let home = home_zone_of(ida);
+        put(&mut server, ea, home, Vec3::ZERO);
+        put(&mut server, eb, OUTDOOR, Vec3::new(30.0, 0.0, 1.0));
+        server.on_social(pa, 6, SocialOp::Invite, idb);
+        server.on_social(pb, 5, SocialOp::AcceptInvite, ida);
+        assert_eq!(server.place_of(pb).unwrap().0, home);
+        assert!((server.clients[&pb].return_to.x - 30.0).abs() < 0.01);
+
+        server.on_write_note(pa, 7, "내가 쓰기");
+        server.on_write_note(pb, 6, "집이 예뻐요");
+        let notes = &server.profiles[&ida].notes;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            (notes[0].account, notes[0].text.as_str()),
+            (idb, "집이 예뻐요")
+        );
+
+        server.on_social(pb, 7, SocialOp::Unfriend, ida);
+        assert!(!server.profiles[&ida].is_friend(idb) && !server.profiles[&idb].is_friend(ida));
     }
 }

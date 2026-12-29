@@ -13,7 +13,7 @@ use terrive_render::MeshData;
 /// 풀 조각 한 변 (m)
 pub const PATCH: f32 = 2.0;
 /// 풀 조각 하나에 풀잎 수
-const BLADES_PER_PATCH: usize = 150;
+const BLADES_PER_PATCH: usize = 230;
 
 #[derive(Default)]
 struct Builder {
@@ -91,8 +91,8 @@ pub fn grass_patch_lod(seed: u64, lod: usize) -> MeshData {
     for _ in 0..count {
         let root = Vec3::new(rng.range(-h, h), 0.0, rng.range(-h, h));
         // 깎은 잔디 높이 (발목 아래), 군데군데 웃자란 잎
-        let height = rng.range(0.07, 0.2) * if rng.next_f32() < 0.12 { 1.6 } else { 1.0 };
-        let width = rng.range(0.035, 0.06);
+        let height = rng.range(0.10, 0.25) * if rng.next_f32() < 0.12 { 1.6 } else { 1.0 };
+        let width = rng.range(0.04, 0.07);
         let bend = height * rng.range(0.25, 0.75);
         blade(&mut b, root, rng.range(0.0, TAU), width, height, bend);
     }

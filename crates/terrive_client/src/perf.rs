@@ -114,6 +114,20 @@ impl Perf {
         Some(summary)
     }
 
+    /// 오른쪽 위 작은 프레임 수 (설정에서 켠다)
+    pub fn draw_fps(&self, overlay: &mut Overlay, width: f32) {
+        let Some(s) = self.last else { return };
+        crate::ui::label_at(
+            overlay,
+            format!("{:.0} FPS", s.fps),
+            width - 14.0,
+            12.0,
+            12.0,
+            crate::ui::GOLD,
+            (1.0, 0.5),
+        );
+    }
+
     /// 화면 아래쪽에 한 줄로 보인다
     pub fn draw(&self, overlay: &mut Overlay, height: f32) {
         if !self.show {

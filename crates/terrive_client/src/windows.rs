@@ -13,13 +13,18 @@ use std::time::{Duration, Instant};
 use terrive_core::ecs::World;
 use terrive_platform::MouseButton;
 use terrive_render::{Anchor, Icon, Overlay, Panel, Text};
+use terrive_shared::avatar::Avatar;
 use terrive_shared::components::{InZone, Pose, Transform};
 use terrive_shared::items::{self, ItemId, MAX_SLOTS, format_coins};
 use terrive_shared::map::{SharedMap, ZoneId, horizontal_distance};
+use terrive_shared::protocol::{SocialOp, Whereabouts};
+use terrive_shared::season::Season;
+use terrive_shared::{daily, guide::Guide, people};
 
 use crate::actions::{ActionState, Window as Context};
-use crate::components::{DisplayName, LocalPlayer, Remote};
-use crate::net::WalletView;
+use crate::components::{DisplayName, LocalPlayer, NetId, Remote, Resident};
+use crate::creator::{self, Edit};
+use crate::net::{MeView, SocialView, WalletView};
 use crate::{cursor, hud, item_art, ui};
 
 /// 창 종류
@@ -31,16 +36,22 @@ pub enum Kind {
     Journal,
     Shop,
     Homes,
+    /// 꾸미기 (이름과 외형)
+    Look,
+    /// 방명록
+    Notes,
 }
 
 impl Kind {
-    const ALL: [Kind; 6] = [
+    const ALL: [Kind; 8] = [
         Kind::Bag,
         Kind::Profile,
         Kind::People,
         Kind::Journal,
         Kind::Shop,
         Kind::Homes,
+        Kind::Look,
+        Kind::Notes,
     ];
 
     fn i(self) -> usize {
@@ -56,6 +67,8 @@ impl Kind {
             Kind::Journal => "journal",
             Kind::Shop => "shop",
             Kind::Homes => "homes",
+            Kind::Look => "look",
+            Kind::Notes => "notes",
         }
     }
 
@@ -66,19 +79,19 @@ impl Kind {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct Rect {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 impl Rect {
-    fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
         Self { x, y, w, h }
     }
 
-    fn contains(&self, (x, y): (f32, f32)) -> bool {
+    pub fn contains(&self, (x, y): (f32, f32)) -> bool {
         x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h
     }
 }
@@ -94,6 +107,20 @@ enum Hot {
     Row(Kind, usize),
     /// 오른쪽 위 단추: 창 열고 닫기
     Toggle(Kind),
+    /// 꾸미기 판
+    Edit(Edit),
+    /// 꾸미기: 이름 칸, 저장, 안내 건너뛰기
+    EditName,
+    SaveLook,
+    /// 수첩의 쪽
+    Tab(Tab),
+    /// 부탁(false)·안내(true) 그만두기
+    GiveUp(bool),
+    /// 친구·초대 단추
+    Social(SocialOp, u64),
+    /// 친구 목록의 n번째에게 귓속말
+    Whisper(usize),
+    WriteNote,
     Menu,
     Map,
     UseSelected,
@@ -128,6 +155,10 @@ impl Hot {
         match self {
             Hot::Body(k) | Hot::Title(k) | Hot::Close(k) | Hot::Row(k, _) => Some(k),
             Hot::Slot(_) | Hot::UseSelected | Hot::DropSelected => Some(Kind::Bag),
+            Hot::Edit(_) | Hot::EditName | Hot::SaveLook => Some(Kind::Look),
+            Hot::Tab(_) | Hot::GiveUp(_) => Some(Kind::Journal),
+            Hot::Social(..) | Hot::Whisper(_) => Some(Kind::People),
+            Hot::WriteNote => Some(Kind::Notes),
             _ => None,
         }
     }
@@ -136,6 +167,14 @@ impl Hot {
 /// 창에서 고른 일 (actions가 서버 요청으로 바꾼다)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
+    /// 고친 이름과 외형을 서버로
+    SaveLook(Avatar),
+    /// 이름·귓속말(친구 번호)·방명록 쓰기 시작
+    EditName,
+    Whisper(usize),
+    WriteNote,
+    Social(SocialOp, u64),
+    GiveUp(bool),
     Use(ItemId),
     /// 바닥에 내려놓기
     Drop {
@@ -161,22 +200,47 @@ enum Drag {
     },
 }
 
+/// 수첩의 쪽
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tab {
+    #[default]
+    Today,
+    Collection,
+    Residents,
+    Help,
+}
+
+impl Tab {
+    const ALL: [(Tab, &'static str); 4] = [
+        (Tab::Today, "오늘"),
+        (Tab::Collection, "도감"),
+        (Tab::Residents, "주민"),
+        (Tab::Help, "도움말"),
+    ];
+}
+
 /// 가방 칸 크기와 간격
 const SLOT: f32 = 52.0;
 const SLOT_GAP: f32 = 6.0;
 const COLS: usize = 6;
 const PAD: f32 = 18.0;
+/// 꾸미기 창 너비
+const LOOK_W: f32 = creator::WIDTH + 32.0;
+/// 꾸미기 창에서 머리 줄 아래의 높이 (키우기 전)
+fn look_tall() -> f32 {
+    54.0 + creator::height() + 66.0
+}
 /// 이만큼 움직여야 끌기로 본다 (px)
 const DRAG_START: f32 = 5.0;
 /// 두 번 누르기 간격
 const DOUBLE_CLICK: Duration = Duration::from_millis(350);
 
 pub struct Windows {
-    open: [bool; 6],
+    open: [bool; 8],
     /// 그리는 순서 (뒤 → 앞)
     order: Vec<Kind>,
     /// 옮긴 자리 (없으면 기본 자리)
-    pos: [Option<(f32, f32)>; 6],
+    pos: [Option<(f32, f32)>; 8],
     pub cursor: (f32, f32),
     drag: Option<Drag>,
     /// 가방 칸마다 든 물건 (같은 물건은 한 칸)
@@ -192,6 +256,12 @@ pub struct Windows {
     counts: Vec<(ItemId, u32)>,
     /// 내려놓기 확인 창
     ask: Option<Ask>,
+    /// 꾸미기 창에서 고르는 중인 외형과 이름 (이름은 고쳤을 때만)
+    pub draft: Avatar,
+    pub draft_name: Option<String>,
+    /// 꾸미기 판의 쪽
+    pub look_tab: creator::State,
+    pub tab: Tab,
     path: Option<PathBuf>,
     screen: (f32, f32),
 }
@@ -199,9 +269,9 @@ pub struct Windows {
 impl Default for Windows {
     fn default() -> Self {
         Self {
-            open: [false; 6],
+            open: [false; 8],
             order: Kind::ALL.to_vec(),
-            pos: [None; 6],
+            pos: [None; 8],
             cursor: (-1.0, -1.0),
             drag: None,
             slots: [None; MAX_SLOTS],
@@ -213,6 +283,10 @@ impl Default for Windows {
             last_click: None,
             counts: Vec::new(),
             ask: None,
+            draft: Avatar::default(),
+            draft_name: None,
+            look_tab: creator::State::default(),
+            tab: Tab::Today,
             path: None,
             screen: (1280.0, 720.0),
         }
@@ -298,6 +372,10 @@ impl Windows {
     }
 
     /// 열린 창이 하나라도 있는지 (커서를 풀어야 하는지)
+    pub fn open_count(&self) -> usize {
+        self.open.iter().filter(|o| **o).count()
+    }
+
     pub fn any_open(&self) -> bool {
         self.open.iter().any(|o| *o)
     }
@@ -314,6 +392,20 @@ impl Windows {
             self.open[k.i()] = true;
             self.front(k);
         }
+    }
+
+    /// 꾸미기 창을 지금 모습에서 시작해 연다
+    pub fn open_look(&mut self, now: Avatar) {
+        if !self.is_open(Kind::Look) {
+            self.draft = now;
+            self.draft_name = None;
+            self.open[Kind::Look.i()] = true;
+            self.front(Kind::Look);
+        }
+    }
+
+    pub fn shut(&mut self, k: Kind) {
+        self.close(k);
     }
 
     fn close(&mut self, k: Kind) {
@@ -512,8 +604,22 @@ impl Windows {
         self.hot_at(self.cursor).is_some()
     }
 
+    /// 창 위에서 굴린 바퀴: 꾸미기 창은 장을 넘긴다
+    pub fn scroll(&mut self, lines: f32) {
+        if self.hot_at(self.cursor).and_then(|h| h.window()) == Some(Kind::Look) {
+            self.look_tab.flip(&self.draft, lines);
+        }
+    }
+
     pub fn mouse_move(&mut self, x: f32, y: f32) {
         self.cursor = (x, y);
+        let edits = self.hots.iter().filter_map(|(r, h)| match h {
+            Hot::Edit(e) => Some((*r, *e)),
+            _ => None,
+        });
+        if let Some(e) = self.look_tab.drag(edits, x) {
+            creator::apply(e, &mut self.draft, &mut self.look_tab, |_| false);
+        }
         match &mut self.drag {
             Some(Drag::Window { kind, dx, dy }) => {
                 let (kind, dx, dy) = (*kind, *dx, *dy);
@@ -570,6 +676,18 @@ impl Windows {
                     },
                     Hot::Row(k, n) => self.commands.push(Command::Choose(k, n)),
                     Hot::Toggle(k) => self.toggle(k),
+                    Hot::Edit(e) => {
+                        let counts = &self.counts;
+                        let has = |i| counts.iter().any(|(k, _)| *k == i);
+                        creator::apply(e, &mut self.draft, &mut self.look_tab, has);
+                    }
+                    Hot::EditName => self.commands.push(Command::EditName),
+                    Hot::SaveLook => self.commands.push(Command::SaveLook(self.draft)),
+                    Hot::Tab(t) => self.tab = t,
+                    Hot::GiveUp(guide) => self.commands.push(Command::GiveUp(guide)),
+                    Hot::Social(op, who) => self.commands.push(Command::Social(op, who)),
+                    Hot::Whisper(n) => self.commands.push(Command::Whisper(n)),
+                    Hot::WriteNote => self.commands.push(Command::WriteNote),
                     Hot::Menu => self.menu_requested = true,
                     Hot::Map => self.map_requested = true,
                     Hot::UseSelected => {
@@ -596,6 +714,10 @@ impl Windows {
                     },
                     Hot::Body(_) | Hot::Modal => {}
                 }
+                true
+            }
+            (MouseButton::Left, false) if self.look_tab.is_grabbing() => {
+                self.look_tab.release();
                 true
             }
             (MouseButton::Left, false) => match self.drag.take() {
@@ -663,11 +785,27 @@ impl Windows {
                 bag_width(),
                 64.0 + 34.0 + grid_height() + 12.0 + 84.0 + 30.0,
             ),
-            Kind::Profile => (330.0, 342.0),
-            Kind::People => (330.0, 64.0 + 26.0 + rows.max(1) as f32 * 36.0 + 34.0),
-            Kind::Journal => (380.0, 64.0 + rows as f32 * 48.0 + 18.0),
-            Kind::Shop | Kind::Homes => (360.0, 64.0 + 30.0 + rows as f32 * 40.0 + 34.0),
+            Kind::Profile => (330.0, 420.0),
+            // 사람들·방명록: rows는 줄 높이의 합 (px)
+            Kind::People => (390.0, 64.0 + rows as f32 + 16.0),
+            Kind::Notes => (360.0, 64.0 + rows as f32 + 16.0),
+            Kind::Journal => (400.0, 64.0 + 36.0 + rows as f32 * 48.0 + 14.0),
+            Kind::Look => {
+                let k = self.look_scale();
+                (LOOK_W * k, 64.0 + look_tall() * k)
+            }
+            Kind::Shop | Kind::Homes => {
+                (360.0, 64.0 + 30.0 + greeting(k) + rows as f32 * 40.0 + 34.0)
+            }
         }
+    }
+
+    /// 꾸미기 창은 화면 높이에 맞춰 키운다
+    fn look_scale(&self) -> f32 {
+        let (w, h) = self.screen;
+        ((h - 80.0) / look_tall())
+            .min(w * 0.48 / LOOK_W)
+            .clamp(0.7, 3.0)
     }
 
     /// 창 왼쪽 위 (옮긴 자리, 없으면 기본 자리). 제목 줄이 화면 안에 남게 맞춘다
@@ -677,10 +815,19 @@ impl Windows {
             let bag = bag_width();
             match k {
                 Kind::Bag => (sw - bag - 20.0, 86.0),
-                Kind::Shop | Kind::Homes => (sw - bag - 20.0 - 360.0 - 14.0, 86.0),
+                // 말을 거는 상대가 보이게 화면 옆으로. 가방이 열려 있으면 그 왼쪽
+                Kind::Shop | Kind::Homes if self.is_open(Kind::Bag) => {
+                    (sw - bag - 20.0 - 360.0 - 14.0, 86.0)
+                }
+                Kind::Shop | Kind::Homes => (sw - 360.0 - 20.0, 86.0),
                 Kind::Profile => (sw * 0.5 - 165.0, 110.0),
                 Kind::People => (sw * 0.5 + 180.0, 130.0),
                 Kind::Journal => (300.0, 96.0),
+                Kind::Look => {
+                    let (w, h) = self.size_of(Kind::Look, 0);
+                    (sw - w - 24.0, ((sh - h) / 2.0).max(8.0))
+                }
+                Kind::Notes => (sw * 0.5 - 180.0, 120.0),
             }
         });
         (
@@ -745,6 +892,8 @@ impl Windows {
                 Kind::People => self.people(world, zone, layer),
                 Kind::Journal => self.journal(world, status, wallet, layer),
                 Kind::Shop | Kind::Homes => self.context(world, wallet, layer),
+                Kind::Look => self.look(world, wallet, layer),
+                Kind::Notes => self.notes(world, layer),
             }
         }
         let top = out.layer();
@@ -1192,6 +1341,39 @@ impl Windows {
             out.texts.push(t);
             ry += 34.0;
         }
+        // 집 점수 (내 집에 있을 때 받은 가구로)
+        let home = world.resource::<crate::home::HomeView>();
+        let mine = home.zone.is_some_and(|z| crate::home::is_my_home(world, z));
+        ui::band(out, x + 12.0, ry, w - 24.0, 30.0, 0.8);
+        out.icon(Icon::Home, x + 30.0, ry + 15.0, 14.0, ui::GOLD);
+        ui::label_at(out, "내 집", x + 44.0, ry + 15.0, 13.0, ui::DIM, (0.0, 0.5));
+        let text = if mine {
+            let s = terrive_shared::home::score(&home.pieces);
+            format!("{} · {s}점", terrive_shared::home::grade(s))
+        } else {
+            "집에 들어가면 점수가 보여요".into()
+        };
+        ui::label_at(
+            out,
+            text,
+            x + w - 24.0,
+            ry + 15.0,
+            13.0,
+            ui::CREAM,
+            (1.0, 0.5),
+        );
+        let r = Rect::new(x + w / 2.0 - 70.0, ry + 40.0, 140.0, 30.0);
+        ui::pill(out, "꾸미기", r.x, r.y, r.w, r.h, self.hovered(r));
+        self.hots.push((r, Hot::Toggle(Kind::Look)));
+    }
+
+    /// 작은 단추. 누를 곳을 등록하고 오른쪽 끝에서 왼쪽으로 놓는다
+    fn small_button(&mut self, out: &mut Overlay, label: &str, right: &mut f32, y: f32, hot: Hot) {
+        let bw = ui::text_width(label, 13.0) + 20.0;
+        let r = Rect::new(*right - bw, y, bw, 24.0);
+        ui::pill(out, label, r.x, r.y, r.w, r.h, self.hovered(r));
+        self.hots.push((r, hot));
+        *right -= bw + 6.0;
     }
 
     fn people(&mut self, world: &World, zone: ZoneId, out: &mut Overlay) {
@@ -1199,7 +1381,8 @@ impl Windows {
             .query2::<LocalPlayer, Transform>()
             .map(|(_, _, t)| t.position)
             .next();
-        let mut list: Vec<(String, f32, Option<Pose>)> = world
+        let social = world.resource::<SocialView>();
+        let mut list: Vec<(String, f32, Option<Pose>, Option<u64>)> = world
             .query2::<Remote, Transform>()
             .filter(|(e, _, _)| world.get::<InZone>(*e).copied().unwrap_or_default().0 == zone)
             .map(|(e, _, t)| {
@@ -1207,70 +1390,338 @@ impl Windows {
                     .get::<DisplayName>(e)
                     .map_or("...".to_string(), |n| n.0.clone());
                 let d = me.map_or(0.0, |m| horizontal_distance(m, t.position));
-                (name, d, world.get::<Pose>(e).copied())
+                // 주민에게는 친구 신청을 하지 않는다
+                let id = world
+                    .get::<NetId>(e)
+                    .filter(|_| !world.has::<Resident>(e))
+                    .map(|n| n.0);
+                (name, d, world.get::<Pose>(e).copied(), id)
             })
             .collect();
         list.sort_by(|a, b| a.1.total_cmp(&b.1));
-        list.truncate(10);
-        let size = self.size_of(Kind::People, list.len());
+        list.truncate(6);
+        // 접속한 친구 먼저, 여덟 명까지
+        let mut friends: Vec<(usize, &terrive_shared::protocol::FriendView)> =
+            social.friends.iter().enumerate().collect();
+        friends.sort_by_key(|(_, f)| f.place == Whereabouts::Offline);
+        friends.truncate(8);
+        let row = 34.0;
+        let head = 26.0;
+        let height = head
+            + social.asks.len() as f32 * row
+            + head
+            + friends.len().max(1) as f32 * row
+            + head
+            + list.len().max(1) as f32 * row;
+        let size = self.size_of(Kind::People, height as usize);
         let (x, y) = self.frame(out, Kind::People, size, Icon::People, "사람들");
         let (w, _) = size;
+        let title = |out: &mut Overlay, text: String, y: f32| {
+            ui::label_at(out, text, x + 22.0, y + 13.0, 12.0, ui::GOLD, (0.0, 0.5));
+        };
+        let empty = |out: &mut Overlay, text: &str, y: f32| {
+            ui::label_at(
+                out,
+                text,
+                x + w / 2.0,
+                y + row / 2.0,
+                13.0,
+                ui::DIM,
+                (0.5, 0.5),
+            );
+        };
         let online = match world
             .try_resource::<crate::net::NetClient>()
             .map(|n| &n.state)
         {
-            Some(crate::net::NetState::Connected { players, .. }) => {
-                format!("온라인 {players}명 · 이 근처 {}명", list.len())
-            }
+            Some(crate::net::NetState::Connected { .. }) => "온라인".to_string(),
             _ => "오프라인".to_string(),
         };
-        ui::label_at(out, online, x + 22.0, y + 76.0, 12.0, ui::DIM, (0.0, 0.5));
-        let mut ry = y + 92.0;
-        if list.is_empty() {
+        let mut ry = y + 62.0;
+        title(out, online, ry);
+        ry += head;
+        for a in &social.asks {
+            ui::band(out, x + 12.0, ry, w - 24.0, row - 4.0, 1.0);
+            let text = if a.invite {
+                format!("{}님의 집 초대", a.name)
+            } else {
+                format!("{}님의 친구 신청", a.name)
+            };
+            ui::label_at(out, text, x + 26.0, ry + 15.0, 13.0, ui::CREAM, (0.0, 0.5));
+            let mut right = x + w - 20.0;
+            self.small_button(
+                out,
+                "거절",
+                &mut right,
+                ry + 3.0,
+                Hot::Social(SocialOp::Decline, a.account),
+            );
+            let (label, op) = if a.invite {
+                ("놀러 가기", SocialOp::AcceptInvite)
+            } else {
+                ("수락", SocialOp::AcceptFriend)
+            };
+            self.small_button(out, label, &mut right, ry + 3.0, Hot::Social(op, a.account));
+            ry += row;
+        }
+        title(
+            out,
+            format!(
+                "친구 {} / {}",
+                social.friends.len(),
+                terrive_shared::profile::MAX_FRIENDS
+            ),
+            ry,
+        );
+        ry += head;
+        if friends.is_empty() {
+            empty(out, "근처 사람에게 친구 신청을 해 보세요", ry);
+            ry += row;
+        }
+        let at_home = crate::home::is_my_home(world, zone);
+        for (n, f) in friends {
+            ui::band(out, x + 12.0, ry, w - 24.0, row - 4.0, 0.8);
+            let on = f.place != Whereabouts::Offline;
+            let color = if on { ui::CREAM } else { ui::DIM };
+            ui::label_at(out, &f.name, x + 26.0, ry + 15.0, 14.0, color, (0.0, 0.5));
+            let place = match f.place {
+                Whereabouts::Offline => "접속 안 함",
+                Whereabouts::Outside => "바깥",
+                Whereabouts::Office => "회사",
+                Whereabouts::OwnHome => "자기 집",
+                Whereabouts::OtherHome => "놀러 감",
+            };
             ui::label_at(
                 out,
-                "근처에 아무도 없어요",
+                place,
+                x + 34.0 + ui::text_width(&f.name, 14.0),
+                ry + 15.0,
+                11.0,
+                ui::DIM,
+                (0.0, 0.5),
+            );
+            let mut right = x + w - 20.0;
+            self.small_button(
+                out,
+                "삭제",
+                &mut right,
+                ry + 3.0,
+                Hot::Social(SocialOp::Unfriend, f.account),
+            );
+            if on {
+                self.small_button(out, "귓속말", &mut right, ry + 3.0, Hot::Whisper(n));
+                if at_home {
+                    self.small_button(
+                        out,
+                        "초대",
+                        &mut right,
+                        ry + 3.0,
+                        Hot::Social(SocialOp::Invite, f.account),
+                    );
+                }
+            }
+            ry += row;
+        }
+        title(out, format!("이 근처 {}명", list.len()), ry);
+        ry += head;
+        if list.is_empty() {
+            empty(out, "근처에 아무도 없어요", ry);
+        }
+        for (name, d, pose, id) in list {
+            ui::band(out, x + 12.0, ry, w - 24.0, row - 4.0, 0.8);
+            ui::label_at(out, &name, x + 26.0, ry + 15.0, 14.0, ui::CREAM, (0.0, 0.5));
+            let doing = match pose {
+                Some(Pose::Wave) => " · 손 흔드는 중",
+                Some(Pose::Clap) => " · 박수 치는 중",
+                Some(Pose::Dance) => " · 춤추는 중",
+                Some(Pose::Sit | Pose::SitGround) => " · 앉아 있어요",
+                Some(Pose::Fish) => " · 낚시 중",
+                Some(Pose::Lie) => " · 쉬는 중",
+                _ => "",
+            };
+            ui::label_at(
+                out,
+                format!("{d:.0}m{doing}"),
+                x + 34.0 + ui::text_width(&name, 14.0),
+                ry + 15.0,
+                11.0,
+                ui::DIM,
+                (0.0, 0.5),
+            );
+            let mut right = x + w - 20.0;
+            let friend = social.friends.iter().any(|f| f.name == name);
+            if let Some(id) = id.filter(|_| !friend) {
+                self.small_button(
+                    out,
+                    "친구 신청",
+                    &mut right,
+                    ry + 3.0,
+                    Hot::Social(SocialOp::AskFriend, id),
+                );
+            }
+            ry += row;
+        }
+    }
+
+    /// 꾸미기 창: 이름과 외형. 고르는 대로 내 캐릭터에 바로 보인다
+    fn look(&mut self, world: &World, wallet: &WalletView, out: &mut Overlay) {
+        let size = self.size_of(Kind::Look, 0);
+        let (x, y) = self.frame(out, Kind::Look, size, Icon::Person, "꾸미기");
+        // 안쪽은 정한 크기로 그린 다음 통째로 키운다
+        let (k, w, at) = (self.look_scale(), LOOK_W, (x, y + 64.0));
+        let cursor = if self.drag.is_none() {
+            ((self.cursor.0 - at.0) / k, (self.cursor.1 - at.1) / k)
+        } else {
+            (-1.0, -1.0)
+        };
+        let mut all = Overlay::default();
+        let mut hots: Vec<(Rect, Hot)> = Vec::new();
+        let name = self.draft_name.clone().unwrap_or_else(|| {
+            world
+                .query2::<LocalPlayer, DisplayName>()
+                .map(|(_, _, n)| n.0.clone())
+                .next()
+                .unwrap_or_default()
+        });
+        let r = Rect::new(w - 16.0 - 190.0, 0.0, 190.0, 42.0);
+        let genders = creator::genders(&mut all, &self.draft, cursor, r);
+        hots.extend(genders.map(|(r, e)| (r, Hot::Edit(e))));
+        let r = Rect::new(16.0, 0.0, w - 32.0 - 198.0, 42.0);
+        let hover = r.contains(cursor);
+        all.panels.push(
+            Panel::new(r.x, r.y, r.w, r.h, ui::alpha(ui::INK, 0.85))
+                .round(8.0)
+                .border(ui::alpha(ui::GOLD, if hover { 0.9 } else { 0.45 }), 1.0),
+        );
+        ui::label_at(&mut all, "이름", 30.0, 21.0, 14.5, ui::DIM, (0.0, 0.5));
+        ui::label_at(&mut all, name, 78.0, 21.0, 17.0, ui::CREAM, (0.0, 0.5));
+        let ask = "눌러서 고치기";
+        ui::label_at(
+            &mut all,
+            ask,
+            r.x + r.w - 12.0,
+            21.0,
+            13.0,
+            ui::DIM,
+            (1.0, 0.5),
+        );
+        hots.push((r, Hot::EditName));
+
+        let has = |i: ItemId| wallet.items.iter().any(|(k, _)| *k == i);
+        let edits = creator::draw(
+            &mut all,
+            &self.draft,
+            &self.look_tab,
+            has,
+            cursor,
+            (16.0, 54.0),
+            creator::WIDTH,
+        );
+        hots.extend(edits.into_iter().map(|(r, e)| (r, Hot::Edit(e))));
+        let ry = 54.0 + creator::height();
+        ui::label_at(
+            &mut all,
+            creator::hint(&self.draft, has)
+                .unwrap_or("오른쪽 버튼을 누른 채 끌면 돌려 볼 수 있어요"),
+            w / 2.0,
+            ry + 8.0,
+            12.5,
+            ui::DIM,
+            (0.5, 0.5),
+        );
+        let first = world.resource::<MeView>().progress.guide == Guide::Look;
+        let r = Rect::new(w / 2.0 - 110.0, ry + 20.0, 220.0, 38.0);
+        let label = if first {
+            "이대로 시작"
+        } else {
+            "이대로 하기"
+        };
+        ui::pill(&mut all, label, r.x, r.y, r.w, r.h, r.contains(cursor));
+        hots.push((r, Hot::SaveLook));
+        ui::place(out, all, k, at);
+        self.hots.extend(hots.into_iter().map(|(r, h)| {
+            let r = Rect::new(at.0 + r.x * k, at.1 + r.y * k, r.w * k, r.h * k);
+            (r, h)
+        }));
+    }
+
+    /// 방명록: 지금 있는 집에 손님들이 남긴 글
+    fn notes(&mut self, world: &World, out: &mut Overlay) {
+        let home = world.resource::<crate::home::HomeView>();
+        let zone = crate::systems::current_zone(world);
+        let notes = world
+            .resource::<SocialView>()
+            .notes
+            .as_ref()
+            .filter(|(z, _)| *z == zone)
+            .map(|(_, n)| n.clone())
+            .unwrap_or_default();
+        let mine = crate::home::is_my_home(world, zone);
+        let row = 48.0;
+        let rows = 30.0 + notes.len().max(1) as f32 * row + 40.0;
+        let size = self.size_of(Kind::Notes, rows as usize);
+        let title = if home.owner.is_empty() {
+            "방명록".to_string()
+        } else {
+            format!("{}님 집 방명록", home.owner)
+        };
+        let (x, y) = self.frame(out, Kind::Notes, size, Icon::Book, &title);
+        let (w, h) = size;
+        let score = terrive_shared::home::score(&home.pieces);
+        ui::label_at(
+            out,
+            format!(
+                "꾸미기 점수 {score}점 · {}",
+                terrive_shared::home::grade(score)
+            ),
+            x + 22.0,
+            y + 76.0,
+            13.0,
+            ui::GOLD,
+            (0.0, 0.5),
+        );
+        let mut ry = y + 94.0;
+        if notes.is_empty() {
+            ui::label_at(
+                out,
+                "아직 아무도 글을 남기지 않았어요",
                 x + w / 2.0,
-                ry + 18.0,
+                ry + 22.0,
                 13.0,
                 ui::DIM,
                 (0.5, 0.5),
             );
         }
-        for (name, d, pose) in list {
-            ui::band(out, x + 12.0, ry, w - 24.0, 32.0, 0.8);
-            out.icon(Icon::Person, x + 30.0, ry + 16.0, 15.0, ui::CREAM);
-            ui::label_at(out, &name, x + 46.0, ry + 16.0, 14.0, ui::CREAM, (0.0, 0.5));
-            let doing = match pose {
-                Some(Pose::Wave) => "손 흔드는 중",
-                Some(Pose::Clap) => "박수 치는 중",
-                Some(Pose::Dance) => "춤추는 중",
-                Some(Pose::Sit | Pose::SitGround) => "앉아 있어요",
-                Some(Pose::Fish) => "낚시 중",
-                Some(Pose::Lie) => "쉬는 중",
-                _ => "",
-            };
-            if !doing.is_empty() {
-                ui::label_at(
-                    out,
-                    doing,
-                    x + 54.0 + ui::text_width(&name, 14.0),
-                    ry + 16.0,
-                    11.0,
-                    ui::DIM,
-                    (0.0, 0.5),
-                );
-            }
+        for (name, text) in &notes {
+            ui::band(out, x + 12.0, ry, w - 24.0, 44.0, 0.8);
+            ui::label_at(out, name, x + 26.0, ry + 12.0, 12.0, ui::GOLD, (0.0, 0.5));
+            let mut t = Text::new(
+                text.clone(),
+                Anchor::Screen {
+                    x: x + 26.0,
+                    y: ry + 21.0,
+                },
+                12.0,
+                ui::CREAM,
+            );
+            t.max_width = Some(w - 52.0);
+            out.texts.push(t);
+            ry += row;
+        }
+        if mine {
             ui::label_at(
                 out,
-                format!("{d:.0}m"),
-                x + w - 26.0,
-                ry + 16.0,
+                "친구를 초대하면 글을 남겨 줄 거예요",
+                x + w / 2.0,
+                y + h - 26.0,
                 12.0,
-                ui::GOLD,
-                (1.0, 0.5),
+                ui::DIM,
+                (0.5, 0.5),
             );
-            ry += 36.0;
+        } else {
+            let r = Rect::new(x + w / 2.0 - 70.0, y + h - 44.0, 140.0, 30.0);
+            ui::pill(out, "글 남기기", r.x, r.y, r.w, r.h, self.hovered(r));
+            self.hots.push((r, Hot::WriteNote));
         }
     }
 
@@ -1281,6 +1732,173 @@ impl Windows {
         wallet: &WalletView,
         out: &mut Overlay,
     ) {
+        let me = &world.resource::<MeView>().progress;
+        let season = Season::of(status.day);
+        let mut give_up: Vec<(usize, bool)> = Vec::new();
+        let rows = match self.tab {
+            Tab::Today => {
+                let mut rows = Vec::new();
+                if me.guide != Guide::Done {
+                    let (head, detail) = me.guide.text();
+                    give_up.push((rows.len(), true));
+                    rows.push((Icon::Compass, format!("처음 안내: {head}"), detail.into()));
+                }
+                match me.favour {
+                    Some(f) => {
+                        give_up.push((rows.len(), false));
+                        rows.push((
+                            Icon::Hand,
+                            f.text(),
+                            format!("부탁 · 사례 {}코인", format_coins(f.reward)),
+                        ));
+                    }
+                    None => rows.push((
+                        Icon::Hand,
+                        "받은 부탁이 없어요".into(),
+                        "주민에게 F로 말을 걸면 부탁을 해요".into(),
+                    )),
+                }
+                for (i, task) in daily::tasks_of(me.daily.day).into_iter().enumerate() {
+                    let done = me.daily.done(i);
+                    rows.push((
+                        if done { Icon::Flag } else { Icon::Clock },
+                        task.text().into(),
+                        if done {
+                            "완료!".into()
+                        } else {
+                            format!(
+                                "{} / {} · {}코인",
+                                me.daily.progress[i],
+                                task.goal(),
+                                daily::TASK_REWARD
+                            )
+                        },
+                    ));
+                }
+                rows.push((
+                    Icon::Sun,
+                    format!("연속 {}일", me.daily.streak),
+                    format!(
+                        "셋을 다 하면 {}코인 더, 날마다 이어 하면 점점 늘어요 · 자정에 새로",
+                        daily::ALL_REWARD
+                    ),
+                ));
+                rows
+            }
+            Tab::Collection => {
+                let kinds = me.collection.iter().filter(|n| **n > 0).count();
+                let next = daily::MILESTONES.iter().find(|(n, _)| *n > kinds);
+                vec![(
+                    Icon::Book,
+                    format!("{kinds} / {} 종류", daily::COLLECTION.len()),
+                    match next {
+                        Some((n, coins)) => {
+                            format!("{n}종류를 모으면 {}코인", format_coins(*coins))
+                        }
+                        None => "모두 모았어요!".into(),
+                    },
+                )]
+            }
+            Tab::Residents => people::ALL
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let hearts = people::hearts(me.affinity[i]);
+                    let (_, doing) = people::plan(i, status.hour);
+                    (
+                        Icon::Person,
+                        format!("{} · {}", r.name, r.job),
+                        format!("친한 정도 {hearts} / {} · 지금 {doing}", people::MAX_HEARTS),
+                    )
+                })
+                .collect(),
+            Tab::Help => self.help_rows(world, status, wallet),
+        };
+        // 도감은 줄 대신 칸으로
+        let cells = if self.tab == Tab::Collection {
+            daily::COLLECTION.len()
+        } else {
+            0
+        };
+        let size = self.size_of(Kind::Journal, rows.len() + cells.div_ceil(4) * 2);
+        let (x, y) = self.frame(out, Kind::Journal, size, Icon::Book, "수첩");
+        let (w, _) = size;
+        let tw = (w - 28.0) / Tab::ALL.len() as f32;
+        for (n, (tab, label)) in Tab::ALL.into_iter().enumerate() {
+            let r = Rect::new(x + 14.0 + n as f32 * tw, y + 62.0, tw - 6.0, 26.0);
+            let on = self.tab == tab || self.hovered(r);
+            ui::pill(out, label, r.x, r.y, r.w, r.h, on);
+            self.hots.push((r, Hot::Tab(tab)));
+        }
+        let mut ry = y + 98.0;
+        for (n, (icon, title, detail)) in rows.into_iter().enumerate() {
+            ui::band(out, x + 12.0, ry, w - 24.0, 44.0, 0.75);
+            out.icon(icon, x + 32.0, ry + 22.0, 20.0, ui::GOLD);
+            ui::label_at(out, title, x + 52.0, ry + 13.0, 14.0, ui::CREAM, (0.0, 0.5));
+            let stop = give_up.iter().find(|(i, _)| *i == n).map(|(_, g)| *g);
+            let mut t = Text::new(
+                detail,
+                Anchor::Screen {
+                    x: x + 52.0,
+                    y: ry + 22.0,
+                },
+                11.5,
+                ui::DIM,
+            );
+            t.max_width = Some(w - if stop.is_some() { 160.0 } else { 76.0 });
+            out.texts.push(t);
+            if let Some(guide) = stop {
+                let mut right = x + w - 20.0;
+                let label = if guide {
+                    "건너뛰기"
+                } else {
+                    "그만두기"
+                };
+                self.small_button(out, label, &mut right, ry + 16.0, Hot::GiveUp(guide));
+            }
+            ry += 48.0;
+        }
+        let cw = (w - 28.0) / 4.0;
+        for (n, item) in daily::COLLECTION.iter().take(cells).enumerate() {
+            let (cx, cy) = (x + 14.0 + (n % 4) as f32 * cw, ry + (n / 4) as f32 * 96.0);
+            let got = me.collection[n];
+            out.panels.push(
+                Panel::new(cx, cy, cw - 6.0, 90.0, ui::alpha(ui::INK, 0.7))
+                    .round(9.0)
+                    .border(ui::alpha(ui::GOLD, if got > 0 { 0.6 } else { 0.12 }), 1.0),
+            );
+            let mid = cx + cw / 2.0 - 3.0;
+            let color = if got > 0 {
+                item_art::color(*item)
+            } else {
+                ui::alpha(ui::DIM, 0.35)
+            };
+            out.icon(item_art::icon(*item), mid, cy + 32.0, 30.0, color);
+            let name = if got > 0 {
+                item_art::name(*item)
+            } else {
+                "???"
+            };
+            ui::label_at(out, name, mid, cy + 60.0, 12.0, ui::CREAM, (0.5, 0.5));
+            // 못 잡은 계절 물고기는 언제 나오는지만 알려 준다
+            let only = Season::ALL.into_iter().find(|s| s.fish() == *item);
+            let hint = match (got, only) {
+                (0, Some(s)) if s == season => "지금 잡혀요".to_string(),
+                (0, Some(s)) => format!("{}에 잡혀요", s.name()),
+                (0, None) => String::new(),
+                (n, _) => format!("{n}번"),
+            };
+            ui::label_at(out, hint, mid, cy + 77.0, 11.0, ui::DIM, (0.5, 0.5));
+        }
+    }
+
+    /// 수첩의 도움말 쪽: 마을에서 할 수 있는 일
+    fn help_rows(
+        &self,
+        world: &World,
+        status: &hud::Status,
+        wallet: &WalletView,
+    ) -> Vec<(Icon, String, String)> {
         let minutes = (status.hour.fract() * 60.0) as u32;
         let mut rows: Vec<(Icon, String, String)> = vec![(
             Icon::Clock,
@@ -1337,27 +1955,7 @@ impl Windows {
             "나눠 주기".into(),
             "가방에서 물건을 끌어 바닥에 놓으면 누구나 주울 수 있어요".into(),
         ));
-        let size = self.size_of(Kind::Journal, rows.len());
-        let (x, y) = self.frame(out, Kind::Journal, size, Icon::Book, "수첩");
-        let (w, _) = size;
-        let mut ry = y + 66.0;
-        for (icon, title, detail) in rows {
-            ui::band(out, x + 12.0, ry, w - 24.0, 44.0, 0.75);
-            out.icon(icon, x + 32.0, ry + 22.0, 20.0, ui::GOLD);
-            ui::label_at(out, title, x + 52.0, ry + 13.0, 14.0, ui::CREAM, (0.0, 0.5));
-            let mut t = Text::new(
-                detail,
-                Anchor::Screen {
-                    x: x + 52.0,
-                    y: ry + 22.0,
-                },
-                11.5,
-                ui::DIM,
-            );
-            t.max_width = Some(w - 76.0);
-            out.texts.push(t);
-            ry += 48.0;
-        }
+        rows
     }
 
     /// 가게·집 창: 줄을 누르거나 숫자 키로 고른다
@@ -1388,7 +1986,7 @@ impl Windows {
                     (
                         Kind::Shop,
                         Icon::Shop,
-                        shop.name.to_string(),
+                        format!("{} · 점원 {}", shop.name, shop.keeper.name),
                         rows,
                         "누르거나 숫자 키로 사고팔기 · 멀어지면 닫혀요",
                     )
@@ -1420,6 +2018,13 @@ impl Windows {
         let (x, y) = self.frame(out, kind, size, icon, &title);
         let (w, h) = size;
         if kind == Kind::Shop {
+            if let Context::Shop(i) = ctx
+                && let Some(shop) = world.resource::<SharedMap>().shop(i)
+            {
+                let says = format!("“{}”", shop.keeper.hello);
+                ui::label_at(out, says, x + 18.0, y + 72.0, 13.0, ui::CREAM, (0.0, 0.5));
+            }
+            let y = y + greeting(kind);
             out.icon(Icon::Coin, x + 26.0, y + 76.0, 14.0, [1.0, 0.8, 0.3, 1.0]);
             let coins = if wallet.known {
                 format!("가진 돈 {} 코인", format_coins(wallet.coins))
@@ -1430,7 +2035,7 @@ impl Windows {
         }
         let row_h = 40.0;
         for (n, (main, side)) in rows.iter().enumerate() {
-            let ry = y + 94.0 + n as f32 * row_h;
+            let ry = y + 94.0 + greeting(kind) + n as f32 * row_h;
             let r = Rect::new(x + 14.0, ry + 3.0, w - 28.0, row_h - 6.0);
             let hover = self.hovered(r);
             if hover {
@@ -1533,6 +2138,11 @@ impl Windows {
             _ => {}
         }
     }
+}
+
+/// 점원의 인사말이 차지하는 높이
+fn greeting(k: Kind) -> f32 {
+    if k == Kind::Shop { 28.0 } else { 0.0 }
 }
 
 fn bag_width() -> f32 {

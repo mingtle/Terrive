@@ -58,6 +58,8 @@ impl Ground {
                 .iter()
                 .copied()
                 .chain(map.streets.iter().map(|s| s.grow(SIDEWALK)))
+                // 건물 둘레 돌바닥과 문 앞길
+                .chain(map.buildings.iter().flat_map(crate::props::paved))
                 .collect(),
         }
     }
@@ -459,7 +461,7 @@ fn stepping_stones(
         .filter(|b| !matches!(b.kind, BuildingKind::Office | BuildingKind::Tower))
     {
         let s = b.door_side;
-        let mut z = b.door_z() + s * 2.0;
+        let mut z = b.door_z() + s * (crate::props::PATH + 0.5);
         for i in 0..12 {
             if map.roads.iter().any(|r| r.contains(b.door_x, z))
                 || map

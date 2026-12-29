@@ -56,7 +56,7 @@ const SAMPLE_DECOR: [(u16, f32, f32, f32); 8] = [
     (items::CHAIR, 1.25, 1.0, -PI / 2.0),
 ];
 
-const SHOTS: [Shot; 41] = [
+const SHOTS: [Shot; 62] = [
     Shot {
         name: "1_morning_town",
         zone: OUTDOOR,
@@ -319,6 +319,46 @@ const SHOTS: [Shot; 41] = [
         weather: None,
     },
     Shot {
+        name: "63_car",
+        zone: OUTDOOR,
+        hour: 15.0,
+        focus: (4.0, -86.0),
+        yaw: -0.9,
+        pitch: 0.25,
+        distance: 7.0,
+        weather: None,
+    },
+    Shot {
+        name: "64_tower_door",
+        zone: OUTDOOR,
+        hour: 15.0,
+        focus: (2.0, -20.5),
+        yaw: 0.25,
+        pitch: 0.05,
+        distance: 7.0,
+        weather: None,
+    },
+    Shot {
+        name: "65_goal",
+        zone: OUTDOOR,
+        hour: 15.0,
+        focus: (-44.0, 19.0),
+        yaw: -0.7,
+        pitch: 0.25,
+        distance: 8.0,
+        weather: None,
+    },
+    Shot {
+        name: "66_night_shop",
+        zone: OUTDOOR,
+        hour: 21.0,
+        focus: (-19.0, 5.0),
+        yaw: PI - 0.4,
+        pitch: 0.16,
+        distance: 11.0,
+        weather: None,
+    },
+    Shot {
         name: "25_downtown",
         zone: OUTDOOR,
         hour: 14.0,
@@ -412,7 +452,67 @@ const SHOTS: [Shot; 41] = [
     },
     // 화질 설정 화면
     Shot {
+        name: "47_screen",
+        zone: OUTDOOR,
+        hour: 13.0,
+        focus: (0.0, 0.0),
+        yaw: -0.6,
+        pitch: 0.42,
+        distance: 13.0,
+        weather: None,
+    },
+    Shot {
+        name: "59_keys",
+        zone: OUTDOOR,
+        hour: 13.0,
+        focus: (0.0, 0.0),
+        yaw: -0.6,
+        pitch: 0.42,
+        distance: 13.0,
+        weather: None,
+    },
+    Shot {
         name: "48_graphics",
+        zone: OUTDOOR,
+        hour: 13.0,
+        focus: (0.0, 0.0),
+        yaw: -0.6,
+        pitch: 0.42,
+        distance: 13.0,
+        weather: None,
+    },
+    Shot {
+        name: "60_sound",
+        zone: OUTDOOR,
+        hour: 13.0,
+        focus: (0.0, 0.0),
+        yaw: -0.6,
+        pitch: 0.42,
+        distance: 13.0,
+        weather: None,
+    },
+    Shot {
+        name: "61_feel",
+        zone: OUTDOOR,
+        hour: 13.0,
+        focus: (0.0, 0.0),
+        yaw: -0.6,
+        pitch: 0.42,
+        distance: 13.0,
+        weather: None,
+    },
+    Shot {
+        name: "62_play",
+        zone: OUTDOOR,
+        hour: 13.0,
+        focus: (0.0, 0.0),
+        yaw: -0.6,
+        pitch: 0.42,
+        distance: 13.0,
+        weather: None,
+    },
+    Shot {
+        name: "63_wheel",
         zone: OUTDOOR,
         hour: 13.0,
         focus: (0.0, 0.0),
@@ -450,6 +550,117 @@ const SHOTS: [Shot; 41] = [
         yaw: 0.9,
         pitch: 0.36,
         distance: 13.0,
+        weather: None,
+    },
+    // 새 창들: 꾸미기, 수첩(오늘·도감·주민), 사람들과 방명록, 그리고 여러 외형
+    Shot {
+        name: "49_look",
+        zone: OUTDOOR,
+        hour: 11.0,
+        focus: (-1.0, -0.5),
+        yaw: 0.25,
+        pitch: 0.10,
+        distance: 3.4,
+        weather: None,
+    },
+    Shot {
+        name: "50_journal",
+        zone: OUTDOOR,
+        hour: 11.0,
+        focus: (0.0, 4.0),
+        yaw: 0.4,
+        pitch: 0.2,
+        distance: 7.0,
+        weather: None,
+    },
+    Shot {
+        name: "51_collection",
+        zone: OUTDOOR,
+        hour: 11.0,
+        focus: (0.0, 4.0),
+        yaw: 0.4,
+        pitch: 0.2,
+        distance: 7.0,
+        weather: None,
+    },
+    Shot {
+        name: "52_people",
+        zone: OUTDOOR,
+        hour: 11.0,
+        focus: (0.0, 4.0),
+        yaw: 0.4,
+        pitch: 0.2,
+        distance: 7.0,
+        weather: None,
+    },
+    Shot {
+        name: "53_wardrobe",
+        zone: OUTDOOR,
+        hour: 11.0,
+        focus: (0.0, 14.0),
+        yaw: 0.0,
+        pitch: 0.06,
+        distance: 4.6,
+        weather: None,
+    },
+    Shot {
+        name: "54_headwear",
+        zone: OUTDOOR,
+        hour: 11.0,
+        focus: (-1.2, 14.0),
+        yaw: 0.0,
+        pitch: 0.02,
+        distance: 2.4,
+        weather: None,
+    },
+    Shot {
+        name: "55_residents",
+        zone: OUTDOOR,
+        hour: 11.0,
+        focus: (-1.2, 14.0),
+        yaw: 0.7,
+        pitch: 0.02,
+        distance: 2.4,
+        weather: None,
+    },
+    Shot {
+        name: "56_figures",
+        zone: OUTDOOR,
+        hour: 11.0,
+        focus: (0.0, 14.0),
+        yaw: 0.0,
+        pitch: 0.04,
+        distance: 4.4,
+        weather: None,
+    },
+    Shot {
+        name: "57_boys",
+        zone: OUTDOOR,
+        hour: 11.0,
+        focus: (0.0, 14.0),
+        yaw: 0.0,
+        pitch: 0.04,
+        distance: 4.4,
+        weather: None,
+    },
+    Shot {
+        name: "58_moves",
+        zone: OUTDOOR,
+        hour: 11.0,
+        focus: (0.0, 14.0),
+        yaw: 0.6,
+        pitch: 0.04,
+        distance: 4.4,
+        weather: None,
+    },
+    Shot {
+        name: "59_builds",
+        zone: OUTDOOR,
+        hour: 11.0,
+        focus: (0.0, 14.0),
+        yaw: 0.35,
+        pitch: 0.04,
+        distance: 4.4,
         weather: None,
     },
     Shot {
@@ -580,7 +791,15 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     ];
     world.insert_resource(race);
     world.insert_resource(terrive_shared::new_world_clock());
+    sample_progress(&mut world);
+    world.insert_resource(crate::home::HomeView::default());
     world.insert_resource::<terrive_shared::map::SharedMap>(map.clone());
+    let start = std::time::Instant::now();
+    let city = crate::architecture::Architecture::upload(&mut renderer, &map);
+    eprintln!("[건물] {:.0?}", start.elapsed());
+    world.insert_resource(city);
+    let props = crate::props::Props::upload(&mut renderer, &map);
+    world.insert_resource(props);
     scenery::spawn(&mut world, &map, &meshes);
 
     let mut people = Vec::new();
@@ -720,7 +939,132 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut draws = DrawList::default();
     let mut overlay = Overlay::default();
-    for shot in &SHOTS {
+    // --only 이름,이름: 고른 장면만 찍는다
+    let args: Vec<String> = std::env::args().collect();
+    let only = args
+        .iter()
+        .position(|a| a == "--only")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let wanted = |name: &str| {
+        // 이름 속의 * 하나는 아무 글자나. 부품 하나하나(fit_)는 많아서 골라야만 찍는다
+        only.as_ref().map_or(
+            !["fit_", "mv_", "jt_"].iter().any(|p| name.starts_with(p)),
+            |o| {
+                o.split(',').any(|n| match n.split_once('*') {
+                    Some((head, tail)) => name.starts_with(head) && name.ends_with(tail),
+                    None => n == name,
+                })
+            },
+        )
+    };
+    for shot in SHOTS.iter().filter(|s| wanted(s.name)) {
+        // 외형 줄 세우기 장면에서만 나오는 사람들
+        let mut models = Vec::new();
+        if matches!(shot.name, "53_wardrobe" | "54_headwear" | "55_residents") {
+            for (i, a) in wardrobe().into_iter().enumerate() {
+                let x = (i % 6) as f32 * 0.8 - 2.0;
+                let z = 14.0 - (i / 6) as f32 * 1.6;
+                models.push(world.spawn_with((
+                    Transform::at(Vec3::new(x, 0.0, z)),
+                    Motion {
+                        on_ground: true,
+                        ..Default::default()
+                    },
+                    WalkAnim {
+                        clock: 0.6 + i as f32 * 0.37,
+                        ..Default::default()
+                    },
+                    CharacterLook::from_avatar(a),
+                    InZone(OUTDOOR),
+                )));
+            }
+        }
+        if let Some((body, moves)) = match shot.name {
+            "56_figures" => Some((0, false)),
+            "57_boys" => Some((1, false)),
+            "58_moves" => Some((0, true)),
+            "59_builds" => Some((0, false)),
+            _ => None,
+        } {
+            use terrive_shared::avatar::{Avatar, Field};
+            let poses = [
+                Pose::Sit,
+                Pose::SitGround,
+                Pose::Lie,
+                Pose::Wave,
+                Pose::Dance,
+            ];
+            for (i, pose) in poses.into_iter().enumerate() {
+                let figure = if moves { 3 } else { i as u8 };
+                let look = Avatar::default()
+                    .with(Field::Body, body)
+                    .with(Field::Hair, if moves { 1 } else { 0 })
+                    .with(Field::Figure, figure);
+                // 극단적인 조합: 옷·머리·장식이 어긋나지 않는지
+                let look = if shot.name == "59_builds" {
+                    use Field::*;
+                    let sets: [&[(Field, u8)]; 5] = [
+                        &[
+                            (Figure, 1),
+                            (Build, 13),
+                            (HeadSize, 13),
+                            (Hair, 1),
+                            (Legs, 14),
+                        ],
+                        &[
+                            (Figure, 3),
+                            (Build, 14),
+                            (Shoulders, 14),
+                            (Hair, 5),
+                            (Back, 1),
+                        ],
+                        &[
+                            (Figure, 3),
+                            (Legs, 13),
+                            (Hair, 6),
+                            (Head, 1),
+                            (HeadSize, 14),
+                        ],
+                        &[
+                            (Body, 1),
+                            (Figure, 4),
+                            (Build, 13),
+                            (Shoulders, 13),
+                            (Outfit, 1),
+                        ],
+                        &[
+                            (Body, 1),
+                            (Figure, 3),
+                            (Build, 14),
+                            (Shoulders, 14),
+                            (Outfit, 3),
+                            (Back, 2),
+                        ],
+                    ];
+                    sets[i]
+                        .iter()
+                        .fold(Avatar::default(), |a, (f, n)| a.with(*f, *n))
+                } else {
+                    look
+                };
+                let e = world.spawn_with((
+                    Transform::at(Vec3::new(i as f32 * 0.85 - 1.7, 0.0, 14.0)),
+                    Motion {
+                        on_ground: true,
+                        ..Default::default()
+                    },
+                    WalkAnim {
+                        clock: 0.6,
+                        ..Default::default()
+                    },
+                    CharacterLook::from_avatar(look),
+                    InZone(OUTDOOR),
+                ));
+                world.insert(e, if moves { pose } else { Pose::Stand });
+                models.push(e);
+            }
+        }
         // 화면 정보의 "나": 바깥에서는 민트, 사무실에서는 회의 자리의 보리
         let me = if shot.name == "13_fishing" {
             people[14]
@@ -805,7 +1149,14 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         } else {
             let mut l = environment::lighting(&clock);
             weather::apply(&mut l, &now);
-            weather::particles(&now, camera.camera().target, 3.7, &meshes, &mut draws);
+            weather::particles(
+                &now,
+                camera.camera().target,
+                camera.camera().position,
+                3.7,
+                &meshes,
+                &mut draws,
+            );
             crate::race::draws(world.resource(), 1.0, &meshes, &mut draws);
             l
         };
@@ -820,7 +1171,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 }
             },
             weather: kind.name(),
-            play: crate::play::status_lines(&world, shot.zone, shot.hour),
+            play: crate::play::status_lines(&world, shot.zone, 0, shot.hour),
             day: 0,
             hour: shot.hour,
             work: hud::work_line(&work, shot.hour),
@@ -874,6 +1225,19 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         wins.sync_context(context.window);
         match shot.name {
             "47_drop_ask" => wins.toggle(crate::windows::Kind::Bag),
+            "49_look" => {
+                wins.open_look(wardrobe()[1]);
+            }
+            "50_journal" => wins.toggle(crate::windows::Kind::Journal),
+            "51_collection" => {
+                wins.tab = crate::windows::Tab::Collection;
+                wins.toggle(crate::windows::Kind::Journal);
+            }
+            "52_people" => {
+                wins.toggle(crate::windows::Kind::People);
+                wins.toggle(crate::windows::Kind::Notes);
+                wins.toggle(crate::windows::Kind::Profile);
+            }
             "44_bag" => {
                 wins.toggle(crate::windows::Kind::Journal);
                 wins.toggle(crate::windows::Kind::Bag);
@@ -916,33 +1280,33 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         wins.draw(&world, shot.zone, &status, screen, &mut overlay);
-        // 조작 키 메뉴 (22_shop 장면 위에)
-        if shot.name == "22_shop" {
-            let mut menu = crate::controls::Menu::default();
-            let mut b = crate::controls::Bindings::default();
-            menu.open();
-            menu.key(terrive_platform::Key::Down, &mut b);
-            menu.key(terrive_platform::Key::Enter, &mut b);
-            menu.key(terrive_platform::Key::Down, &mut b);
-            menu.draw(&b, (WIDTH as f32, HEIGHT as f32), &mut overlay);
-        }
-        if shot.name == "48_graphics" {
-            // 고르기만 한다 (값을 바꾸면 이 PC의 설정 파일에 저장되므로)
-            let mut menu = crate::controls::Menu::default();
-            let mut b = crate::controls::Bindings::default();
+        // 메뉴와 설정의 쪽들 (값은 바꾸지 않는다)
+        let page = match shot.name {
+            "43_menu" => Some(None),
+            "47_screen" => Some(Some(0)),
+            "48_graphics" => Some(Some(1)),
+            "60_sound" => Some(Some(2)),
+            "61_feel" => Some(Some(3)),
+            "59_keys" => Some(Some(4)),
+            "62_play" => Some(Some(5)),
+            _ => None,
+        };
+        if let Some(tab) = page {
+            let mut menu = crate::menu::Menu::default();
             menu.msaa_now = 4;
-            menu.open();
-            menu.key(terrive_platform::Key::Down, &mut b);
-            menu.key(terrive_platform::Key::Down, &mut b);
-            menu.key(terrive_platform::Key::Enter, &mut b);
-            menu.key(terrive_platform::Key::Down, &mut b);
+            match tab {
+                Some(t) => menu.open_settings(t),
+                None => menu.open(),
+            }
+            menu.selected = 1;
+            let b = crate::controls::Bindings::default();
             menu.draw(&b, (WIDTH as f32, HEIGHT as f32), &mut overlay);
         }
-        if shot.name == "43_menu" {
-            let mut menu = crate::controls::Menu::default();
-            let b = crate::controls::Bindings::default();
-            menu.open();
-            menu.draw(&b, (WIDTH as f32, HEIGHT as f32), &mut overlay);
+        if shot.name == "63_wheel" {
+            let mut wheel = crate::wheel::Wheel::default();
+            wheel.show();
+            wheel.steer((60.0, 20.0), 0.0);
+            wheel.draw((WIDTH as f32, HEIGHT as f32), &mut overlay);
         }
         let scene = Scene {
             camera: camera.camera(),
@@ -956,7 +1320,13 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let path = dir.join(format!("{}.png", shot.name));
         image.save_png(&path)?;
         println!("[screenshot] {} (그리기 {}개)", path.display(), draws.len());
+        for e in models {
+            world.despawn(e);
+        }
     }
+    crate::motion_shots::run(dir, &mut renderer, &world, &wanted)?;
+    shop_shots(dir, &mut renderer, &mut world, people[0], &wanted)?;
+    title_shots(dir, &mut renderer, &mut world, &wanted)?;
     // 불러오기 화면 (마을을 짓는 단계)
     {
         let mut loading = crate::loading::Loading::new();
@@ -986,6 +1356,671 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
     motion_sheet(dir, &mut renderer, &world)?;
     gait_sheets(dir, &mut renderer, &world)?;
+    Ok(())
+}
+
+/// 얼굴 가까이에서 볼 외형들: 머리 장식과 머리 모양이 겹치는 곳을 살핀다
+fn close_ups() -> Vec<terrive_shared::avatar::Avatar> {
+    use Field::*;
+    use terrive_shared::avatar::{Avatar, Field};
+    let make = |list: &[(Field, u8)]| {
+        let mut a = Avatar::default();
+        for (f, n) in list {
+            a.choose(*f, *n);
+        }
+        a
+    };
+    vec![
+        make(&[(Hair, 6), (HairColor, 9), (Eyes, 2)]),
+        make(&[(Hair, 3), (HairColor, 5), (Glasses, 1), (Skin, 7)]),
+        make(&[(Hair, 5), (HairColor, 3), (Head, 1), (Eyes, 3)]),
+        make(&[(Body, 1), (Head, 9), (HairColor, 13)]),
+        make(&[(Hair, 1), (Head, 8), (HairColor, 10)]),
+        make(&[(Hair, 2), (Head, 4), (Expression, 1), (Streak, 7)]),
+        make(&[(Body, 1), (Hair, 3), (Head, 5), (Outfit, 5), (Mark, 3)]),
+        make(&[(Hair, 7), (Head, 3), (HairColor, 12), (Expression, 4)]),
+    ]
+}
+
+/// 꾸미기 부품 하나하나: 이름은 `fit_<항목>_<번호>`
+fn fittings() -> Vec<(String, usize, terrive_shared::avatar::Avatar)> {
+    use Field::*;
+    use terrive_shared::avatar::{Avatar, Field, presets, step, tab_of};
+    let mut out = Vec::new();
+    for (i, (_, a)) in presets().into_iter().enumerate() {
+        out.push((format!("fit_preset_{i}"), 0, a));
+    }
+    // (항목, 볼 쪽)
+    let show = [
+        (Pupil, tab_of(Pupil)),
+        (EyeShape, tab_of(EyeShape)),
+        (HairAdd, tab_of(HairAdd)),
+        (Hair, tab_of(Hair)),
+        (Outfit, tab_of(Outfit)),
+        (Pattern, tab_of(Outfit)),
+        (Outer, tab_of(Outer)),
+        (BottomLength, tab_of(BottomLength)),
+        (Shoes, tab_of(Shoes)),
+        (Beard, tab_of(Beard)),
+        (Mark, tab_of(Mark)),
+        (Head, tab_of(Head)),
+        (Glasses, tab_of(Skin)),
+        (Ears, tab_of(Skin)),
+        (Necklace, tab_of(Skin)),
+        (Wrist, tab_of(Hands)),
+        (Wings, tab_of(Wings)),
+        (Tail, tab_of(Wings)),
+    ];
+    for body in 0..2 {
+        for (f, tab) in show {
+            let base = Avatar::default().with(Body, body);
+            for n in 0..base.count(f) {
+                let mut a = base.with(f, n);
+                if f == EyeShape && body == 1 {
+                    a = a.with(Hair, 10);
+                }
+                if f == Ears || f == Necklace {
+                    a = a.with(Hair, if body == 0 { 9 } else { 0 });
+                }
+                if f == Pattern {
+                    a = a.with(BottomPattern, n).with(PatternColor, 6);
+                }
+                let who = if body == 0 { "g" } else { "b" };
+                out.push((format!("fit_{who}_{f:?}_{n}"), tab, a));
+            }
+        }
+    }
+    for f in Field::ALL.into_iter().filter(|f| f.slides()) {
+        let tab = tab_of(f);
+        for at in [-7, 7] {
+            let a = Avatar::default().with(f, step(at));
+            out.push((format!("fit_{f:?}_{at}"), tab, a));
+        }
+    }
+    for (f, count) in [(Wings, 5), (Tail, 5), (Outer, 7), (HairAdd, 12)] {
+        for n in 1..count {
+            let a = Avatar::default().with(f, n);
+            out.push((format!("fit_back_{f:?}_{n}"), tab_of(Wings), a));
+        }
+    }
+    for n in 1..=10 {
+        let a = Avatar::default().with(EyeShadow, n).with(Lip, n);
+        out.push((format!("fit_makeup_{n}"), tab_of(EyeShadow), a));
+    }
+    let hair = |h, c, t| {
+        Avatar::default()
+            .with(Hair, h)
+            .with(HairColor, c)
+            .with(HairTip, t)
+    };
+    for (i, a) in [
+        hair(1, 6, 8),
+        hair(0, 10, 7),
+        hair(6, 1, 13),
+        hair(3, 5, 17),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        out.push((format!("fit_tip_{i}"), tab_of(HairColor), a));
+    }
+    out
+}
+
+/// `--only`에 이 이름을 콕 집어 적었는지
+fn asked(name: &str) -> bool {
+    std::env::args().any(|a| a.split(',').any(|n| n == name))
+}
+
+/// 가게 안과 가판대: 막 들어선 모습(`shop_<번호>`)과 점원에게 말을 건 모습(`shop_<번호>_talk`)
+fn shop_shots(
+    dir: &Path,
+    renderer: &mut Renderer,
+    world: &mut World,
+    me: terrive_core::ecs::Entity,
+    wanted: &dyn Fn(&str) -> bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let map = world.resource::<terrive_shared::map::SharedMap>().clone();
+    let mut seen = Vec::new();
+    let shops: Vec<_> = map.shops.iter().enumerate().collect();
+    for (i, shop) in shops {
+        let first = !seen.contains(&shop.name);
+        if first {
+            seen.push(shop.name);
+        }
+        for ending in ["", "_talk", "_door"] {
+            let talk = ending == "_talk";
+            let door = shop.outside.filter(|_| ending == "_door");
+            if ending == "_door" && door.is_none() {
+                continue;
+            }
+            // 종류마다 첫 가게는 `shop_`, 번호로 고르면 `room_`
+            let named = format!("shop_{}{ending}", seen.len());
+            let name = if first && wanted(&named) {
+                named
+            } else {
+                format!("room_{i}{ending}")
+            };
+            if !wanted(&name) || name.starts_with("room_") && !asked(&name) {
+                continue;
+            }
+            world.insert(me, LocalPlayer);
+            world.insert(me, Pose::Stand);
+            let zone = if door.is_some() { OUTDOOR } else { shop.zone };
+            world.insert(me, InZone(zone));
+            let north = map
+                .buildings
+                .iter()
+                .any(|b| b.interior == Some(shop.zone) && b.door_side < 0.0);
+            let facing = if door.is_some() && north {
+                0.0
+            } else {
+                shop.keeper.yaw + PI
+            };
+            let back = if talk { 0.0 } else { 1.6 };
+            let to =
+                door.unwrap_or(shop.position) + Vec3::new(facing.sin(), 0.0, facing.cos()) * -back;
+            world.insert(me, Transform::at(to).with_yaw(facing));
+            let mut state = ActionState {
+                prompt: Some("F 점원에게 말 걸기"),
+                ..Default::default()
+            };
+            world.insert_resource(ActionState::default());
+            let began = std::time::Instant::now();
+            crate::shop_rooms::follow(world, renderer);
+            let took = began.elapsed().as_secs_f32() * 1000.0;
+            crate::keepers::keepers(world, 0.05);
+            if talk {
+                state.window = Window::Shop(i as u16);
+            }
+            world.insert_resource(ActionState {
+                window: state.window,
+                ..Default::default()
+            });
+            for _ in 0..12 {
+                crate::keepers::keepers(world, 0.05);
+                systems::walk_animation(world, 0.05);
+            }
+            let mut camera = OrbitCamera::new();
+            camera.yaw = facing + PI + if talk { 0.0 } else { 0.35 };
+            camera.pitch = if talk { 0.25 } else { 0.45 };
+            camera.distance = if talk { 4.2 } else { 7.5 };
+            if door.is_some() {
+                camera.pitch = 0.12;
+                camera.distance = 13.0;
+            }
+            camera.follow(to, 100.0);
+            let mut draws = DrawList::default();
+            systems::collect_draws(world, zone, 0.0, camera.camera().position, &mut draws);
+            let mut clock = WorldClock::new(13.0, 0.0);
+            clock.set(0, 13.0 * 3600.0);
+            let lighting = if is_indoor(&map, zone) {
+                environment::indoor_lighting()
+            } else {
+                environment::lighting(&clock)
+            };
+            let mut overlay = Overlay::default();
+            let status = hud::Status {
+                place: shop.name,
+                weather: "맑음",
+                play: Vec::new(),
+                day: 0,
+                hour: 13.0,
+                work: None,
+                network: "온라인",
+            };
+            let screen = (WIDTH as f32, HEIGHT as f32);
+            let chat = ChatState::default();
+            let mut seen_from = OrbitCamera::new();
+            seen_from.yaw = camera.yaw;
+            seen_from.pitch = camera.pitch;
+            seen_from.distance = camera.distance;
+            seen_from.follow(to, 100.0);
+            world.insert_resource(seen_from);
+            hud::build(world, zone, screen, &status, &chat, &state, &mut overlay);
+            let mut wins = crate::windows::Windows::default();
+            wins.sync_context(state.window);
+            wins.draw(world, shop.zone, &status, screen, &mut overlay);
+            let scene = Scene {
+                camera: camera.camera(),
+                time: 12.0,
+                lighting,
+                draws: &draws,
+                bones: &draws.bones,
+                overlay: &overlay,
+            };
+            let path = dir.join(name + ".png");
+            renderer.capture(&scene)?.save_png(&path)?;
+            println!(
+                "[screenshot] {} ({}) 짓기 {took:.1}ms",
+                path.display(),
+                shop.name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 메인 화면: 첫 화면, 캐릭터 고르기, 만들기의 쪽마다
+fn title_shots(
+    dir: &Path,
+    renderer: &mut Renderer,
+    world: &mut World,
+    wanted: &dyn Fn(&str) -> bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::identity::{Card, Slot};
+    use crate::title::{Screen, Title};
+    let looks = wardrobe();
+    let slot = |i: usize, name: &str, coins, day| Slot {
+        profile: name.into(),
+        card: Some(Card {
+            name: name.into(),
+            look: looks[i],
+            coins,
+            day,
+            played: crate::identity::now() - i as u64 * 40_000,
+        }),
+    };
+    let slots = vec![
+        slot(1, "민트", 12_850, 23),
+        slot(4, "구름", 940, 4),
+        slot(5, "도토리", 300, 0),
+        slot(6, "새벽", 5_120, 11),
+    ];
+    // 다른 장면의 사람들은 비켜 둔다
+    let others: Vec<_> = world.query::<CharacterLook>().map(|(e, _)| e).collect();
+    for &e in &others {
+        world.insert(e, InZone(OFFICE));
+    }
+    let mut shots: Vec<(String, Screen, usize, _)> = vec![
+        ("60_title".into(), Screen::Main, 0, looks[1]),
+        ("61_select".into(), Screen::Select, 0, looks[1]),
+        ("68_joining".into(), Screen::Joining, 0, looks[1]),
+    ];
+    for (tab, look) in
+        (0..=terrive_shared::avatar::TABS.len()).map(|t| (t, [1, 5, 9, 2, 6, 4][t % 6]))
+    {
+        shots.push((format!("create_{tab}"), Screen::Create, tab, looks[look]));
+    }
+    for body in 0..2 {
+        use terrive_shared::avatar::{Avatar, Field};
+        let base = Avatar::default().with(Field::Body, body);
+        for n in 0..base.count(Field::Figure) {
+            // 1 기본 옷, 2 반바지·짧은 양말 (다리 모양이 보이게)
+            let plain = base.with(Field::Figure, n);
+            let shorts = plain
+                .with(Field::BottomLength, if body == 0 { 5 } else { 2 })
+                .with(Field::Outfit, 1)
+                .with(Field::Socks, 2);
+            shots.push((
+                format!("body_{body}_{n:02}"),
+                Screen::Create,
+                terrive_shared::avatar::tab_of(terrive_shared::avatar::Field::Figure),
+                plain,
+            ));
+            shots.push((
+                format!("shape_{body}_{n:02}"),
+                Screen::Create,
+                terrive_shared::avatar::tab_of(terrive_shared::avatar::Field::Figure),
+                shorts,
+            ));
+        }
+    }
+    for (n, figure) in [0, 7, 9, 12].into_iter().enumerate() {
+        use terrive_shared::avatar::{Avatar, Field, at_percent};
+        // 막대를 모두 끝까지 / 등 뒤 / 겉옷
+        let base = Avatar::default().with(Field::Figure, figure);
+        let all = |p| {
+            [
+                Field::Muscle,
+                Field::Fat,
+                Field::Belly,
+                Field::Thigh,
+                Field::Calf,
+            ]
+            .into_iter()
+            .fold(
+                base.with(Field::Outfit, 1).with(Field::BottomLength, 5),
+                |a, f| a.with(f, at_percent(p)),
+            )
+        };
+        let list = [
+            ("most", all(50)),
+            ("least", all(-50)),
+            ("back_plain", base),
+            (
+                "hoodie",
+                base.with(Field::Outfit, 2).with(Field::BottomLength, 4),
+            ),
+            ("coat", base.with(Field::Outer, 3)),
+            (
+                "vest",
+                base.with(Field::Outer, 6).with(Field::BottomLength, 2),
+            ),
+            ("wear", base.with(Field::Outfit, 5).with(Field::Necklace, 2)),
+        ];
+        for (name, a) in list {
+            shots.push((
+                format!("big_{name}_{n}"),
+                Screen::Create,
+                terrive_shared::avatar::tab_of(terrive_shared::avatar::Field::Figure),
+                a,
+            ));
+        }
+    }
+    for (n, figure) in [0, 3, 6, 7, 9, 8, 10, 12].into_iter().enumerate() {
+        use terrive_shared::avatar::{Avatar, Field};
+        for body in 0..2 {
+            for (cloth, outfit) in [("tee", 3), ("own", 0), ("long", 11)] {
+                for turn in [0, 5, 13, 26] {
+                    let a = Avatar::default()
+                        .with(Field::Body, body)
+                        .with(Field::Hair, if body == 0 { 9 } else { 0 })
+                        .with(Field::Figure, figure)
+                        .with(Field::Outfit, outfit);
+                    let name = format!("arm_{body}{n}_{cloth}_{turn}");
+                    shots.push((
+                        name,
+                        Screen::Create,
+                        terrive_shared::avatar::tab_of(terrive_shared::avatar::Field::Outfit),
+                        a,
+                    ));
+                }
+            }
+        }
+    }
+    // 점검: 옷과 머리를 돌려 가며 `part_<몸>_<항목>_<번호>_<각도>`
+    for body in 0..2 {
+        use terrive_shared::avatar::{Avatar, Field};
+        let base = Avatar::default().with(Field::Body, body);
+        for f in [
+            Field::Outer,
+            Field::Shoes,
+            Field::Hair,
+            Field::Necklace,
+            Field::Ears,
+            Field::Head,
+            Field::Wrist,
+            Field::BottomLength,
+        ] {
+            for n in 0..base.count(f) {
+                for turn in [0, 8, 16, 31] {
+                    let name = format!("part_{body}_{f:?}_{n}_{turn}");
+                    shots.push((
+                        name,
+                        Screen::Create,
+                        terrive_shared::avatar::tab_of(terrive_shared::avatar::Field::Figure),
+                        base.with(f, n),
+                    ));
+                    if f == Field::Outer {
+                        let name = format!("neck_{body}_coat_{n}_{turn}");
+                        let a = base.with(f, n).with(Field::Hair, 8);
+                        shots.push((
+                            name,
+                            Screen::Create,
+                            terrive_shared::avatar::tab_of(
+                                terrive_shared::avatar::Field::NeckWidth,
+                            ),
+                            a,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    // 점검: 목 언저리를 가까이서 `neck_<몸>_<체형>_<윗옷>_<각도>`, 온몸을 돌려 가며 `turn_<몸>_<체형>_<아래옷>_<각도>`
+    for body in 0..2 {
+        use terrive_shared::avatar::{Avatar, Field};
+        let base = Avatar::default().with(Field::Body, body);
+        for figure in 0..base.count(Field::Figure) {
+            let a = base.with(Field::Figure, figure);
+            for turn in [0, 8, 16, 31] {
+                for outfit in 0..base.count(Field::Outfit) {
+                    let a = a.with(Field::Outfit, outfit).with(Field::Hair, 8);
+                    let name = format!("neck_{body}_{figure}_{outfit}_{turn}");
+                    shots.push((
+                        name,
+                        Screen::Create,
+                        terrive_shared::avatar::tab_of(terrive_shared::avatar::Field::NeckWidth),
+                        a,
+                    ));
+                }
+                for bottom in 0..base.count(Field::BottomLength) {
+                    let a = a.with(Field::BottomLength, bottom);
+                    let name = format!("turn_{body}_{figure}_{bottom}_{turn}");
+                    shots.push((
+                        name,
+                        Screen::Create,
+                        terrive_shared::avatar::tab_of(terrive_shared::avatar::Field::Figure),
+                        a,
+                    ));
+                }
+            }
+        }
+    }
+    // 색 막대, 새 막대들을 끝까지 민 몸
+    shots.push((
+        "create_color".into(),
+        Screen::Create,
+        terrive_shared::avatar::tab_of(terrive_shared::avatar::Field::HairColor),
+        looks[1],
+    ));
+    use terrive_shared::avatar::{Field, at_percent};
+    for (name, p) in [("create_thin", -50), ("create_wide", 50)] {
+        let mut look = looks[1];
+        for f in [
+            Field::ArmWidth,
+            Field::LegWidth,
+            Field::Hands,
+            Field::Feet,
+            Field::NoseSize,
+            Field::MouthHeight,
+            Field::BrowGap,
+        ] {
+            look = look.with(f, at_percent(p));
+        }
+        shots.push((
+            name.into(),
+            Screen::Create,
+            terrive_shared::avatar::tab_of(terrive_shared::avatar::Field::Figure),
+            look,
+        ));
+        shots.push((
+            format!("{name}_face"),
+            Screen::Create,
+            terrive_shared::avatar::tab_of(terrive_shared::avatar::Field::Skin),
+            look,
+        ));
+    }
+    // 막대 하나를 양 끝까지 (끝에 적은 말과 맞는지)
+    for f in [
+        Field::EyeTilt,
+        Field::EyeOuter,
+        Field::EyeInner,
+        Field::LidTop,
+        Field::LidBottom,
+        Field::BrowTilt,
+        Field::ShoulderSlope,
+        Field::WaistHeight,
+        Field::Posture,
+    ] {
+        for (side, p) in [("a", -50), ("b", 50)] {
+            let look = terrive_shared::avatar::Avatar::default().with(f, at_percent(p));
+            shots.push((
+                format!("end_{f:?}_{side}"),
+                Screen::Create,
+                terrive_shared::avatar::tab_of(f),
+                look,
+            ));
+        }
+    }
+    // 비율: 등신 막대와 길이 막대를 양 끝까지 `ratio_<몸>_<체형>_<끝>`
+    for body in 0..2 {
+        for figure in [0, 1, 7, 11] {
+            let base = terrive_shared::avatar::Avatar::default()
+                .with(Field::Body, body)
+                .with(Field::Figure, figure);
+            let long = [
+                Field::Heads,
+                Field::Legs,
+                Field::Arms,
+                Field::Torso,
+                Field::Neck,
+            ];
+            let all = |p| long.iter().fold(base, |a, f| a.with(*f, at_percent(p)));
+            for (end, look) in [
+                ("1least", all(-50)),
+                ("2low", base.with(Field::Heads, at_percent(-50))),
+                ("3plain", base),
+                ("4high", base.with(Field::Heads, at_percent(50))),
+                ("5most", all(50)),
+            ] {
+                let name = format!("ratio_{body}_{figure:02}_{end}");
+                shots.push((
+                    name,
+                    Screen::Create,
+                    terrive_shared::avatar::tab_of(terrive_shared::avatar::Field::Heads),
+                    look,
+                ));
+            }
+        }
+    }
+    // 골반: 바지를 입고 막대를 양 끝까지 `turn_hip<몸>_<항목><끝>_<각도>`
+    for body in 0..2 {
+        use terrive_shared::avatar::Avatar;
+        let base = Avatar::default()
+            .with(Field::Body, body)
+            .with(Field::BottomLength, if body == 0 { 4 } else { 0 });
+        for f in [Field::Pelvis, Field::Waist] {
+            for (end, p) in [("a", -50), ("b", 0), ("c", 50)] {
+                for turn in [0, 16, 31] {
+                    let name = format!("turn_hip{body}_{f:?}{end}_{turn}");
+                    shots.push((
+                        name,
+                        Screen::Create,
+                        terrive_shared::avatar::tab_of(terrive_shared::avatar::Field::Waist),
+                        base.with(f, at_percent(p)),
+                    ));
+                }
+            }
+        }
+    }
+    // 나이 인상과 새 얼굴 막대를 양 끝까지 `age_<몸>_<항목>_<끝>`
+    for body in 0..2 {
+        let base = terrive_shared::avatar::Avatar::default().with(Field::Body, body);
+        for f in [
+            Field::Age,
+            Field::FaceLength,
+            Field::JawWidth,
+            Field::BrowThick,
+            Field::BrowLength,
+            Field::NoseBridge,
+        ] {
+            for p in [-50, 50] {
+                let name = format!("age_{body}_{f:?}_{p}");
+                shots.push((
+                    name,
+                    Screen::Create,
+                    terrive_shared::avatar::tab_of(terrive_shared::avatar::Field::Skin),
+                    base.with(f, at_percent(p)),
+                ));
+            }
+        }
+        let all = [Field::Age, Field::FaceLength, Field::Chin, Field::BrowThick];
+        for (n, p) in [(0, 0), (1, 50), (2, -50)] {
+            let look = all.iter().fold(base, |a, f| a.with(*f, at_percent(p)));
+            shots.push((
+                format!("age_{body}_all_{n}"),
+                Screen::Create,
+                terrive_shared::avatar::tab_of(terrive_shared::avatar::Field::Skin),
+                look,
+            ));
+        }
+    }
+    for (i, (_, look)) in terrive_shared::avatar::presets().into_iter().enumerate() {
+        shots.push((
+            format!("adult_{i}_face"),
+            Screen::Create,
+            terrive_shared::avatar::tab_of(terrive_shared::avatar::Field::Skin),
+            look,
+        ));
+        shots.push((
+            format!("adult_{i}_body"),
+            Screen::Create,
+            terrive_shared::avatar::tab_of(terrive_shared::avatar::Field::Figure),
+            look,
+        ));
+    }
+    // 얼굴을 가까이에서 본 여러 모습
+    for (i, look) in close_ups().into_iter().enumerate() {
+        shots.push((format!("{}_face", 70 + i), Screen::Create, 0, look));
+    }
+    // 새 부품을 하나씩: 정한 쪽의 카메라로
+    for (name, tab, look) in fittings() {
+        shots.push((name, Screen::Create, tab, look));
+    }
+    for (name, screen, tab, look) in shots {
+        if !wanted(&name) {
+            continue;
+        }
+        let mut title = Title::new(slots.clone());
+        title.screen = screen;
+        title.tab = crate::creator::State::at(tab);
+        title.draft = look;
+        if name == "create_color" {
+            let edit = crate::creator::Edit::Colors(Some(Field::HairColor));
+            crate::creator::apply(edit, &mut title.draft, &mut title.tab, |_| true);
+        }
+        // 어깨를 가까이에서 (번호가 도는 각도)
+        if let Some(turn) = name.strip_prefix("arm_").and_then(|n| n.rsplit('_').next()) {
+            title.zoom = 0.62;
+            title.spin = turn.parse::<f32>().unwrap_or(0.0) * 0.1;
+        }
+        if ["neck_", "turn_", "part_"]
+            .iter()
+            .any(|p| name.starts_with(p))
+        {
+            title.zoom = if name.starts_with("neck_") {
+                0.42
+            } else {
+                0.85
+            };
+            let turn = name.rsplit('_').next().and_then(|t| t.parse::<f32>().ok());
+            title.spin = turn.unwrap_or(0.0) * 0.1;
+        }
+        // 등 뒤에서 볼 것
+        if name.contains("back_") {
+            title.spin = 2.7;
+        }
+        for _ in 0..60 {
+            title.update(world, 0.05);
+            systems::walk_animation(world, 0.05);
+        }
+        let mut overlay = Overlay::default();
+        title.draw(
+            &mut overlay,
+            (WIDTH as f32, HEIGHT as f32),
+            "127.0.0.1:7777",
+        );
+        let camera = title.camera();
+        let mut draws = DrawList::default();
+        let lighting = crate::title_scene(world, camera.position, &mut draws);
+        let image = renderer.capture(&Scene {
+            camera,
+            time: 12.0,
+            lighting,
+            draws: &draws,
+            bones: &draws.bones,
+            overlay: &overlay,
+        })?;
+        let path = dir.join(format!("{name}.png"));
+        image.save_png(&path)?;
+        println!("[screenshot] {}", path.display());
+        title.clear(world);
+    }
+    for e in others {
+        world.insert(e, InZone(OUTDOOR));
+    }
     Ok(())
 }
 
@@ -1109,6 +2144,7 @@ fn motion_scene(
                 blend,
                 body,
                 mood,
+                ..Default::default()
             },
             CharacterLook::from_index(i as u8),
             InZone(OUTDOOR),
@@ -1252,7 +2288,7 @@ fn gait_sheets(
                     clock: 0.3 + f as f32 * step,
                     blend: None,
                     body,
-                    mood: crate::expression::Mood::default(),
+                    ..Default::default()
                 },
                 // 걸음 한 주기는 한 사람으로 (필름처럼 이어 보이게), 나머지는 장면마다 다른 사람
                 CharacterLook::from_index(if cycle { 0 } else { f as u8 }),
@@ -1284,4 +2320,167 @@ fn gait_sheets(
         println!("[screenshot] {}", path.display());
     }
     Ok(())
+}
+
+/// 장신구와 옷, 머리를 고루 보여 주는 외형들
+fn wardrobe() -> Vec<terrive_shared::avatar::Avatar> {
+    use Field::*;
+    use terrive_shared::avatar::{Avatar, Field};
+    let make = |list: &[(Field, u8)]| {
+        let mut a = Avatar::default();
+        for (f, n) in list {
+            a.choose(*f, *n);
+        }
+        a
+    };
+    vec![
+        make(&[]),
+        make(&[
+            (Hair, 6),
+            (HairColor, 6),
+            (Streak, 9),
+            (Head, 4),
+            (Eyes, 5),
+            (Blush, 1),
+            (BottomPattern, 3),
+            (BottomColor, 6),
+            (Mark, 5),
+        ]),
+        make(&[
+            (Hair, 5),
+            (HairColor, 3),
+            (Outfit, 4),
+            (Head, 1),
+            (Eyes, 3),
+            (Blush, 4),
+            (BottomLength, 1),
+            (BottomColor, 13),
+        ]),
+        make(&[(Body, 1)]),
+        make(&[
+            (Body, 1),
+            (HairColor, 7),
+            (Outfit, 1),
+            (OutfitColor, 11),
+            (Head, 10),
+            (Eyes, 6),
+            (Figure, 3),
+        ]),
+        make(&[
+            (Hair, 6),
+            (HairColor, 9),
+            (Outfit, 3),
+            (Pattern, 1),
+            (Head, 6),
+            (Eyes, 2),
+            (Socks, 2),
+            (BottomColor, 11),
+        ]),
+        make(&[
+            (Hair, 3),
+            (HairColor, 5),
+            (Outfit, 5),
+            (Head, 12),
+            (EyeLeft, 6),
+            (Eyes, 9),
+            (Socks, 3),
+            (BottomLength, 2),
+            (BottomColor, 15),
+            (Blush, 2),
+        ]),
+        make(&[
+            (Body, 1),
+            (Outfit, 4),
+            (HairColor, 13),
+            (Head, 9),
+            (Skin, 3),
+            (BottomColor, 14),
+            (Pattern, 3),
+        ]),
+        make(&[
+            (Body, 1),
+            (Hair, 6),
+            (HairColor, 1),
+            (Outfit, 3),
+            (Pattern, 5),
+            (Back, 2),
+            (Glasses, 1),
+            (Mark, 3),
+            (Skin, 1),
+        ]),
+        make(&[
+            (Hair, 7),
+            (HairColor, 16),
+            (Outfit, 1),
+            (Pattern, 4),
+            (OutfitColor, 6),
+            (Head, 7),
+            (Eyes, 8),
+            (Height, 1),
+            (Blush, 3),
+        ]),
+        make(&[
+            (Hair, 1),
+            (HairColor, 10),
+            (Outfit, 2),
+            (Head, 11),
+            (Eyes, 4),
+            (Back, 1),
+            (Mark, 4),
+            (Expression, 1),
+        ]),
+        make(&[
+            (Hair, 0),
+            (HairColor, 18),
+            (Outfit, 5),
+            (OutfitColor, 10),
+            (Head, 8),
+            (Eyes, 7),
+            (Glasses, 1),
+            (Skin, 2),
+            (BottomPattern, 2),
+        ]),
+    ]
+}
+
+/// 창에 보여 줄 진행·친구·방명록 예시
+fn sample_progress(world: &mut World) {
+    use crate::net::{MeView, SocialView};
+    use terrive_shared::protocol::{AskView, FriendView, Whereabouts};
+    let mut me = MeView {
+        known: true,
+        ..Default::default()
+    };
+    let p = &mut me.progress;
+    p.guide = terrive_shared::guide::Guide::Done;
+    p.favour = Some(terrive_shared::people::Favour::offer(1, 4, 0));
+    p.affinity = [12, 30, 4, 0, 51, 9];
+    p.daily.progress = [1, 99, 0];
+    p.daily.streak = 3;
+    p.collection = [4, 2, 0, 1, 0, 3, 0, 0, 0, 6, 0, 2, 0];
+    world.insert_resource(me);
+    let friend = |account, name: &str, place| FriendView {
+        account,
+        name: name.into(),
+        place,
+    };
+    world.insert_resource(SocialView {
+        friends: vec![
+            friend(1, "하늘", Whereabouts::OwnHome),
+            friend(2, "도토리", Whereabouts::Offline),
+            friend(3, "여덟글자이름이에요", Whereabouts::Office),
+        ],
+        asks: vec![AskView {
+            invite: true,
+            account: 1,
+            name: "하늘".into(),
+        }],
+        notes: Some((
+            OUTDOOR,
+            vec![
+                ("하늘".into(), "러그 색이 정말 예뻐요!".into()),
+                ("도토리".into(), "다음에는 우리 집에도 놀러 와요".into()),
+            ],
+        )),
+    });
 }

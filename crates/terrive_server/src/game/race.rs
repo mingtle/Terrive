@@ -166,6 +166,7 @@ impl Server {
             format!("도착! {}", format_time(ms))
         };
         self.notice(addr, text);
+        self.did(addr, terrive_shared::daily::Task::Race, 1);
         if self.race_board != before {
             let msg = self.race_board_msg();
             for a in self.clients.keys() {

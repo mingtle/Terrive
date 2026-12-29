@@ -21,6 +21,42 @@ pub fn alpha(c: Rgba, a: f32) -> Rgba {
     [c[0], c[1], c[2], c[3] * a]
 }
 
+/// 다른 크기로 그려 둔 판을 `k`배로 키워 (ox, oy)에 옮겨 담는다 (큰 화면에서도 같은 비율로 보이게)
+pub fn place(out: &mut Overlay, mut from: Overlay, k: f32, (ox, oy): (f32, f32)) {
+    for layer in std::mem::take(&mut from.layers) {
+        let mut big = Overlay::default();
+        place(&mut big, layer, k, (ox, oy));
+        out.layers.push(big);
+    }
+    for mut p in from.panels {
+        (p.x, p.y) = (ox + p.x * k, oy + p.y * k);
+        p.width *= k;
+        p.height *= k;
+        p.radius *= k;
+        p.border = p.border.map(|(c, w)| (c, w * k));
+        out.panels.push(p);
+    }
+    for mut t in from.texts {
+        if let Anchor::Screen { x, y } = &mut t.anchor {
+            (*x, *y) = (ox + *x * k, oy + *y * k);
+        }
+        t.size *= k;
+        t.max_width = t.max_width.map(|w| w * k);
+        out.texts.push(t);
+    }
+    for mut s in from.shapes {
+        (s.x, s.y) = (ox + s.x * k, oy + s.y * k);
+        s.size *= k;
+        out.shapes.push(s);
+    }
+    for mut i in from.icons {
+        (i.x, i.y) = (ox + i.x * k, oy + i.y * k);
+        i.size *= k;
+        i.outline = i.outline.map(|(c, w)| (c, w * k));
+        out.icons.push(i);
+    }
+}
+
 /// 그늘 진 글자 (왼쪽 위 기준)
 pub fn label(
     out: &mut Overlay,
@@ -233,4 +269,18 @@ pub fn close_button(out: &mut Overlay, x: f32, y: f32, hover: bool) {
         11.0,
         if hover { GOLD } else { alpha(CREAM, 0.8) },
     );
+}
+
+/// 가로 막대: 채운 만큼 금빛, 끝에 둥근 손잡이. (x, cy)는 왼쪽 가운데, `k`는 0~1
+pub fn bar(out: &mut Overlay, x: f32, cy: f32, w: f32, k: f32, lit: bool) {
+    let k = k.clamp(0.0, 1.0);
+    out.panels
+        .push(Panel::new(x, cy - 2.5, w, 5.0, alpha(CREAM, 0.16)).round(2.5));
+    if k > 0.0 {
+        out.panels
+            .push(Panel::new(x, cy - 2.5, w * k, 5.0, alpha(GOLD, 0.85)).round(2.5));
+    }
+    let r = if lit { 8.5 } else { 7.0 };
+    shape(out, ShapeKind::Dot, x + w * k, cy, r, GOLD);
+    shape(out, ShapeKind::Dot, x + w * k, cy, r * 0.42, INK);
 }

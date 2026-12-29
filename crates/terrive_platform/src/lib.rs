@@ -93,6 +93,11 @@ impl Window {
     pub fn set_display_mode(&self, mode: DisplayMode, size: (u32, u32)) {
         use winit::window::Fullscreen;
         let w = &self.0;
+        if in_background() {
+            let _ = w.request_inner_size(winit::dpi::PhysicalSize::new(size.0, size.1));
+            w.set_outer_position(OFF_SCREEN);
+            return;
+        }
         let monitor = w.current_monitor().or_else(|| w.primary_monitor());
         match mode {
             DisplayMode::Windowed => {
@@ -440,6 +445,16 @@ pub fn run<A: App>(config: WindowConfig, app: A) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// 시험용: TERRIVE_BACKGROUND가 있으면 창을 화면 밖에 두고 초점도 받지 않는다
+/// (다른 일을 하는 사람을 방해하지 않고 뒤에서 확인한다)
+pub fn in_background() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TERRIVE_BACKGROUND").is_some())
+}
+
+const OFF_SCREEN: winit::dpi::PhysicalPosition<i32> =
+    winit::dpi::PhysicalPosition::new(-12000, -9000);
+
 struct Runner<A> {
     config: WindowConfig,
     app: A,
@@ -454,9 +469,20 @@ impl<A: App> ApplicationHandler for Runner<A> {
         if self.window.is_some() {
             return;
         }
-        let attrs = winit::window::Window::default_attributes()
+        let mut attrs = winit::window::Window::default_attributes()
             .with_title(self.config.title.clone())
             .with_inner_size(LogicalSize::new(self.config.width, self.config.height));
+        if in_background() {
+            attrs = attrs
+                .with_active(false)
+                .with_decorations(false)
+                .with_position(OFF_SCREEN);
+            #[cfg(windows)]
+            {
+                use winit::platform::windows::WindowAttributesExtWindows;
+                attrs = attrs.with_skip_taskbar(true);
+            }
+        }
         let window = match event_loop.create_window(attrs) {
             Ok(w) => {
                 let mut list = Vec::new();

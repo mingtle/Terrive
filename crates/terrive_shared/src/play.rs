@@ -5,6 +5,7 @@ use terrive_math::Vec3;
 
 use crate::items::{self, ItemId};
 use crate::map::{OUTDOOR, Rect, ZoneId, horizontal_distance};
+use crate::season::Season;
 
 // ───────── 낚시 ─────────
 
@@ -66,12 +67,43 @@ pub const FISH: [FishDef; 5] = [
     },
 ];
 
+/// 계절마다 하나씩 더 잡히는 물고기 (봄, 여름, 가을, 겨울)
+pub const SEASON_FISH: [FishDef; 4] = [
+    FishDef {
+        item: items::BLOSSOM_FISH,
+        weight: 18,
+        min_cm: 10,
+        max_cm: 24,
+    },
+    FishDef {
+        item: items::SWEETFISH,
+        weight: 18,
+        min_cm: 12,
+        max_cm: 28,
+    },
+    FishDef {
+        item: items::SALMON,
+        weight: 12,
+        min_cm: 45,
+        max_cm: 95,
+    },
+    FishDef {
+        item: items::SMELT,
+        weight: 22,
+        min_cm: 6,
+        max_cm: 14,
+    },
+];
+
 /// 0~1 사이 값 두 개로 잡히는 물고기와 크기를 정한다
-pub fn roll_fish(kind: f32, size: f32) -> (&'static FishDef, u16) {
-    let total: u32 = FISH.iter().map(|f| f.weight).sum();
+pub fn roll_fish(season: Season, kind: f32, size: f32) -> (&'static FishDef, u16) {
+    let here = || {
+        FISH.iter()
+            .chain(std::iter::once(&SEASON_FISH[season as usize]))
+    };
+    let total: u32 = here().map(|f| f.weight).sum();
     let mut pick = (kind.clamp(0.0, 0.9999) * total as f32) as u32;
-    let fish = FISH
-        .iter()
+    let fish = here()
         .find(|f| {
             if pick < f.weight {
                 true
@@ -206,6 +238,11 @@ pub const PLAZA_RADIUS: f32 = 10.0;
 pub const FESTIVAL_PAY: i64 = 5;
 pub const FESTIVAL_PAY_STEP_MINUTES: u16 = 10;
 pub const FESTIVAL_MAX_PER_DAY: i64 = 60;
+/// 다른 사람과 이만큼 가까이에서 함께 춤추면 두 배 (하루 최대도 두 배)
+pub const DANCE_TOGETHER: f32 = 6.0;
+/// 둘 이상이 운동장에 있을 때 골이 나면 모두가 받는 코인과 하루 최대
+pub const GOAL_PAY: i64 = 15;
+pub const GOAL_MAX_PER_DAY: i64 = 150;
 
 pub fn festival_on(hour: f64) -> bool {
     (FESTIVAL_START_HOUR..FESTIVAL_END_HOUR).contains(&hour)
@@ -221,10 +258,19 @@ mod tests {
 
     #[test]
     fn fish_rolls_cover_the_table() {
-        assert_eq!(roll_fish(0.0, 0.0).0.item, items::MINNOW);
-        let (fish, cm) = roll_fish(0.9999, 1.0);
-        assert_eq!(fish.item, items::GOLDEN_CARP);
-        assert_eq!(cm, fish.max_cm);
+        assert_eq!(roll_fish(Season::Spring, 0.0, 0.0).0.item, items::MINNOW);
+        for season in Season::ALL {
+            // 끝값은 그 계절의 물고기
+            let (fish, cm) = roll_fish(season, 0.9999, 1.0);
+            assert_eq!(fish.item, season.fish());
+            assert_eq!(cm, fish.max_cm);
+            // 늘 잡히는 물고기는 어느 계절에나 모두 나온다
+            for f in &FISH {
+                assert!(
+                    (0..1000).any(|i| roll_fish(season, i as f32 / 1000.0, 0.5).0.item == f.item)
+                );
+            }
+        }
         for f in &FISH {
             assert!(items::item(f.item).is_some());
         }

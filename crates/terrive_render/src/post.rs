@@ -247,7 +247,13 @@ impl Post {
         self.t = t;
     }
 
-    pub fn write_params(&self, queue: &wgpu::Queue, s: &PostSettings, f: &FrameView) {
+    pub fn write_params(
+        &self,
+        queue: &wgpu::Queue,
+        s: &PostSettings,
+        f: &FrameView,
+        [brightness, sharpness]: [f32; 2],
+    ) {
         let mut v = Vec::with_capacity(PARAMS_SIZE as usize / 4);
         v.extend_from_slice(&[
             s.bloom_threshold,
@@ -266,9 +272,14 @@ impl Post {
             s.ambient_occlusion.clamp(0.0, 1.0),
             s.depth_of_field.clamp(0.0, 1.0),
             s.sun_rays.max(0.0),
-            0.0,
+            sharpness.clamp(0.0, 1.0),
         ]);
-        v.extend_from_slice(&[f.sun_uv[0], f.sun_uv[1], f.sun_visible, 0.0]);
+        v.extend_from_slice(&[
+            f.sun_uv[0],
+            f.sun_uv[1],
+            f.sun_visible,
+            brightness.clamp(0.5, 2.0),
+        ]);
         v.extend_from_slice(&[f.sun_color[0], f.sun_color[1], f.sun_color[2], 0.0]);
         debug_assert_eq!(v.len() * 4, PARAMS_SIZE as usize);
         queue.write_buffer(&self.params, 0, crate::f32_bytes(&v));

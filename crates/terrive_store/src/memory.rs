@@ -10,16 +10,17 @@ use crate::{
 };
 
 #[derive(Default)]
-struct Inner {
-    accounts: HashMap<TokenHash, (u64, String)>,
-    characters: HashMap<u64, CharacterRecord>,
-    wallets: HashMap<u64, WalletRecord>,
-    work_days: HashMap<(u64, u64), WorkDayRecord>,
-    homes: HashMap<u64, Vec<DecorRecord>>,
-    gardens: HashMap<u64, Vec<GardenRecord>>,
-    race_best: HashMap<u64, u32>,
-    world: Option<WorldRecord>,
-    next_id: u64,
+pub(crate) struct Inner {
+    pub(crate) accounts: HashMap<TokenHash, (u64, String)>,
+    pub(crate) characters: HashMap<u64, CharacterRecord>,
+    pub(crate) wallets: HashMap<u64, WalletRecord>,
+    pub(crate) work_days: HashMap<(u64, u64), WorkDayRecord>,
+    pub(crate) homes: HashMap<u64, Vec<DecorRecord>>,
+    pub(crate) gardens: HashMap<u64, Vec<GardenRecord>>,
+    pub(crate) race_best: HashMap<u64, u32>,
+    pub(crate) profiles: HashMap<u64, Vec<u8>>,
+    pub(crate) world: Option<WorldRecord>,
+    pub(crate) next_id: u64,
 }
 
 #[derive(Clone, Default)]
@@ -32,7 +33,7 @@ impl MemoryStore {
         Self::default()
     }
 
-    fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+    pub(crate) fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -41,12 +42,14 @@ impl Store for MemoryStore {
     fn login(&mut self, token: &TokenHash, name: &str) -> Result<Account> {
         let mut inner = self.inner();
         let next = inner.next_id + 1;
+        let named: Vec<u64> = inner.profiles.keys().copied().collect();
         let (id, stored_name) = {
             let entry = inner
                 .accounts
                 .entry(*token)
                 .or_insert((next, String::new()));
-            if !name.is_empty() {
+            // 게임 안에서 정한 이름은 접속할 때 받은 이름이 덮지 않는다
+            if !name.is_empty() && !named.contains(&entry.0) {
                 entry.1 = name.to_string();
             }
             entry.clone()
@@ -68,6 +71,7 @@ impl Store for MemoryStore {
             home: inner.homes.get(&id).cloned().unwrap_or_default(),
             garden: inner.gardens.get(&id).cloned().unwrap_or_default(),
             race_best: inner.race_best.get(&id).copied(),
+            profile: inner.profiles.get(&id).cloned(),
         })
     }
 
@@ -100,6 +104,15 @@ impl Store for MemoryStore {
         let mut inner = self.inner();
         let best = inner.race_best.entry(account).or_insert(ms);
         *best = (*best).min(ms);
+        Ok(())
+    }
+
+    fn save_profile(&mut self, account: u64, name: &str, profile: &[u8]) -> Result<()> {
+        let mut inner = self.inner();
+        if let Some(a) = inner.accounts.values_mut().find(|(id, _)| *id == account) {
+            a.1 = name.to_string();
+        }
+        inner.profiles.insert(account, profile.to_vec());
         Ok(())
     }
 

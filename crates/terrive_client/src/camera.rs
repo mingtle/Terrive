@@ -10,11 +10,44 @@ const MIN_PITCH: f32 = -0.15;
 const MAX_PITCH: f32 = 1.35;
 /// 카메라가 바라보는 높이 (발에서): 어깨쯤
 const LOOK_HEIGHT: f32 = 1.15;
+/// 어깨 시점: 거리, 옆으로 비키는 만큼, 시야를 좁히는 비율
+const AIM_DISTANCE: f32 = 1.9;
+const AIM_SIDE: f32 = 0.5;
+const AIM_FOV: f32 = 0.8;
+/// 카메라가 벽에서 떨어지는 거리
+const WALL_GAP: f32 = 0.2;
 /// 1인칭 눈높이 (발에서)
 const EYE_HEIGHT: f32 = 1.42;
 /// 1인칭에서 올려다보고 내려다보는 한계
 const FP_MIN_PITCH: f32 = -1.2;
 const FP_MAX_PITCH: f32 = 1.3;
+
+/// 몸 자세와 설정에 따라 카메라가 가려는 모습
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Framing {
+    /// 눈높이가 내려온 만큼 (m)
+    pub drop: f32,
+    /// 옆으로 기울인 만큼 (m, + 오른쪽)
+    pub lean: f32,
+    /// 어깨 시점인 정도 (0~1)
+    pub aim: f32,
+    /// 어깨 시점에서 캐릭터를 비키는 쪽 (+1 캐릭터가 왼쪽에 보인다)
+    pub side: f32,
+    /// 시야각 배율
+    pub fov: f32,
+}
+
+impl Default for Framing {
+    fn default() -> Self {
+        Self {
+            drop: 0.0,
+            lean: 0.0,
+            aim: 0.0,
+            side: 1.0,
+            fov: 1.0,
+        }
+    }
+}
 
 pub struct OrbitCamera {
     pub yaw: f32,
@@ -23,6 +56,16 @@ pub struct OrbitCamera {
     /// 1인칭 (캐릭터의 눈으로 본다, 내 캐릭터는 그리지 않는다)
     pub first_person: bool,
     target: Vec3,
+    /// 꾸미는 동안 볼 곳: (바라보는 높이, 거리). 부드럽게 옮겨 간다
+    pub focus: Option<(f32, f32)>,
+    /// 가려는 모습과 지금 모습
+    pub want: Framing,
+    now: Framing,
+    /// 벽에 막히지 않은 거리
+    clear: f32,
+    /// 둘러보기: 걷는 방향의 기준이 되는 (yaw, pitch). 놓으면 여기로 돌아온다
+    base: Option<(f32, f32)>,
+    looking: bool,
 }
 
 impl OrbitCamera {
@@ -34,11 +77,58 @@ impl OrbitCamera {
             distance: 5.5,
             first_person: false,
             target: Vec3::new(0.0, LOOK_HEIGHT, 0.0),
+            focus: None,
+            want: Framing::default(),
+            now: Framing::default(),
+            clear: f32::INFINITY,
+            base: None,
+            looking: false,
         }
+    }
+
+    /// 1인칭 ↔ 3인칭
+    pub fn switch_view(&mut self) {
+        if self.focus.is_some() {
+            return;
+        }
+        self.first_person = !self.first_person;
+        if !self.first_person {
+            self.pitch = self.pitch.clamp(MIN_PITCH, MAX_PITCH);
+        }
+    }
+
+    /// 벽에 밀려 카메라가 몸 속으로 들어갈 만큼 가깝다
+    pub fn too_close(&self) -> bool {
+        self.clear < 0.7
+    }
+
+    /// 둘러보기 키를 누르고 있는 동안에는 걷는 방향을 그대로 두고 시점만 돌린다
+    pub fn free_look(&mut self, on: bool) {
+        if on && self.base.is_none() {
+            self.base = Some((self.yaw, self.pitch));
+        }
+        if !on && self.looking {
+            // 가까운 쪽으로 돌아온다
+            if let Some((y, _)) = &mut self.base {
+                *y += ((self.yaw - *y) / std::f32::consts::TAU).round() * std::f32::consts::TAU;
+            }
+        }
+        self.looking = on;
+    }
+
+    /// 걷는 방향·몸이 향하는 쪽의 기준
+    pub fn heading(&self) -> (f32, f32) {
+        self.base.unwrap_or((self.yaw, self.pitch))
     }
 
     pub fn rotate(&mut self, d_yaw: f32, d_pitch: f32) {
         self.yaw += d_yaw;
+        // 돌아오는 중에 움직이면 기준도 함께 돈다
+        if !self.looking
+            && let Some((y, _)) = &mut self.base
+        {
+            *y += d_yaw;
+        }
         let (lo, hi) = if self.first_person {
             (FP_MIN_PITCH, FP_MAX_PITCH)
         } else {
@@ -49,6 +139,10 @@ impl OrbitCamera {
 
     /// 스크롤: 가장 가까이에서 더 당기면 1인칭, 1인칭에서 밀면 다시 3인칭
     pub fn zoom(&mut self, lines: f32) {
+        if let Some((_, d)) = &mut self.focus {
+            *d = (*d * 0.9f32.powf(lines)).clamp(0.7, 6.0);
+            return;
+        }
         if lines > 0.0 && self.distance <= MIN_DIST + 1e-3 {
             self.first_person = true;
             return;
@@ -66,37 +160,100 @@ impl OrbitCamera {
 
     /// 카메라가 바라보는 수평 앞 방향 (W키 방향)
     pub fn forward(&self) -> Vec3 {
-        Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos())
+        let yaw = self.heading().0;
+        Vec3::new(-yaw.sin(), 0.0, -yaw.cos())
     }
 
     pub fn right(&self) -> Vec3 {
+        let yaw = self.heading().0;
+        Vec3::new(yaw.cos(), 0.0, -yaw.sin())
+    }
+
+    /// 화면의 오른쪽
+    fn screen_right(&self) -> Vec3 {
         Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin())
     }
 
     pub fn follow(&mut self, player_pos: Vec3, dt: f32) {
-        let goal = player_pos + Vec3::Y * LOOK_HEIGHT;
-        let t = 1.0 - (-12.0 * dt).exp();
+        let height = self.focus.map_or(LOOK_HEIGHT, |f| f.0);
+        let goal = player_pos + Vec3::Y * height;
+        let t = 1.0 - (-if self.focus.is_some() { 7.0 } else { 12.0 } * dt).exp();
+        if let Some((_, d)) = self.focus {
+            self.distance += (d - self.distance) * t;
+        }
         self.target = self.target.lerp(goal, t);
+        // 자세·어깨 시점은 부드럽게 옮겨 간다
+        let k = 1.0 - (-10.0 * dt).exp();
+        let (n, w) = (&mut self.now, self.want);
+        n.drop += (w.drop - n.drop) * k;
+        n.lean += (w.lean - n.lean) * k;
+        n.aim += (w.aim - n.aim) * k;
+        n.side += (w.side - n.side) * k;
+        n.fov += (w.fov - n.fov) * k * 0.6;
+        if !self.looking
+            && let Some((y, p)) = self.base
+        {
+            self.yaw += (y - self.yaw) * k;
+            self.pitch += (p - self.pitch) * k;
+            if (y - self.yaw).abs() + (p - self.pitch).abs() < 0.003 {
+                self.base = None;
+            }
+        }
     }
 
-    pub fn camera(&self) -> Camera {
-        // 3인칭에서 카메라 쪽을 향하는 방향 (1인칭은 그 반대를 본다)
+    /// 바라보는 점과, 막히는 것이 없을 때 카메라까지의 (방향, 거리)
+    fn boom(&self) -> (Vec3, Vec3, f32) {
         let back = Vec3::new(
             self.yaw.sin() * self.pitch.cos(),
             self.pitch.sin(),
             self.yaw.cos() * self.pitch.cos(),
         );
+        let n = self.now;
+        let target = self.target - Vec3::Y * n.drop
+            + self.screen_right() * (n.lean + n.aim * n.side * AIM_SIDE)
+            + Vec3::Y * (n.aim * 0.15);
+        let distance = lerp(self.distance, self.distance.min(AIM_DISTANCE), n.aim);
+        (target, back, distance)
+    }
+
+    /// 벽에 가리지 않게 당긴다. `hit(시작, 방향, 거리)`는 막힌 곳까지의 거리 (없으면 None).
+    /// 막히면 바로 당기고, 트이면 천천히 물러난다
+    pub fn avoid_walls(&mut self, dt: f32, hit: impl Fn(Vec3, Vec3, f32) -> Option<f32>) {
+        let (from, dir, far) = self.boom();
+        let free = match hit(from, dir, far + WALL_GAP) {
+            Some(d) if self.focus.is_none() => (d - WALL_GAP).max(0.4),
+            _ => far,
+        };
+        let was = self.clear.min(far);
+        self.clear = if free < was {
+            free
+        } else {
+            was + (free - was) * (1.0 - (-5.0 * dt).exp())
+        };
+        if self.clear > far - 0.01 {
+            self.clear = f32::INFINITY;
+        }
+    }
+
+    pub fn camera(&self) -> Camera {
+        // back: 3인칭에서 카메라 쪽을 향하는 방향 (1인칭은 그 반대를 본다)
+        let (target, back, distance) = self.boom();
+        let n = self.now;
+        let widen = |fov: f32, k: f32| 2.0 * ((fov * 0.5).tan() * k).atan();
         if self.first_person {
             // 눈은 얼굴 살짝 앞 (머리 속이 비치지 않게)
-            let eye = self.target + Vec3::Y * (EYE_HEIGHT - LOOK_HEIGHT) + self.forward() * 0.12;
+            let ahead = Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos());
+            let eye = self.target
+                + Vec3::Y * (EYE_HEIGHT - LOOK_HEIGHT - n.drop)
+                + self.screen_right() * n.lean
+                + ahead * 0.12;
             return Camera {
                 position: eye,
                 target: eye - back,
-                fov_y: 1.15,
+                fov_y: widen(1.15, n.fov * lerp(1.0, 0.7, n.aim)),
             };
         }
-        let offset = back * self.distance;
-        let mut position = self.target + offset;
+        let mut position = target + back * distance.min(self.clear);
         position.y = position.y.max(0.3); // 땅 밑으로 들어가지 않게
         let fov_y = lerp(
             0.95,
@@ -105,8 +262,8 @@ impl OrbitCamera {
         );
         Camera {
             position,
-            target: self.target,
-            fov_y,
+            target,
+            fov_y: widen(fov_y, n.fov * lerp(1.0, AIM_FOV, n.aim)),
         }
     }
 }
@@ -114,6 +271,38 @@ impl OrbitCamera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_look_keeps_the_walking_direction() {
+        let mut c = OrbitCamera::new();
+        let ahead = c.forward();
+        c.free_look(true);
+        c.rotate(2.5, 0.2);
+        assert!((c.forward() - ahead).length() < 1e-5);
+        c.free_look(false);
+        for _ in 0..120 {
+            c.follow(Vec3::ZERO, 1.0 / 60.0);
+        }
+        assert!(c.yaw.abs() < 0.01 && c.base.is_none());
+    }
+
+    #[test]
+    fn walls_pull_the_camera_in_and_let_go_slowly() {
+        let mut c = OrbitCamera::new();
+        c.follow(Vec3::ZERO, 10.0);
+        let dist = |c: &OrbitCamera| {
+            let cam = c.camera();
+            (cam.position - cam.target).length()
+        };
+        c.avoid_walls(0.016, |_, _, _| Some(2.0));
+        assert!((dist(&c) - 1.8).abs() < 0.01);
+        c.avoid_walls(0.016, |_, _, _| None);
+        assert!(dist(&c) < 2.5, "갑자기 멀어지지 않는다");
+        for _ in 0..200 {
+            c.avoid_walls(0.016, |_, _, _| None);
+        }
+        assert!((dist(&c) - c.distance).abs() < 0.02);
+    }
 
     #[test]
     fn scrolling_in_past_closest_goes_first_person_and_back() {

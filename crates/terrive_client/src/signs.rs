@@ -59,9 +59,17 @@ pub fn all(map: &WorldMap) -> Vec<Sign> {
         // 문 위, 2층이 있으면 1층 지붕선 아래
         let y = (b.height - 1.0).min(3.75);
         let em = BUILDING_EM;
+        // 아파트는 발코니에 가려지지 않게 문 차양 앞끝에 세운다
+        let on_canopy = b.kind == terrive_shared::map::BuildingKind::Tower
+            && terrive_shared::shops::tower_style(b) == 3;
+        let (y, out_by) = if on_canopy {
+            (3.12 + em * 0.85, 2.1)
+        } else {
+            (y, DEPTH)
+        };
         out.push(Sign {
             text,
-            center: Vec3::new(b.door_x, y, b.door_z()) + facing * DEPTH,
+            center: Vec3::new(b.door_x, y, b.door_z()) + facing * out_by,
             facing,
             width: board_width(text, em),
             height: em * 1.7,

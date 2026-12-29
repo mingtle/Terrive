@@ -478,7 +478,7 @@ pub struct Furniture {
 }
 
 impl Furniture {
-    fn blocks(&self) -> bool {
+    pub(crate) fn blocks(&self) -> bool {
         !matches!(self.kind, FurnitureKind::Chair | FurnitureKind::Rug)
     }
 }
@@ -509,35 +509,7 @@ pub struct Seat {
     pub yaw: f32,
 }
 
-/// 가게: 이 위치 근처에서 물건을 산다
-#[derive(Debug, Clone, PartialEq)]
-pub struct Shop {
-    pub zone: ZoneId,
-    pub name: &'static str,
-    /// 손님이 서는 곳 (계산대 앞)
-    pub position: Vec3,
-    /// 파는 것: (물건, 값)
-    pub stock: &'static [(crate::items::ItemId, i64)],
-    /// 사 주는 것: (물건, 쳐 주는 값). 창에서는 파는 것 다음 번호로 나온다.
-    pub buys: &'static [(crate::items::ItemId, i64)],
-}
-
-impl Shop {
-    /// 창의 n번째 줄 (0부터): (물건, 값, 내가 사는지)
-    pub fn row(&self, n: usize) -> Option<(crate::items::ItemId, i64, bool)> {
-        match self.stock.get(n) {
-            Some(&(item, price)) => Some((item, price, true)),
-            None => self
-                .buys
-                .get(n - self.stock.len())
-                .map(|&(item, price)| (item, price, false)),
-        }
-    }
-
-    pub fn rows(&self) -> usize {
-        self.stock.len() + self.buys.len()
-    }
-}
+pub use crate::shops::Shop;
 
 /// 낚시터 매점 가판대 (연못 북서쪽 둑)
 pub const FISHING_STALL: Vec3 = Vec3::new(
@@ -608,94 +580,7 @@ fn rotate_local(origin: Vec3, yaw: f32, x: f32, z: f32) -> Vec3 {
     Vec3::new(origin.x + x * c + z * s, origin.y, origin.z - x * s + z * c)
 }
 
-fn shops_of(buildings: &[Building], furniture: &[Furniture]) -> Vec<Shop> {
-    use crate::items::{
-        BED, BOOKSHELF, CARP, CHAIR, COFFEE, COOKIE, CRUCIAN, FISHING_ROD, FLOWERS, GOLDEN_CARP,
-        LAMP, LETTUCE, LETTUCE_SEED, MINNOW, POTTED_PLANT, RUG, SANDWICH, SOFA, STRAWBERRY,
-        STRAWBERRY_SEED, SUNFLOWER, SUNFLOWER_SEED, TABLE, TOMATO, TOMATO_SEED, TROUT,
-    };
-    let mut shops = Vec::new();
-    // 사무실 계산대: 카페 (계산대 앞 남쪽에 선다)
-    for f in furniture
-        .iter()
-        .filter(|f| f.kind == FurnitureKind::Counter)
-    {
-        shops.push(Shop {
-            zone: f.zone,
-            name: "사무실 카페",
-            position: Vec3::new(f.position.x, 0.0, f.position.z - f.depth / 2.0 - 0.6),
-            stock: &[(COFFEE, 150), (SANDWICH, 300), (COOKIE, 80)],
-            buys: &[],
-        });
-    }
-    // 마을 가게 건물: 문 앞에서 파는 생활용품점 (꽃, 가구)
-    // 가게 건물: 문 앞에서 판다. 간판에 맞는 물건 (마을 생활용품점은 꽃과 가구)
-    for b in buildings.iter().filter(|b| b.kind == BuildingKind::Shop) {
-        let name = b.sign.unwrap_or("생활용품점");
-        let stock: &'static [(crate::items::ItemId, i64)] = match name {
-            "생활용품점" => &[
-                (FLOWERS, 200),
-                (POTTED_PLANT, 500),
-                (CHAIR, 300),
-                (TABLE, 600),
-                (RUG, 400),
-                (LAMP, 350),
-                (BOOKSHELF, 800),
-                (SOFA, 1200),
-                (BED, 1500),
-            ],
-            "카페" => &[(COFFEE, 150), (COOKIE, 80), (SANDWICH, 300)],
-            "빵집" => &[(SANDWICH, 280), (COOKIE, 70)],
-            "분식집" | "편의점" => &[(SANDWICH, 300), (COFFEE, 160), (COOKIE, 90)],
-            "꽃집" => &[(FLOWERS, 180), (POTTED_PLANT, 480), (SUNFLOWER_SEED, 150)],
-            "과일가게" => &[(STRAWBERRY_SEED, 100), (TOMATO_SEED, 60)],
-            // 서점·옷가게 같은 곳은 아직 구경만
-            _ => continue,
-        };
-        shops.push(Shop {
-            zone: OUTDOOR,
-            name,
-            position: Vec3::new(b.door_x, 0.0, b.door_z() + b.door_side * 1.2),
-            stock,
-            buys: &[],
-        });
-    }
-    // 연못가 낚시터 매점: 낚싯대를 팔고 물고기를 사 준다
-    // 씨앗 가게: 씨앗을 팔고 텃밭에서 거둔 것을 사 준다
-    shops.push(Shop {
-        zone: OUTDOOR,
-        name: "씨앗 가게",
-        position: SEED_STALL + Vec3::new(0.0, 0.0, -1.3),
-        stock: &[
-            (LETTUCE_SEED, 30),
-            (TOMATO_SEED, 60),
-            (STRAWBERRY_SEED, 100),
-            (SUNFLOWER_SEED, 150),
-        ],
-        buys: &[
-            (LETTUCE, 25),
-            (TOMATO, 40),
-            (STRAWBERRY, 50),
-            (SUNFLOWER, 600),
-        ],
-    });
-    shops.push(Shop {
-        zone: OUTDOOR,
-        name: "낚시터 매점",
-        position: FISHING_STALL + Vec3::new(0.0, 0.0, -1.3),
-        stock: &[(FISHING_ROD, 300)],
-        buys: &[
-            (MINNOW, 20),
-            (CRUCIAN, 60),
-            (CARP, 150),
-            (TROUT, 200),
-            (GOLDEN_CARP, 1000),
-        ],
-    });
-    shops
-}
-
-fn seats_of(furniture: &[Furniture]) -> Vec<Seat> {
+pub(crate) fn seats_of(furniture: &[Furniture]) -> Vec<Seat> {
     let mut seats = Vec::new();
     // 회의 탁자 가까이 있는 의자는 회의 자리
     let near_meeting_table = |f: &Furniture| {
@@ -707,6 +592,10 @@ fn seats_of(furniture: &[Furniture]) -> Vec<Seat> {
     };
     for f in furniture {
         let (kind, locals): (SeatKind, &[(f32, f32)]) = match f.kind {
+            // 가게에서는 쉬는 자리
+            FurnitureKind::Chair if crate::shops::is_shop(f.zone) => {
+                (SeatKind::Lounge, &[(0.0, 0.0)])
+            }
             FurnitureKind::Chair if near_meeting_table(f) => (SeatKind::Meeting, &[(0.0, 0.0)]),
             FurnitureKind::Chair => (SeatKind::Desk, &[(0.0, 0.0)]),
             FurnitureKind::Sofa => (SeatKind::Lounge, &[(-0.8, 0.1), (0.8, 0.1)]),
@@ -733,8 +622,24 @@ pub const INTERIOR_WALL_HEIGHT: f32 = 1.1;
 /// 문 트리거의 폭과 깊이
 const DOOR_WIDTH: f32 = 2.4;
 const DOOR_DEPTH: f32 = 0.8;
+/// 가게와 집의 문은 폭이 좁고 얕다: 벽을 따라 지나가다 빨려 들어가지 않게
+const SMALL_DOOR_WIDTH: f32 = 1.5;
+const SMALL_DOOR_DEPTH: f32 = 0.55;
+/// 가게에서 나왔을 때 문에서 떨어져 서는 거리 (보도 안)
+const SHOP_EXIT_DISTANCE: f32 = 1.5;
 /// 문을 나왔을 때 서는 거리 (트리거에 다시 걸리지 않을 만큼)
 const DOOR_EXIT_DISTANCE: f32 = 2.5;
+
+/// 가게·집 문 앞의 닿는 자리
+fn small_door(b: &Building) -> Rect {
+    let (wall, s) = (b.door_z(), b.door_side);
+    Rect::new(
+        b.door_x - SMALL_DOOR_WIDTH / 2.0,
+        wall.min(wall + s * SMALL_DOOR_DEPTH),
+        b.door_x + SMALL_DOOR_WIDTH / 2.0,
+        wall.max(wall + s * SMALL_DOOR_DEPTH),
+    )
+}
 
 impl WorldMap {
     /// 구역 정의. 사람마다 있는 집은 HOME 틀을 돌려준다.
@@ -757,9 +662,20 @@ impl WorldMap {
             .map(|(i, _)| i)
     }
 
-    /// 집 안 출구 가까이인지
-    pub fn near_home_exit(&self, zone: ZoneId, position: Vec3) -> bool {
-        is_home(zone) && horizontal_distance(self.home_exit, position) <= HOME_DOOR_REACH
+    /// 주택 문에 닿았는지 (걸어 들어가면 내 집으로)
+    pub fn at_house_door(&self, zone: ZoneId, position: Vec3) -> bool {
+        zone == OUTDOOR
+            && position.y < 1.0
+            && self
+                .buildings
+                .iter()
+                .filter(|b| b.kind == BuildingKind::House)
+                .any(|b| small_door(b).contains(position.x, position.z))
+    }
+
+    /// 집 안 문에 닿았는지 (걸어 나가면 바깥으로)
+    pub fn at_home_exit(&self, zone: ZoneId, position: Vec3) -> bool {
+        is_home(zone) && (position.x).abs() < 1.1 && position.z > HOME_HALF_Z - 0.8
     }
 
     pub fn seat(&self, index: u16) -> Option<&Seat> {
@@ -862,6 +778,15 @@ impl WorldMap {
             },
         ];
         buildings.extend(city.buildings.iter().copied());
+        // 가게와 빌딩마다 들어갈 수 있는 실내가 있다 (가게 번호가 먼저)
+        let mut next = crate::shops::SHOP_BASE;
+        for kind in [BuildingKind::Shop, BuildingKind::Tower] {
+            for b in buildings.iter_mut().filter(|b| b.kind == kind) {
+                b.interior = Some(next);
+                b.sign = b.sign.or(Some(crate::shops::theme_of(b).name()));
+                next += 1;
+            }
+        }
 
         // 나무·바위는 건물·길·연못·운동장·광장을 피해 놓는다
         let pond = crate::play::POND_CENTER;
@@ -958,25 +883,40 @@ impl WorldMap {
             ));
         }
 
-        let (mut office, furniture) = office_interior();
+        // 가판대를 지키는 점원
+        for stall in [FISHING_STALL, SEED_STALL] {
+            outdoor.circles.push((stall + Vec3::Z * 0.95, 0.3));
+        }
+
+        let (mut office, mut furniture) = office_interior();
         office.name = "회사";
+        let mut rooms = Vec::new();
         for b in &buildings {
             let Some(inside) = b.interior else { continue };
-            let interior = if inside == OFFICE {
-                &mut office
-            } else {
-                continue;
-            };
             let wall = b.door_z();
             let s = b.door_side;
+            let office_door = Rect::new(
+                b.door_x - DOOR_WIDTH / 2.0,
+                wall.min(wall + s * DOOR_DEPTH),
+                b.door_x + DOOR_WIDTH / 2.0,
+                wall.max(wall + s * DOOR_DEPTH),
+            );
+            let mut room;
+            let (interior, trigger, step) = if inside == OFFICE {
+                (&mut office, office_door, DOOR_EXIT_DISTANCE)
+            } else {
+                let (zone, pieces) = crate::shops::interior(inside, crate::shops::Plan::of(b));
+                furniture.extend(pieces);
+                room = zone;
+                if b.kind == BuildingKind::Tower {
+                    (&mut room, office_door, DOOR_EXIT_DISTANCE)
+                } else {
+                    (&mut room, small_door(b), SHOP_EXIT_DISTANCE)
+                }
+            };
             // 바깥 → 안
             outdoor.doors.push(Door {
-                trigger: Rect::new(
-                    b.door_x - DOOR_WIDTH / 2.0,
-                    wall.min(wall + s * DOOR_DEPTH),
-                    b.door_x + DOOR_WIDTH / 2.0,
-                    wall.max(wall + s * DOOR_DEPTH),
-                ),
+                trigger,
                 to_zone: inside,
                 to_position: Vec3::new(0.0, 0.0, interior.half_z - DOOR_EXIT_DISTANCE - 0.5),
                 to_yaw: std::f32::consts::PI,
@@ -991,13 +931,18 @@ impl WorldMap {
                     hz,
                 ),
                 to_zone: OUTDOOR,
-                to_position: Vec3::new(b.door_x, 0.0, wall + s * DOOR_EXIT_DISTANCE),
+                to_position: Vec3::new(b.door_x, 0.0, wall + s * step),
                 to_yaw: if s > 0.0 { 0.0 } else { std::f32::consts::PI },
             });
+            if inside != OFFICE {
+                let mut room = interior.clone();
+                room.index();
+                rooms.push(room);
+            }
         }
 
         let seats = seats_of(&furniture);
-        let shops = shops_of(&buildings, &furniture);
+        let shops = crate::shops::all(&buildings, &furniture);
         let house_entrances = buildings
             .iter()
             .filter(|b| b.kind == BuildingKind::House)
@@ -1012,7 +957,7 @@ impl WorldMap {
             z.index();
         }
         Self {
-            zones: vec![outdoor, office, home],
+            zones: [outdoor, office, home].into_iter().chain(rooms).collect(),
             fences,
             props,
             buildings,
@@ -1094,14 +1039,26 @@ mod tests {
     fn office_has_seats_facing_their_tables() {
         let map = WorldMap::build();
         // 책상 의자 12 + 회의 의자 3 + 소파 2
-        assert_eq!(map.seats.len(), 17);
-        assert!(map.seats.iter().all(|s| s.zone == OFFICE));
+        let office: Vec<Seat> = map
+            .seats
+            .iter()
+            .filter(|s| s.zone == OFFICE)
+            .copied()
+            .collect();
+        assert_eq!(office.len(), 17);
+        // 가게 의자에 앉아도 일한 것으로 치지 않는다
+        assert!(
+            map.seats
+                .iter()
+                .filter(|s| s.zone != OFFICE)
+                .all(|s| crate::shops::is_shop(s.zone) && s.kind == SeatKind::Lounge)
+        );
         // 책상 의자는 북쪽(-z) 책상을 바라본다
         let first = map.seats[0];
         assert!((first.yaw - std::f32::consts::PI).abs() < 1e-6);
-        let sofa = &map.seats[15..];
+        let sofa = &office[15..];
         assert!(sofa.iter().all(|s| (s.position.z - 6.5).abs() < 1e-4));
-        let count = |k| map.seats.iter().filter(|s| s.kind == k).count();
+        let count = |k| office.iter().filter(|s| s.kind == k).count();
         assert_eq!(
             (
                 count(SeatKind::Desk),
@@ -1131,7 +1088,7 @@ mod tests {
                     .chain(shop.buys)
                     .all(|(item, price)| crate::items::item(*item).is_some() && *price > 0)
             );
-            assert!(shop.rows() <= 9, "숫자 키 1~9로 고를 수 있어야 한다");
+            assert!(shop.rows() <= 10, "창 하나에 다 보여야 한다");
             // 사 주는 값은 파는 값보다 싸다 (사고 되팔아 돈을 벌 수 없다)
             for (item, sell) in shop.buys {
                 if let Some((_, buy)) = shop.stock.iter().find(|(i, _)| i == item) {
@@ -1209,6 +1166,136 @@ mod tests {
         }
         assert!(!map.zone(OUTDOOR).unwrap().doors.is_empty());
         assert!(!map.zone(OFFICE).unwrap().doors.is_empty());
+    }
+
+    /// 가게마다 걸어 들어가고, 나오면 막히지 않은 문 앞에 선다. 점원은 손님과 마주 선다
+    #[test]
+    fn every_shop_can_be_walked_into() {
+        let map = WorldMap::build();
+        let outdoor = map.zone(OUTDOOR).unwrap();
+        let mut seen = 0;
+        for b in map
+            .buildings
+            .iter()
+            .filter(|b| matches!(b.kind, BuildingKind::Shop | BuildingKind::Tower))
+        {
+            seen += 1;
+            let room = map.zone(b.interior.unwrap()).unwrap();
+            let into = outdoor.doors.iter().find(|d| d.to_zone == room.id).unwrap();
+            assert!(!room.blockers().any(|r| {
+                r.grow(0.35)
+                    .contains(into.to_position.x, into.to_position.z)
+            }));
+            for d in [0.36, 0.5, 1.0] {
+                let z = b.door_z() + b.door_side * d;
+                assert!(
+                    !outdoor
+                        .blockers()
+                        .any(|r| r.grow(0.34).contains(b.door_x, z))
+                );
+            }
+            let out = room.doors[0];
+            assert_eq!(out.to_zone, OUTDOOR);
+            let p = out.to_position;
+            assert!(!into.trigger.contains(p.x, p.z));
+            assert!(
+                !outdoor.blockers().any(|r| r.grow(0.3).contains(p.x, p.z)),
+                "{:?} 문 앞이 막힘 {p:?}",
+                b.sign
+            );
+            let shop = map.shops.iter().find(|s| s.zone == room.id).unwrap();
+            assert!(!shop.stock.is_empty(), "{}", shop.name);
+            assert!(horizontal_distance(shop.keeper.position, shop.position) < 2.6);
+            // 들어선 자리에서 점원 앞, 모든 의자 곁, 다시 문까지 걸어갈 수 있다
+            let walked = walkable(room, into.to_position);
+            let near = |p: Vec3, d: f32| walked.iter().any(|w| horizontal_distance(*w, p) < d);
+            assert!(near(shop.position, 0.3), "{} {:?}", shop.name, b.footprint);
+            assert!(
+                near(Vec3::new(0.0, 0.0, room.half_z - 0.5), 0.3),
+                "{}",
+                shop.name
+            );
+            for seat in map.seats.iter().filter(|s| s.zone == room.id) {
+                assert!(
+                    near(seat.position, SEAT_REACH - 0.2),
+                    "{} {seat:?}",
+                    shop.name
+                );
+            }
+        }
+        assert!(seen > 10, "{seen}");
+        // 같은 이름의 가게끼리도 여러 모습이 있다
+        for t in crate::shops::Theme::ALL {
+            let mut looks: Vec<_> = map
+                .buildings
+                .iter()
+                .filter(|b| b.interior.is_some_and(crate::shops::is_shop))
+                .map(crate::shops::Plan::of)
+                .filter(|p| p.theme == t)
+                .map(|p| format!("{:?}{:?}{}", p.fixtures(), p.half(), p.tint()))
+                .collect();
+            let all = looks.len();
+            looks.sort();
+            looks.dedup();
+            println!("{} {all}곳, 모습 {}가지", t.name(), looks.len());
+            assert!(all > 0 && looks.len() * 2 >= all.min(16), "{}", t.name());
+        }
+    }
+
+    /// 이 자리에서 걸어갈 수 있는 곳들 (0.2m 눈금)
+    fn walkable(room: &ZoneDef, from: Vec3) -> Vec<Vec3> {
+        const STEP: f32 = 0.2;
+        let free = |p: Vec3| {
+            p.x.abs() < room.half_x - 0.35
+                && p.z.abs() < room.half_z - 0.35
+                && !room.blockers().any(|r| r.grow(0.35).contains(p.x, p.z))
+        };
+        let mut seen = std::collections::HashSet::from([(0i32, 0i32)]);
+        let mut open = vec![(0i32, 0i32)];
+        let mut out = Vec::new();
+        while let Some((i, j)) = open.pop() {
+            let p = from + Vec3::new(i as f32, 0.0, j as f32) * STEP;
+            if !free(p) {
+                continue;
+            }
+            out.push(p);
+            for next in [(i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)] {
+                if seen.insert(next) {
+                    open.push(next);
+                }
+            }
+        }
+        out
+    }
+
+    /// 주택 문에 닿으면 들어가고, 나와 선 자리는 문에 다시 걸리지 않는다
+    #[test]
+    fn houses_open_when_touched() {
+        let map = WorldMap::build();
+        let home = home_zone_of(7);
+        assert!(map.at_home_exit(home, Vec3::new(0.0, 0.0, HOME_HALF_Z - 0.4)));
+        assert!(!map.at_home_exit(home, map.home_arrival));
+        for b in map
+            .buildings
+            .iter()
+            .filter(|b| b.kind == BuildingKind::House)
+        {
+            let near = |d: f32| Vec3::new(b.door_x, 0.0, b.door_z() + b.door_side * d);
+            // 몸(반지름 0.35)이 문까지 막힘없이 닿는다
+            for d in [0.36, 0.5, 1.3] {
+                let p = near(d);
+                let zone = map.zone(OUTDOOR).unwrap();
+                assert!(
+                    !zone.blockers().any(|r| r.grow(0.34).contains(p.x, p.z)),
+                    "{p:?}"
+                );
+            }
+            assert!(map.at_house_door(OUTDOOR, near(0.4)));
+            assert!(map.nearest_house_entrance(OUTDOOR, near(0.4)).is_some());
+        }
+        for e in &map.house_entrances {
+            assert!(!map.at_house_door(OUTDOOR, *e));
+        }
     }
 
     #[test]

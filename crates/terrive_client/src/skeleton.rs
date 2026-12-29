@@ -10,7 +10,7 @@
 //! y는 좌우로 돌기, z는 옆으로 들기 (왼팔(+x쪽)은 +가 바깥, 오른팔은 -가 바깥).
 
 use terrive_math::{Mat4, Vec3};
-use terrive_shared::components::Pose;
+use terrive_shared::components::{Emote, Motion, Pose, Stance};
 use terrive_shared::map::SEAT_HEIGHT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,7 +200,7 @@ impl BodyPose {
     pub fn lerp(&self, other: &BodyPose, t: f32) -> BodyPose {
         let mut out = *self;
         for (a, b) in out.rot.iter_mut().zip(other.rot.iter()) {
-            *a = a.lerp(*b, t);
+            *a = crate::moves::blend(*a, *b, t);
         }
         out.offset = self.offset.lerp(other.offset, t);
         out
@@ -262,6 +262,26 @@ pub struct Blend {
     pub ground: f32,
     /// 엎드리기
     pub lie: f32,
+    /// 웅크리기, 엎드려 기기, 장애물 넘기
+    pub crouch: f32,
+    pub prone: f32,
+    pub vault: f32,
+    /// 넘기의 진행 (0~1)
+    pub vault_at: f32,
+    /// 옆으로 기울이기 (-1 왼쪽 ~ 1 오른쪽)
+    pub lean: f32,
+    /// 제자리에서 도는 정도 (0~1)
+    pub turn: f32,
+    /// 몸이 향한 쪽을 기준으로 가는 방향 (왼쪽 +, 앞 +). 앞으로만 걸으면 (0, 1)
+    pub heading: [f32; 2],
+    /// 몸이 향한 쪽을 기준으로 보는 방향 (왼쪽 +, 위 +, 라디안)
+    pub look: [f32; 2],
+    /// 감정 표현 (비중, 무엇, 시작한 지 지난 시간)과 바로 앞의 것 (사라지는 중)
+    pub emote: f32,
+    pub emote_now: Option<(Emote, f32)>,
+    pub emote_before: Option<(Emote, f32, f32)>,
+    pub last_yaw: Option<f32>,
+    pub vel_body: [f32; 4],
     /// 비중이 바뀌는 빠르기 (공중, 앉기, 손 흔들기, 박수, 춤, 낚시, 바닥에 앉기, 엎드리기, 벽 타기 순)
     pub vel: [f32; 9],
 }
@@ -332,6 +352,119 @@ impl Blend {
         );
     }
 
+    /// 신나는 동작을 하는 정도 (웃는 얼굴)
+    pub fn cheerful(&self) -> f32 {
+        let emote = match self.emote_now {
+            Some((
+                Emote::Cheer
+                | Emote::Laugh
+                | Emote::Heart
+                | Emote::ThumbsUp
+                | Emote::StepDance
+                | Emote::SwayDance,
+                _,
+            )) => self.emote,
+            _ => 0.0,
+        };
+        self.wave + self.clap + self.dance + emote
+    }
+
+    /// 자세·시선·가는 방향·감정 표현을 dt만큼 옮긴다
+    pub fn step_body(&mut self, motion: &Motion, pose: Pose, yaw: f32, dt: f32) {
+        use std::f32::consts::PI;
+        let first = self.last_yaw.is_none();
+        let k = |rate: f32| {
+            if first { 1.0 } else { 1.0 - (-rate * dt).exp() }
+        };
+        let is = |on: bool| if on { 1.0 } else { 0.0 };
+        let [vc, vp, vv, ve] = &mut self.vel_body;
+        let prone = is(motion.stance == Stance::Prone);
+        critically_damped(&mut self.prone, vp, prone, BLEND_OMEGA * 0.62, dt);
+        let crouch = is(motion.stance == Stance::Crouch);
+        critically_damped(&mut self.crouch, vc, crouch, BLEND_OMEGA * 0.95, dt);
+        let over = is(motion.vault.is_some());
+        critically_damped(&mut self.vault, vv, over, 24.0, dt);
+        if let Some(v) = &motion.vault {
+            // 네트워크로 듬성듬성 받아도 매끄럽게: 시간대로 나아가며 받은 값에 맞춘다
+            let at = terrive_shared::movement::vault_progress(v);
+            let step = dt / terrive_shared::movement::VAULT_TIME;
+            self.vault_at = if self.vault < 0.3 {
+                at
+            } else {
+                (self.vault_at + step + (at - self.vault_at) * 0.1).min(1.0)
+            };
+        } else {
+            self.vault_at = (self.vault_at + dt * 1.5).min(1.0);
+        }
+        self.lean += (motion.lean as f32 - self.lean) * k(9.0);
+
+        // 제자리에서 도는 빠르기
+        let rate = self
+            .last_yaw
+            .map_or(0.0, |l| angle_delta(yaw, l) / dt.max(1e-4));
+        self.last_yaw = Some(yaw);
+        let still = 1.0 - smooth(0.2, 0.8, self.speed);
+        let turning = smooth(0.4, 2.0, rate.abs()) * still * is(motion.on_ground);
+        self.turn += (turning - self.turn) * k(if turning > self.turn { 16.0 } else { 7.0 });
+
+        // 가는 방향: 거의 서 있으면 앞으로
+        let v = motion.velocity;
+        let speed = v.length();
+        let goal = if speed > 0.3 && motion.face_look {
+            let a = v.x.atan2(v.z) - yaw;
+            [a.sin(), a.cos()]
+        } else {
+            [0.0, 1.0]
+        };
+        let t = k(11.0);
+        // 정반대로 바뀔 때 가운데를 지나며 멈추지 않게 조금 비켜 간다
+        let flip = self.heading[0] * goal[0] + self.heading[1] * goal[1] < -0.9;
+        for i in 0..2 {
+            self.heading[i] += (goal[i] - self.heading[i]) * t;
+        }
+        if flip {
+            self.heading[0] += 0.12;
+        }
+
+        // 시선: 등 뒤 쪽을 보면 앞으로 되돌린다
+        let look = motion.look.map_or([0.0, 0.0], |l| {
+            let a = angle_delta(l.yaw, yaw);
+            let w = 1.0 - smooth(1.9, 2.6, a.abs().min(PI));
+            [a.clamp(-1.3, 1.3) * w, l.pitch.clamp(-0.9, 0.9) * w]
+        });
+        for i in 0..2 {
+            self.look[i] += (look[i] - self.look[i]) * k(9.0);
+        }
+
+        // 감정 표현: 다른 것으로 바꾸면 앞의 것은 잠깐 남아 사라진다
+        let now = match pose {
+            Pose::Emote(e) => Some(e),
+            _ => None,
+        };
+        if let Some((_, t)) = &mut self.emote_now {
+            *t += dt;
+        }
+        if let Some((_, t, w)) = &mut self.emote_before {
+            *t += dt;
+            *w -= dt / 0.3;
+            if *w <= 0.0 {
+                self.emote_before = None;
+            }
+        }
+        if let Some(e) = now
+            && self
+                .emote_now
+                .is_none_or(|(o, _)| o != e || self.emote < 0.05)
+        {
+            self.emote_before = self
+                .emote_now
+                .filter(|_| self.emote > 0.05)
+                .map(|(o, t)| (o, t, 1.0));
+            self.emote_now = Some((e, 0.0));
+        }
+        critically_damped(&mut self.emote, ve, is(now.is_some()), BLEND_OMEGA, dt);
+    }
+
     /// 쉬는 자세(의자·바닥에 앉기, 엎드리기)의 비중
     pub fn resting(&self) -> f32 {
         (self.sit + self.ground + self.lie).min(1.0)
@@ -339,8 +472,21 @@ impl Blend {
 
     /// 처음 나타날 때는 섞지 않고 바로 그 자세로
     pub fn settled(pose: Pose, ground_speed: f32, on_ground: bool) -> Blend {
-        let mut b = Blend::default();
+        let mut b = Blend {
+            heading: [0.0, 1.0],
+            ..Default::default()
+        };
         b.step(pose, ground_speed, on_ground, 10.0);
+        b
+    }
+
+    /// 처음 나타날 때: 이동 상태까지 바로 맞춘다
+    pub fn settled_with(pose: Pose, motion: &Motion, yaw: f32) -> Blend {
+        let mut b = Self::settled(pose, motion.ground_speed, motion.on_ground);
+        b.step_body(motion, pose, yaw, 10.0);
+        if let Some((_, t)) = &mut b.emote_now {
+            *t = 0.0;
+        }
         b
     }
 }
@@ -349,6 +495,8 @@ impl Blend {
 /// 매 프레임 이동 결과(속력·방향·위아래 속력)에서 따라간다 (서버가 보내는 값만으로 남의 캐릭터도 된다).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BodyDynamics {
+    /// 관절 시험: 이 뼈들만 이만큼 꺾고 나머지는 기본 자세로 (확인용 그림에서만)
+    pub probe: Option<[(Bone, Vec3); 4]>,
     /// 앞뒤 기울기 (라디안, +가 앞으로)
     pub lean_forward: f32,
     /// 옆 기울기 (라디안, 도는 쪽 안으로)
@@ -362,6 +510,10 @@ pub struct BodyDynamics {
     /// 머리카락·치마 용수철 (앞뒤, 옆 각도와 각속도)
     pub hair: Spring2,
     pub skirt: Spring2,
+    /// 꼬리
+    pub tail: crate::cloth::TailSwing,
+    /// 도는 빠르기 (rad/s, 부드럽게)
+    pub spin: f32,
     /// 윗몸이 목표 자세를 늦게 따라온 각도 (처음 프레임은 None: 목표 그대로)
     pub follow: Option<Follow>,
     /// 직전 프레임 값들 (처음 프레임은 None)
@@ -386,7 +538,7 @@ const FOLLOW: [(Bone, f32); 10] = [
     (Bone::HandR, 15.0),
 ];
 /// 감쇠비 (1보다 작으면 살짝 넘쳤다가 멎는다)
-const FOLLOW_DAMPING: f32 = 0.7;
+const FOLLOW_DAMPING: f32 = 0.62;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Follow {
@@ -451,11 +603,12 @@ impl BodyDynamics {
         let k = |rate: f32| 1.0 - (-rate * dt).exp();
         self.accel += ((speed - last_speed) / dt - self.accel) * k(12.0);
         let turn = angle_delta(yaw, last_yaw) / dt;
+        self.spin += (turn - self.spin) * k(14.0);
         // 빨라지면 앞으로, 급히 서면 뒤로 버틴다 (공중에서는 덜)
         let ground = if on_ground { 1.0 } else { 0.3 };
-        let forward = (self.accel * 0.011).clamp(-0.16, 0.14) * ground;
+        let forward = (self.accel * 0.014).clamp(-0.22, 0.18) * ground;
         // 도는 쪽 안으로 눕는다: 원심 가속(속력 × 회전 빠르기)에 비례
-        let side = (-turn * speed * 0.018).clamp(-0.22, 0.22) * ground;
+        let side = (-turn * speed * 0.022).clamp(-0.30, 0.30) * ground;
         self.lean_forward += (forward - self.lean_forward) * k(9.0);
         self.lean_side += (side - self.lean_side) * k(7.0);
         self.look += ((turn * 0.12).clamp(-0.5, 0.5) - self.look) * k(10.0);
@@ -494,7 +647,7 @@ impl BodyDynamics {
             speed * 0.022 + self.accel * 0.01 + fly + (2.0 * phase).cos() * 0.04 * walk,
             -turn * speed * 0.012 + breeze,
         ];
-        self.hair.step(hair_target, 70.0, 6.0, 0.6, dt);
+        self.hair.step(hair_target, 58.0, 5.0, 0.6, dt);
         let skirt_target = [
             speed * 0.014 + self.accel * 0.008 + fly * 1.5 + (2.0 * phase).sin() * 0.05 * walk,
             -turn * speed * 0.01 + breeze * 0.6 + phase.sin() * 0.04 * walk,
@@ -526,11 +679,12 @@ impl BodyDynamics {
         };
         let n = (dt * 240.0).ceil().clamp(1.0, 24.0);
         let h = dt / n;
+        let goal: [Vec3; BONE_COUNT] =
+            std::array::from_fn(|i| crate::moves::nearest(target.rot[i], f.rot[i]));
         for _ in 0..n as usize {
             for (bone, w) in FOLLOW {
                 let i = bone.index();
-                let acc =
-                    (target.rot[i] - f.rot[i]) * (w * w) - f.vel[i] * (2.0 * FOLLOW_DAMPING * w);
+                let acc = (goal[i] - f.rot[i]) * (w * w) - f.vel[i] * (2.0 * FOLLOW_DAMPING * w);
                 f.vel[i] += acc * h;
                 f.rot[i] += f.vel[i] * h;
             }
@@ -550,6 +704,8 @@ pub struct Drive {
     pub vertical: f32,
     /// 이 캐릭터의 엉덩이 관절 높이 (앉을 때 의자에 맞춘다)
     pub hip_height: f32,
+    /// 온몸의 배율 (키): 앉을 때 의자와 바닥에 맞춘다
+    pub size: f32,
     /// 이 캐릭터의 관절 위치 (다리 길이로 발 디딜 자리를 맞춘다)
     pub pivots: [Vec3; BONE_COUNT],
     /// 관성 반응 (기울기는 온몸에 따로 걸고, 여기서는 착지·고개·윗몸을 더한다)
@@ -558,8 +714,17 @@ pub struct Drive {
 
 /// 지금 자세
 pub fn animate(d: &Drive) -> BodyPose {
+    if let Some(bent) = &d.dynamics.probe {
+        let mut pose = BodyPose::default();
+        for (bone, r) in bent {
+            pose.add(*bone, r.x, r.y, r.z);
+        }
+        shoulders(&mut pose, &d.pivots);
+        return pose;
+    }
     let b = &d.blend;
     let mut pose = locomotion(d);
+    crate::moves::settle_body(&mut pose, d, smooth(0.05, 0.9, b.speed));
     if b.air > 0.001 {
         pose = pose.lerp(&airborne(d), b.air);
     }
@@ -577,11 +742,27 @@ pub fn animate(d: &Drive) -> BodyPose {
             pose = pose.lerp(&clip(d), w.min(1.0));
         }
     }
+    if b.emote > 0.001
+        && let Some((e, t)) = b.emote_now
+    {
+        let mut act = crate::moves::emote(d, e, t);
+        if let Some((o, t, w)) = b.emote_before {
+            act = act.lerp(&crate::moves::emote(d, o, t), smooth(0.0, 1.0, w));
+        }
+        pose = pose.lerp(&act, b.emote);
+    }
+    if b.prone > 0.001 {
+        pose = pose.lerp(&crate::moves::crawl(d), b.prone);
+    }
     if b.climb > 0.001 {
         pose = pose.lerp(&climb(d), b.climb.min(1.0));
     }
+    if b.vault > 0.001 {
+        pose = pose.lerp(&crate::moves::vault(d), b.vault);
+    }
+    crate::moves::look_at(&mut pose, d);
     react(&mut pose, d);
-    shoulders(&mut pose);
+    shoulders(&mut pose, &d.pivots);
     // 윗몸은 목표 자세를 늦게 따라온 각도로 (systems의 walk_animation이 매 프레임 따라가게 한다)
     if let Some(f) = &d.dynamics.follow {
         for (bone, _) in FOLLOW {
@@ -677,38 +858,49 @@ fn react(pose: &mut BodyPose, d: &Drive) {
 
 /// 어깨: 팔을 옆·앞·위로 들수록 어깨가 따라 올라가고 (들어 올린 만큼 팔은 덜 돌려 손은 제자리),
 /// 팔을 앞으로 내밀면 어깨도 앞으로, 뒤로 젖히면 뒤로 간다. 어깨는 몸통에 붙어 있지 않고 팔을 거든다
-fn shoulders(pose: &mut BodyPose) {
-    for (shoulder, arm, sign) in [
-        (Bone::ShoulderL, Bone::ArmL, 1.0),
-        (Bone::ShoulderR, Bone::ArmR, -1.0),
+pub fn shoulders(pose: &mut BodyPose, pivots: &[Vec3; BONE_COUNT]) {
+    use Bone::*;
+    let p = |b: Bone| pivots[b.index()];
+    for (shoulder, arm, fore, hand, sign) in [
+        (ShoulderL, ArmL, ForearmL, HandL, 1.0),
+        (ShoulderR, ArmR, ForearmR, HandR, -1.0),
     ] {
-        let a = pose.rot[arm.index()];
-        // 옆으로 든 만큼(바깥이 +), 앞으로 든 만큼
-        let out = (a.z * sign).max(0.0);
-        let forward = (-a.x).max(0.0);
-        let back = a.x.max(0.0);
-        let lift = (out * out + forward * forward).sqrt();
-        let raise = smooth(0.5, 2.6, lift) * 0.3;
+        // 팔이 향하는 쪽: 늘어뜨린 데서 든 각도를 옆·앞뒤로 나눈다
+        let turn = crate::moves::rot(pose.rot[arm.index()]);
+        let to = turn.transform_point(-Vec3::Y);
+        let lift = (-to.y).clamp(-1.0, 1.0).acos();
+        let flat = (to.x * to.x + to.z * to.z).sqrt().max(1e-3);
+        let forward = lift * (to.z / flat).max(0.0);
+        let back = lift * (-to.z / flat).max(0.0);
+        let raise = smooth(0.5, 2.6, lift) * 0.6;
         // 앞으로 내밀면 어깨가 앞으로 (왼쪽은 y가 -일 때 앞으로)
         let reach = (forward.min(1.6) * 0.09 - back.min(1.0) * 0.08) * sign;
         pose.add(shoulder, 0.0, -reach, raise * sign);
-        // 어깨가 올라간 만큼 팔은 덜 들어 손은 가려던 자리에
-        pose.add(arm, 0.0, reach, -raise * sign * (out / lift.max(1e-3)));
+        // 어깨가 돈 만큼 팔을 되돌려 손은 가려던 자리에
+        // (어깨 관절이 옮겨 간 만큼은 팔을 다시 겨눈다)
+        let own = crate::moves::rot(Vec3::new(0.0, -reach, raise * sign));
+        let bent = crate::moves::rot(pose.rot[fore.index()]);
+        let reach =
+            turn.transform_point(p(fore) - p(arm) + bent.transform_point(p(hand) - p(fore)));
+        let out = p(arm) - p(shoulder);
+        let moved = own.transform_point(out) - out;
+        let turn = crate::bend::toward(reach, reach - moved) * turn;
+        pose.rot[arm.index()] = crate::moves::angles(&(crate::moves::turned_back(&own) * turn));
     }
 }
 
 /// 숨쉬기: 가슴이 살짝 오르내리고 고개가 아주 조금 움직인다
-fn breathe(pose: &mut BodyPose, t: f32) {
-    let b = (t * 1.9).sin();
-    pose.add(Bone::Chest, b * 0.025, 0.0, 0.0);
+pub fn breathe(pose: &mut BodyPose, t: f32) {
+    let b = (t * 1.6).sin();
+    pose.add(Bone::Chest, b * 0.028, 0.0, 0.0);
     pose.add(
         Bone::Head,
         -b * 0.02,
         (t * 0.47).sin() * 0.06,
         (t * 0.31).sin() * 0.03,
     );
-    pose.add(Bone::ArmL, 0.0, 0.0, 0.07 + b * 0.02);
-    pose.add(Bone::ArmR, 0.0, 0.0, -0.07 - b * 0.02);
+    pose.add(Bone::ArmL, 0.0, 0.0, 0.03 + b * 0.012);
+    pose.add(Bone::ArmR, 0.0, 0.0, -0.03 - b * 0.012);
     // 숨을 들이쉬면 어깨가 아주 살짝 올라간다
     pose.add(Bone::ShoulderL, 0.0, 0.0, b * 0.012);
     pose.add(Bone::ShoulderR, 0.0, 0.0, -b * 0.012);
@@ -725,11 +917,11 @@ fn idle_stance(pose: &mut BodyPose, t: f32, weight: f32) {
     let w = weight;
     // -1(왼발에 무게) ~ 1(오른발에 무게): 한쪽에 몇 초 머물렀다가 천천히 옮긴다
     let side = smooth(-0.5, 0.5, (t * 0.42).sin()) * 2.0 - 1.0;
-    let roll = -side * 0.07 * w;
-    let shift = -side * 0.022 * w;
+    let roll = -side * 0.085 * w;
+    let shift = -side * 0.028 * w;
     pose.offset.x += shift;
-    pose.add(Bone::Hips, 0.0, side * 0.05 * w, roll);
-    pose.add(Bone::Chest, 0.02 * w, -side * 0.06 * w, -roll * 1.5);
+    pose.add(Bone::Hips, 0.0, side * 0.08 * w, roll);
+    pose.add(Bone::Chest, -0.02 * w, -side * 0.10 * w, -roll * 1.6);
     pose.add(Bone::Head, 0.0, 0.0, roll * 0.6);
     // 다리는 엉덩이가 옮겨 가도 발이 제자리에 있게 기울이고, 무게를 싣지 않은 다리는 무릎을 굽혀 앞으로
     let (free_l, free_r) = ((side).max(0.0), (-side).max(0.0));
@@ -738,13 +930,13 @@ fn idle_stance(pose: &mut BodyPose, t: f32, weight: f32) {
         (Bone::ThighL, Bone::ShinL, Bone::FootL, free_l, 1.0),
         (Bone::ThighR, Bone::ShinR, Bone::FootR, free_r, -1.0),
     ] {
-        let z = lean + out * (0.025 + 0.04 * free) * w;
-        pose.add(thigh, -0.14 * free * w, out * 0.08 * free * w, z);
-        pose.add(shin, 0.26 * free * w, 0.0, 0.0);
+        let z = lean + out * (0.02 * free - 0.004) * w;
+        pose.add(thigh, -0.16 * free * w, out * (0.06 + 0.16 * free) * w, z);
+        pose.add(shin, 0.30 * free * w, 0.0, 0.0);
         // 발바닥은 땅에 붙인 채로 (굽힌 다리는 발끝을 살짝 밖으로)
         pose.add(
             foot,
-            (-0.12 * free - 0.01) * w,
+            (-0.14 * free - 0.01) * w,
             out * 0.1 * free * w,
             -z - roll,
         );
@@ -752,16 +944,17 @@ fn idle_stance(pose: &mut BodyPose, t: f32, weight: f32) {
     // 가끔 고개를 돌려 둘러본다
     let glance = smooth(0.82, 1.0, (t * 0.61).sin()) * (t * 0.17).sin().signum() * 0.4;
     pose.add(Bone::Head, -0.03 * w, glance * w, 0.0);
-    // 팔은 몸 옆에 힘을 빼고, 팔꿈치는 살짝 굽히고, 손목은 살짝 안으로
-    pose.add(Bone::ArmL, 0.04 * w, 0.0, 0.03 * w);
-    pose.add(Bone::ArmR, 0.04 * w, 0.0, -0.03 * w);
-    pose.add(Bone::ForearmL, -0.2 * w, 0.0, 0.0);
-    pose.add(Bone::ForearmR, -0.2 * w, 0.0, 0.0);
+    // 팔은 몸 옆에 힘을 빼고 늘어뜨린다. 모델의 팔은 10도쯤 벌어져 있어서 그만큼 안으로 내린다.
+    // 팔꿈치는 살짝 굽히고, 손목은 살짝 안으로
+    pose.add(Bone::ArmL, 0.04 * w, 0.0, -0.05 * w);
+    pose.add(Bone::ArmR, 0.04 * w, 0.0, 0.05 * w);
+    pose.add(Bone::ForearmL, -0.2 * w, 0.0, -0.015 * w);
+    pose.add(Bone::ForearmR, -0.2 * w, 0.0, 0.015 * w);
     pose.add(Bone::HandL, -0.12 * w, 0.0, 0.12 * w);
     pose.add(Bone::HandR, -0.12 * w, 0.0, -0.12 * w);
 }
 
-fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
+pub fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
@@ -797,15 +990,24 @@ impl Gait {
         let v = speed.max(0.0);
         let run = smooth(2.4, 4.2, v);
         let sprint = smooth(5.5, 9.0, v);
-        let cycle = mix(0.3 + 0.33 * v, 1.4 + 0.2 * v, run).max(0.25);
+        // 걸음은 길고 발놀림은 느긋하게: 달리면 두 발이 모두 떠 있는 때가 길다
+        let cycle = mix(0.32 + 0.38 * v, 1.65 + 0.23 * v, run).max(0.25);
         Gait {
             cycle,
-            stance: mix(0.56 * cycle, 0.48 + 0.012 * v, run),
-            lift: mix(0.03 + 0.03 * v.min(2.0), mix(0.17, 0.27, sprint), run),
+            stance: mix(0.56 * cycle, 0.52 + 0.013 * v, run),
+            lift: mix(0.03 + 0.03 * v.min(2.0), mix(0.20, 0.31, sprint), run),
             ahead: mix(0.5, 0.36, run),
             run,
             sprint,
         }
+    }
+
+    /// 옆으로 걸으면 걸음을 짧게 (두 다리가 엇갈려 꼬이지 않게). side: 옆으로 가는 정도 (0~1)
+    pub fn sideways(mut self, side: f32) -> Gait {
+        let k = 1.0 - 0.35 * side;
+        self.cycle *= k;
+        self.stance *= k;
+        self
     }
 
     /// 한 주기 중 발이 땅에 닿아 있는 몫
@@ -815,8 +1017,8 @@ impl Gait {
 }
 
 /// 걸음 진행 빠르기 (라디안/초): 디딘 발이 땅에 붙어 있게 걸음새의 한 주기 거리에 맞춘다
-pub fn stride_rate(speed: f32, smoothed: f32) -> f32 {
-    std::f32::consts::TAU * speed / Gait::at(smoothed).cycle
+pub fn stride_rate(speed: f32, smoothed: f32, side: f32) -> f32 {
+    std::f32::consts::TAU * speed / Gait::at(smoothed).sideways(side).cycle
 }
 
 /// 한 다리의 발 계획 (엉덩이 관절 기준)
@@ -904,6 +1106,7 @@ fn locomotion(d: &Drive) -> BodyPose {
     let mut idle = BodyPose::default();
     breathe(&mut idle, d.time);
     idle_stance(&mut idle, d.time, 1.0);
+    crate::moves::fidget(&mut idle, d);
     let speed = d.blend.speed;
     let moving = smooth(0.05, 0.9, speed);
     if moving <= 0.001 {
@@ -911,7 +1114,13 @@ fn locomotion(d: &Drive) -> BodyPose {
     }
     let mut pose = BodyPose::default();
     breathe(&mut pose, d.time);
-    let g = Gait::at(speed);
+    // 몸이 향한 쪽을 기준으로 가는 방향
+    let (hx, hz) = {
+        let [x, z] = d.blend.heading;
+        let n = (x * x + z * z).sqrt();
+        if n > 1e-3 { (x / n, z / n) } else { (0.0, 1.0) }
+    };
+    let g = Gait::at(speed).sideways(hx.abs());
     let duty = g.duty();
     let pv = &d.pivots;
     let leg_len = |thigh: Bone, shin: Bone, foot: Bone| {
@@ -935,7 +1144,7 @@ fn locomotion(d: &Drive) -> BodyPose {
     let plans = legs.map(|(_, _, _, u)| plan_foot(&g, u, foot_len));
 
     // 엉덩이: 걸을 때는 디딘 다리 위로 넘어가며 오르내리고, 뛸 때는 디딜 때 눌렸다가 떠 있을 때 뜬다
-    let run_bob = -0.03 - 0.022 * (2.0 * TAU * (u_l - duty * 0.5)).cos();
+    let run_bob = -0.022 - 0.036 * (2.0 * TAU * (u_l - duty * 0.5)).cos();
     let mut hip_y = mix(-0.012, run_bob, g.run);
     for (i, (thigh, shin, foot, _)) in legs.iter().enumerate() {
         if plans[i].contact.is_some() {
@@ -950,7 +1159,7 @@ fn locomotion(d: &Drive) -> BodyPose {
     pose.offset.y += hip_y;
     // 디딘 발 쪽으로 몸무게가 옮겨 간다 (걸을 때)
     let side = (TAU * (u_l - duty * 0.5)).cos();
-    pose.offset.x += side * 0.012 * (1.0 - g.run);
+    pose.offset.x += side * 0.017 * (1.0 - g.run);
 
     // 엉덩이 비틀림과 기울기: 앞으로 나간 다리 쪽 엉덩이가 앞으로, 디딘 다리 쪽이 올라간다
     // 어느 다리가 얼마나 앞에 있나 (-1~1, +가 왼다리 앞): 실제 허벅지 각도에서 구한다.
@@ -967,31 +1176,49 @@ fn locomotion(d: &Drive) -> BodyPose {
         .fold(1e-3, f32::max);
     let lead = |u: f32| (raw_lead(u) / amp).clamp(-1.0, 1.0);
     let fwd_l = lead(u_l);
-    let twist = -fwd_l * mix(0.14, 0.2, g.run);
+    let twist = -fwd_l * mix(0.17, 0.23, g.run) * hz;
     let roll = side * mix(0.06, 0.035, g.run);
     // 뛸 때는 엉덩이째 앞으로 기운다 (허리만 굽히지 않게). 다리는 아래에서 되돌려 발 자리는 그대로
-    let pitch = mix(0.03, mix(0.12, 0.2, g.sprint), g.run);
-    pose.add(Bone::Hips, pitch, twist, roll);
+    let pitch = mix(0.02, mix(0.16, 0.29, g.sprint), g.run);
+    // 비스듬히 가면 엉덩이를 가는 쪽으로 튼다 (뒤로 갈 때는 반대쪽)
+    let turn = 0.75 * hx * hz;
+    pose.add(
+        Bone::Hips,
+        pitch * hz,
+        twist + turn,
+        roll - hx * 0.06 * g.run,
+    );
 
     for (i, (thigh, shin, foot, _)) in legs.iter().enumerate() {
-        let (a, b) = leg_len(*thigh, *shin, *foot);
         let plan = plans[i];
-        let hip = pv[thigh.index()];
-        let down = hip.y + hip_y - (ankle + plan.lift);
-        let (tx, sx) = leg_ik(plan.z, down, a, b);
-        // 발은 엉덩이 관절 바로 아래 (몸이 옆으로 옮겨 가도 디딘 발은 제자리)
-        let tz = -(pose.offset.x / down.max(0.2)) - roll;
-        pose.add(*thigh, tx - pitch, -twist, tz);
-        pose.add(*shin, sx, 0.0, 0.0);
-        // 발바닥: 디딘 동안은 땅에 붙게, 그 위에 뒤꿈치 딛기·발끝 차기
-        pose.add(*foot, plan.pitch - tx - sx, 0.0, -tz - roll);
+        let sign = if i == 0 { 1.0 } else { -1.0 };
+        let _ = (thigh, shin);
+        // 발은 엉덩이 관절 바로 아래에서 가는 쪽으로 오간다 (몸이 옮겨 가도 디딘 발은 제자리)
+        let at = Vec3::new(
+            // 두 발은 거의 한 줄 위를 딛는다 (엉덩이 너비 그대로면 뒤뚱거린다)
+            pv[foot.index()].x * mix(0.88, 0.74, g.run) + hx * plan.z + sign * 0.025 * hx.abs(),
+            ankle + plan.lift,
+            hz * plan.z,
+        );
+        crate::moves::plant(
+            &mut pose,
+            pv,
+            i == 0,
+            &crate::moves::Foot {
+                at,
+                yaw: turn,
+                pitch: plan.pitch * hz.max(-0.4),
+            },
+        );
     }
 
     // 윗몸: 팔은 반대쪽 다리를 따라 흔들리고, 팔뚝·손은 한 박자씩 늦게 따라온다
-    let lag = 0.04;
-    let swing = mix(0.42, mix(0.75, 0.95, g.sprint), g.run) * moving;
-    let elbow = mix(0.25, mix(1.25, 1.5, g.sprint), g.run);
-    let out = mix(0.07, 0.14, g.run);
+    let lag = 0.05;
+    let swing = mix(0.40, mix(0.80, 1.02, g.sprint), g.run) * moving;
+    let elbow = mix(0.22, mix(1.05, 1.30, g.sprint), g.run);
+    let out = mix(0.05, 0.19, g.run);
+    // 달리면 팔 전체가 몸 뒤로 조금 끌려간다
+    let trail = mix(0.04, mix(0.20, 0.30, g.sprint), g.run) * moving;
     for (arm, fore, hand, u, sign) in [
         (Bone::ArmL, Bone::ForearmL, Bone::HandL, u_l, 1.0),
         (Bone::ArmR, Bone::ForearmR, Bone::HandR, u_l + 0.5, -1.0),
@@ -1001,7 +1228,7 @@ fn locomotion(d: &Drive) -> BodyPose {
         let f_late = -lead(u - lag * 2.5);
         // 뛸 때는 앞으로 갈 때 몸 가운데 쪽으로 감긴다
         let cross = f.max(0.0) * 0.18 * g.run;
-        pose.add(arm, -f * swing, 0.0, sign * (out - cross));
+        pose.add(arm, trail - f * swing, 0.0, sign * (out - cross));
         pose.add(
             fore,
             -elbow - f_late.max(0.0) * mix(0.25, 0.45, g.run) * moving,
@@ -1015,13 +1242,18 @@ fn locomotion(d: &Drive) -> BodyPose {
 
     // 가슴: 엉덩이와 반대로 비틀려 어깨가 팔을 따라가고, 뛰면 앞으로 숙인다
     let chest_world = -twist * 0.9;
-    let chest_x = mix(0.03, mix(0.08, 0.12, g.sprint), g.run);
-    pose.add(Bone::Chest, chest_x, chest_world - twist, -roll * 0.9);
+    let chest_x = mix(0.0, mix(0.07, 0.10, g.sprint), g.run);
+    pose.add(
+        Bone::Chest,
+        chest_x * hz.max(0.2),
+        chest_world - twist - turn,
+        -roll * 0.9,
+    );
     // 머리: 몸이 흔들려도 시선은 앞으로 (비틀림과 숙임을 되돌린다)
     let bob = (2.0 * TAU * (u_l - duty * 0.5)).cos();
     pose.add(
         Bone::Head,
-        -(chest_x + pitch) * 0.6 + bob * 0.02,
+        -(chest_x + pitch) * 0.78 + bob * 0.02,
         -chest_world * 0.85,
         roll * 0.3,
     );
@@ -1034,21 +1266,31 @@ fn airborne(d: &Drive) -> BodyPose {
     let rising = (d.vertical / 6.0).clamp(-1.0, 1.0);
     let up = rising.max(0.0);
     let down = (-rising).max(0.0);
-    pose.set(Bone::ThighL, -0.9 + down * 0.4, 0.0, 0.05);
-    pose.set(Bone::ShinL, 1.2 - down * 0.5, 0.0, 0.0);
-    pose.set(Bone::ThighR, 0.25 - down * 0.2, 0.0, -0.05);
-    pose.set(Bone::ShinR, 0.7 - down * 0.3, 0.0, 0.0);
+    // 뜰 때: 한 무릎을 가슴 쪽으로 당기고 다른 다리는 뒤로 길게 뻗는다.
+    // 내려올 때: 두 다리가 풀려 아래로 늘어지며 땅을 찾는다
+    pose.set(Bone::ThighL, mix(-0.65, -1.15, up) + down * 0.30, 0.0, 0.04);
+    pose.set(Bone::ShinL, mix(0.95, 1.45, up) - down * 0.40, 0.0, 0.0);
+    pose.set(Bone::ThighR, 0.30 + 0.12 * up - down * 0.28, 0.0, -0.04);
+    pose.set(Bone::ShinR, 0.50 + 0.15 * up - down * 0.10, 0.0, 0.0);
     // 발끝은 뜰 때 아래로, 내려올 때는 땅을 받을 준비로 편다
-    pose.set(Bone::FootL, 0.45 - down * 0.4, 0.0, 0.0);
-    pose.set(Bone::FootR, 0.5 - down * 0.4, 0.0, 0.0);
-    // 팔: 한쪽은 앞으로 들고 다른 쪽은 뒤로, 팔꿈치를 굽혀 균형 (일자로 벌리지 않게).
-    // 내려올 때는 조금 더 벌려 착지를 준비한다
-    pose.set(Bone::ArmL, -0.55 - up * 0.45, 0.0, 0.4 + down * 0.35);
-    pose.set(Bone::ArmR, 0.35, 0.0, -0.4 - down * 0.35);
-    pose.set(Bone::ForearmL, -0.75, 0.0, 0.0);
-    pose.set(Bone::ForearmR, -0.5, 0.0, 0.0);
-    pose.set(Bone::Chest, 0.1 - up * 0.1, 0.0, 0.0);
-    pose.set(Bone::Head, -0.1 * up, 0.0, 0.0);
+    pose.set(Bone::FootL, 0.50 - down * 0.40, 0.0, 0.0);
+    pose.set(Bone::FootR, 0.65 - down * 0.45, 0.0, 0.0);
+    // 팔은 뜰 때 엇갈려 젓고, 내려올 때는 두 팔이 바람을 받아 옆으로 떠오른다
+    pose.set(
+        Bone::ArmL,
+        -0.50 - up * 0.50 + down * 0.20,
+        0.0,
+        0.35 + down * 0.42,
+    );
+    pose.set(Bone::ArmR, 0.30 + up * 0.30, 0.0, -0.35 - down * 0.48);
+    pose.set(Bone::ForearmL, -0.70 - down * 0.10, 0.0, 0.0);
+    pose.set(Bone::ForearmR, -0.45 - 0.25 * down, 0.0, 0.0);
+    pose.set(Bone::HandL, 0.0, 0.0, 0.20 * down);
+    pose.set(Bone::HandR, 0.0, 0.0, -0.20 * down);
+    // 몸통은 뜰 때 젖히고, 내려올 때 발밑을 본다
+    pose.set(Bone::Hips, 0.08 * up + 0.06 * down, 0.0, 0.0);
+    pose.set(Bone::Chest, 0.06 - up * 0.16 + down * 0.08, 0.10 * up, 0.0);
+    pose.set(Bone::Head, -0.10 * up + 0.14 * down, 0.0, 0.0);
     pose
 }
 
@@ -1056,19 +1298,31 @@ fn airborne(d: &Drive) -> BodyPose {
 fn sit(d: &Drive) -> BodyPose {
     let mut pose = BodyPose::default();
     breathe(&mut pose, d.time);
-    pose.offset = Vec3::new(0.0, SEAT_HEIGHT + 0.06 - d.hip_height, -0.1);
-    pose.set(Bone::ThighL, -1.5, 0.0, 0.04);
-    pose.set(Bone::ThighR, -1.5, 0.0, -0.04);
-    pose.set(Bone::ShinL, 1.45, 0.0, 0.0);
-    pose.set(Bone::ShinR, 1.45, 0.0, 0.0);
-    pose.set(Bone::FootL, 0.05, 0.0, -0.04);
-    pose.set(Bone::FootR, 0.05, 0.0, 0.04);
-    // 손은 허벅지 위에: 위팔은 거의 내리고 아래팔을 앞으로 눕힌다, 윗몸은 살짝 앞으로
-    pose.add(Bone::ArmL, -0.15, 0.0, -0.04);
-    pose.add(Bone::ArmR, -0.15, 0.0, 0.04);
-    pose.set(Bone::ForearmL, -1.2, 0.0, 0.0);
-    pose.set(Bone::ForearmR, -1.2, 0.0, 0.0);
+    pose.offset = Vec3::new(0.0, (SEAT_HEIGHT + 0.06) / d.size - d.hip_height, -0.1);
+    let at = |b: Bone| d.pivots[b.index()];
+    let thigh = (at(Bone::ThighL) - at(Bone::ShinL)).length().max(0.01);
+    let shin = (at(Bone::ShinL) - at(Bone::FootL)).length().max(0.01);
+    let hip = at(Bone::ThighL).y + pose.offset.y;
+    // 다리가 의자보다 길면 무릎을 조금 세운다: 정강이가 바닥으로 곧게 내려와야 편히 앉아 보인다
+    let want = at(Bone::FootL).y + shin * 0.96;
+    let lift = ((want - hip) / thigh).clamp(-0.07, 0.36).asin();
+    let up = -(std::f32::consts::FRAC_PI_2 + lift);
+    pose.set(Bone::ThighL, up, 0.0, 0.04);
+    pose.set(Bone::ThighR, up, 0.0, -0.04);
+    // 그래도 남는 길이는 발이 바닥에 묻히지 않게 앞으로 뻗는다
+    let knee = hip + thigh * lift.sin();
+    let reach = ((knee - at(Bone::FootL).y) / shin).clamp(0.3, 1.0).acos();
+    let out = (reach - 0.05).max(0.0);
+    let bend = -up - 0.05 - out;
+    pose.set(Bone::ShinL, bend, 0.0, 0.0);
+    pose.set(Bone::ShinR, bend, 0.0, 0.0);
+    pose.set(Bone::FootL, 0.05 + out, 0.0, -0.04);
+    pose.set(Bone::FootR, 0.05 + out, 0.0, 0.04);
+    // 윗몸은 살짝 앞으로, 손은 허벅지 위에
     pose.add(Bone::Chest, 0.08, 0.0, 0.0);
+    crate::moves::hands_on_lap(&mut pose, &d.pivots);
+    pose.set(Bone::HandL, 0.25, 0.0, 0.1);
+    pose.set(Bone::HandR, 0.25, 0.0, -0.1);
     pose
 }
 
@@ -1084,26 +1338,24 @@ fn sit_ground(d: &Drive) -> BodyPose {
     pose.offset.y += 0.07 - thigh_y;
     pose.offset.z -= 0.12;
     let sway = (t * 0.8).sin();
-    let knee = (t * 1.1).sin() * 0.06;
-    // 세운 왼무릎: 발바닥이 바닥에 닿게
-    pose.set(Bone::ThighL, -2.5 + knee * 0.3, 0.0, 0.1 + knee);
-    pose.set(Bone::ShinL, 1.62, 0.0, 0.0);
-    pose.set(Bone::FootL, 0.96, 0.0, -0.1);
-    // 뻗은 오른다리: 무릎을 살짝 굽히고 발끝은 위로 힘을 뺀다
-    pose.set(Bone::ThighR, -1.47, 0.0, -0.1);
-    pose.set(Bone::ShinR, 0.12, 0.0, 0.0);
-    pose.set(Bone::FootR, 0.45, 0.0, 0.1);
+    let toes = (t * 1.1).sin() * 0.08;
+    // 두 다리를 모아 앞으로 뻗고 무릎을 살짝 굽힌다 (치마를 입어도 단정하다), 발끝은 까딱인다
+    for (thigh, shin, foot, side, bend) in [
+        (Bone::ThighL, Bone::ShinL, Bone::FootL, 1.0, 0.06),
+        (Bone::ThighR, Bone::ShinR, Bone::FootR, -1.0, 0.0),
+    ] {
+        pose.set(thigh, -1.66 - bend, 0.0, -0.05 * side);
+        pose.set(shin, 0.36 + bend * 1.9, 0.0, 0.0);
+        pose.set(foot, 0.12 + toes * side, 0.0, 0.0);
+    }
     // 윗몸은 살짝 뒤로 기대고, 숨쉬며 천천히 흔들린다
     pose.add(Bone::Hips, -0.08, 0.0, 0.0);
     pose.add(Bone::Chest, -0.06, 0.12 + sway * 0.04, -0.06 + sway * 0.03);
     pose.add(Bone::Head, 0.08, -0.15 + sway * 0.08, 0.1);
-    // 왼손은 세운 무릎 위에, 오른손은 옆 바닥을 짚는다
-    pose.set(Bone::ArmL, -0.75, 0.0, 0.12);
-    pose.set(Bone::ForearmL, -0.55, 0.0, 0.0);
-    pose.set(Bone::HandL, 0.2, 0.0, 0.1);
-    pose.set(Bone::ArmR, 0.35, 0.0, -0.28);
-    pose.set(Bone::ForearmR, -0.08, 0.0, 0.0);
-    pose.set(Bone::HandR, -0.6, 0.0, -0.2);
+    // 손은 무릎 위에
+    crate::moves::hands_on_lap(&mut pose, pv);
+    pose.set(Bone::HandL, 0.25, 0.0, 0.1);
+    pose.set(Bone::HandR, 0.25, 0.0, -0.1);
     pose
 }
 
@@ -1141,16 +1393,18 @@ fn lie_down(d: &Drive) -> BodyPose {
     pose
 }
 
-/// 손 흔들기: 오른팔을 머리 위로 들고 팔뚝을 좌우로, 고개를 갸웃
+/// 손 흔들기: 팔꿈치를 옆으로 들어 그 자리에 두고, 아래팔과 손목만 좌우로 흔든다
 fn wave(d: &Drive) -> BodyPose {
     let mut pose = BodyPose::default();
     breathe(&mut pose, d.time);
+    let v = Vec3::new;
     let w = (d.time * 9.0).sin();
     // 손목이 팔뚝보다 한 박자 늦게 흔들린다
-    let late = (d.time * 9.0 - 0.9).sin();
-    pose.set(Bone::ArmR, -0.55, 0.0, -2.75 + w * 0.06);
-    pose.set(Bone::ForearmR, 0.0, 0.0, -0.2 + w * 0.5);
-    pose.set(Bone::HandR, 0.0, 0.0, late * 0.35);
+    let late = (d.time * 9.0 - 0.8).sin();
+    let (pv, fore) = (&d.pivots, v(-0.16 - w * 0.30, 1.0, 0.26));
+    crate::moves::aim_arm(&mut pose, pv, false, v(-0.70, -0.60 + w * 0.02, 0.40), fore);
+    let tips = v(-0.05 - w * 0.30 - late * 0.20, 1.0, 0.06);
+    crate::moves::turn_hand(&mut pose, pv, false, tips, v(0.1, 0.0, 1.0));
     // 몸도 흔드는 쪽으로 살짝 기울고, 박자에 맞춰 무릎이 통통
     let bob = (d.time * 18.0).sin().abs();
     pose.add(Bone::Chest, 0.0, 0.08, 0.06 + w * 0.03);
@@ -1172,13 +1426,28 @@ fn clap(d: &Drive) -> BodyPose {
     let mut pose = BodyPose::default();
     breathe(&mut pose, d.time);
     let open = (d.time * 7.0).sin().abs();
-    pose.set(Bone::ArmL, -1.1, 0.0, -0.05 + open * 0.35);
-    pose.set(Bone::ArmR, -1.1, 0.0, 0.05 - open * 0.35);
-    pose.set(Bone::ForearmL, -0.5, 0.0, -0.35);
-    pose.set(Bone::ForearmR, -0.5, 0.0, 0.35);
-    // 손바닥이 마주 보게, 칠 때 손목이 살짝 젖혀진다
-    pose.set(Bone::HandL, 0.0, -0.5, -0.2 + open * 0.15);
-    pose.set(Bone::HandR, 0.0, 0.5, 0.2 - open * 0.15);
+    let v = Vec3::new;
+    for left in [true, false] {
+        let sign = if left { 1.0 } else { -1.0 };
+        // 손바닥이 마주 보게. 칠 때는 손바닥이 닿고, 벌릴 때는 손끝이 먼저 벌어진다
+        let apart = 0.062 + 0.26 * open;
+        // 오른손이 왼손보다 조금 위에서 비스듬히 친다
+        let up = if left { -0.03 } else { 0.03 };
+        crate::moves::reach(
+            &mut pose,
+            &d.pivots,
+            left,
+            v(sign * apart, -0.34 + up, 0.60),
+            v(sign, -0.9, -0.1),
+        );
+        crate::moves::turn_hand(
+            &mut pose,
+            &d.pivots,
+            left,
+            v(sign * 0.30 * open, 0.72, 0.66),
+            v(-sign, 0.0, 0.25 * open),
+        );
+    }
     pose.add(Bone::Head, 0.08 - open * 0.05, 0.0, 0.0);
     // 칠 때마다 무릎이 살짝 굽는다
     let dip = 1.0 - open;
@@ -1218,10 +1487,22 @@ fn dance(d: &Drive) -> BodyPose {
         (t * 6.0).sin() * 0.12,
     );
     let l = (t * 3.0).sin();
-    pose.set(Bone::ArmL, -0.2, 0.0, 1.6 + l * 0.9);
-    pose.set(Bone::ArmR, -0.2, 0.0, -1.6 + l * 0.9);
-    pose.set(Bone::ForearmL, -0.6 - l.max(0.0) * 0.5, 0.0, 0.0);
-    pose.set(Bone::ForearmR, -0.6 - (-l).max(0.0) * 0.5, 0.0, 0.0);
+    let v = Vec3::new;
+    for left in [true, false] {
+        // 한 팔을 위로 굽혀 들 때 다른 팔은 허리 앞에서 젓는다
+        let sign = if left { 1.0 } else { -1.0 };
+        let up = 0.5 + 0.5 * l * sign;
+        let upper = v(sign * 0.75, -0.75, 0.05).lerp(v(sign * 0.80, 0.22, 0.30), up);
+        let fore = v(sign * 0.30, 0.30, 0.90).lerp(v(sign * 0.05, 1.0, 0.25), up);
+        crate::moves::aim_arm(&mut pose, &d.pivots, left, upper, fore);
+        crate::moves::turn_hand(
+            &mut pose,
+            &d.pivots,
+            left,
+            fore + v(-sign * 0.25, 0.0, 0.0),
+            v(-sign * 0.6, -0.5 * (1.0 - up), 0.8 * up),
+        );
+    }
     let knee = 0.25 + hop * 0.35;
     pose.set(Bone::ThighL, -knee * 0.6, 0.0, 0.1);
     pose.set(Bone::ThighR, -knee * 0.6, 0.0, -0.1);
@@ -1303,6 +1584,7 @@ mod tests {
             time: 1.3,
             vertical: 0.0,
             hip_height: Bone::Hips.pivot().y,
+            size: 1.0,
             pivots: default_pivots(),
             dynamics: BodyDynamics::default(),
         }
@@ -1353,7 +1635,7 @@ mod tests {
                 } else {
                     planted = None;
                 }
-                d.phase += stride_rate(speed, speed) * dt;
+                d.phase += stride_rate(speed, speed, 0.0) * dt;
             }
             assert!(
                 worst_slide < 0.02,

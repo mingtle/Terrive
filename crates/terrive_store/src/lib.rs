@@ -1,9 +1,10 @@
 //! 영구 저장소: 계정, 캐릭터, 지갑·가방, 월드 상태.
 //!
-//! 게임 서버는 `Store` 트레이트만 알고, 실제 저장 방식(메모리, PostgreSQL)은 바꿔 끼울 수 있다.
+//! 게임 서버는 `Store` 트레이트만 알고, 실제 저장 방식(메모리, 파일, PostgreSQL)은 바꿔 끼울 수 있다.
 //! 데이터베이스는 느릴 수 있으므로 `StoreWorker`가 별도 스레드에서 처리하고,
 //! 게임 루프는 결과를 기다리지 않는다.
 
+mod file_store;
 mod memory;
 #[cfg(feature = "postgres")]
 mod postgres_store;
@@ -11,6 +12,7 @@ mod worker;
 
 use terrive_math::Vec3;
 
+pub use file_store::FileStore;
 pub use memory::MemoryStore;
 #[cfg(feature = "postgres")]
 pub use postgres_store::PostgresStore;
@@ -38,6 +40,8 @@ pub struct Account {
     pub garden: Vec<GardenRecord>,
     /// 달리기 경주 가장 빠른 기록 (밀리초)
     pub race_best: Option<u32>,
+    /// 진행 기록 (내용의 뜻은 terrive_shared::profile). 새 계정이면 None
+    pub profile: Option<Vec<u8>>,
 }
 
 /// 순위표 한 줄
@@ -108,7 +112,8 @@ pub struct WorldRecord {
 
 pub trait Store: Send {
     /// 토큰 해시에 해당하는 계정을 불러오고, 없으면 새로 만든다.
-    /// `name`이 비어 있지 않으면 표시 이름을 바꾼다.
+    /// `name`이 비어 있지 않으면 표시 이름을 바꾼다. 진행 기록이 생긴 뒤에는
+    /// 게임 안에서 정한 이름(`save_profile`)만 쓰고 여기서 받은 이름은 무시한다.
     fn login(&mut self, token: &TokenHash, name: &str) -> Result<Account>;
     fn save_character(&mut self, account: u64, character: &CharacterRecord) -> Result<()>;
     /// 지갑과 가방 전체를 한 번에 (원자적으로) 바꾼다
@@ -121,6 +126,8 @@ pub trait Store: Send {
     fn save_work_day(&mut self, account: u64, work: &WorkDayRecord) -> Result<()>;
     /// 달리기 가장 빠른 기록을 바꾼다 (더 빠를 때만)
     fn save_race_best(&mut self, account: u64, ms: u32) -> Result<()>;
+    /// 이름과 진행 기록을 함께 바꾼다
+    fn save_profile(&mut self, account: u64, name: &str, profile: &[u8]) -> Result<()>;
     /// 달리기 기록이 빠른 순으로 `limit`명
     fn race_leaders(&mut self, limit: usize) -> Result<Vec<RaceRecord>>;
     fn load_world(&mut self) -> Result<Option<WorldRecord>>;
@@ -288,6 +295,14 @@ pub(crate) fn check_store_contract(store: &mut dyn Store) {
             .iter()
             .any(|r| r.account == a.id && r.ms == 70_000 && r.name == "민트")
     );
+
+    assert_eq!(store.login(&token, "").unwrap().profile, None);
+    store.save_profile(a.id, "새 이름", &[1, 0, 255]).unwrap();
+    // 진행 기록이 생긴 뒤에는 접속할 때 받은 이름이 덮지 않는다
+    let named = store.login(&token, "다른 이름").unwrap();
+    assert_eq!(named.name, "새 이름");
+    assert_eq!(named.profile, Some(vec![1, 0, 255]));
+    assert_eq!(store.login(&other, "").unwrap().profile, None);
 
     let w = WorldRecord {
         day: 3,

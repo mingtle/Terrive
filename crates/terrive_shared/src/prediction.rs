@@ -36,6 +36,28 @@ impl Body {
             zone: OUTDOOR,
         }
     }
+
+    /// 서버 스냅샷에 담긴 상태로 (예측을 여기서 다시 시작한다)
+    pub fn from_state(s: &crate::protocol::EntityState) -> Self {
+        Self {
+            transform: Transform::at(s.position).with_yaw(s.yaw),
+            motion: Motion {
+                velocity: s.velocity,
+                jump_buffer: s.jump_buffer,
+                climb: s.climb,
+                vertical_speed: s.vertical_speed,
+                ground_speed: s.ground_speed,
+                on_ground: s.on_ground,
+                stance: s.stance,
+                vault: s.vault,
+                look: s.look_at,
+                face_look: s.face_look,
+                lean: s.lean,
+                ..Default::default()
+            },
+            zone: s.zone,
+        }
+    }
 }
 
 pub struct Predictor {

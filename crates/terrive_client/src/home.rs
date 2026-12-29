@@ -45,6 +45,14 @@ pub fn apply_decor(world: &mut World, zone: ZoneId, owner: String, pieces: Vec<D
     view.entities = entities;
 }
 
+/// 놓아 둔 가구를 치운다 (캐릭터를 바꿀 때)
+pub fn clear_decor(world: &mut World) {
+    let old = std::mem::take(&mut world.resource_mut::<HomeView>().entities);
+    for e in old {
+        world.despawn(e);
+    }
+}
+
 /// 내 계정 번호 (접속 중일 때)
 pub fn my_account(world: &World) -> Option<u64> {
     match world.try_resource::<NetClient>().map(|n| &n.state) {

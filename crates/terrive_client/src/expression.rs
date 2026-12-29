@@ -139,6 +139,19 @@ impl Mood {
         if let Some(e) = s.chat {
             return e;
         }
+        if let Some((e, _)) = blend.emote_now.filter(|_| blend.emote > 0.4) {
+            use terrive_shared::components::Emote;
+            return match e {
+                Emote::Sad => Expression::Sad,
+                Emote::Heart => Expression::Wink,
+                Emote::Cheer | Emote::Laugh | Emote::StepDance | Emote::SwayDance => {
+                    Expression::Laugh
+                }
+                Emote::HandsUp => Expression::Surprised,
+                Emote::Bow | Emote::ThumbsUp | Emote::Point | Emote::Stretch => Expression::Smile,
+                Emote::Salute | Emote::CrossArms | Emote::Think => Expression::Neutral,
+            };
+        }
         if blend.wave + blend.clap + blend.dance > 0.4 {
             return Expression::Laugh;
         }

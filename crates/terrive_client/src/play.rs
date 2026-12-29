@@ -88,7 +88,12 @@ pub fn fishing_marker(world: &mut World, _dt: f32) {
 }
 
 /// 왼쪽 위 상태 표시에 넣을 놀이 소식
-pub fn status_lines(world: &World, zone: terrive_shared::map::ZoneId, hour: f64) -> Vec<String> {
+pub fn status_lines(
+    world: &World,
+    zone: terrive_shared::map::ZoneId,
+    day: u64,
+    hour: f64,
+) -> Vec<String> {
     use terrive_shared::play::{FESTIVAL_END_HOUR, FIELD, festival_on};
     let mut lines = Vec::new();
     if zone != OUTDOOR {
@@ -99,7 +104,8 @@ pub fn status_lines(world: &World, zone: terrive_shared::map::ZoneId, hour: f64)
     }
     if festival_on(hour) {
         lines.push(format!(
-            "광장 축제 중 ({}시까지) · 광장에서 춤추면 코인",
+            "{} ({}시까지) · 광장에서 춤추면 코인, 함께 추면 두 배",
+            terrive_shared::season::Season::of(day).festival(),
             FESTIVAL_END_HOUR as u32
         ));
     }

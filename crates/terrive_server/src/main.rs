@@ -1,7 +1,8 @@
 //! Terrive 서버: 월드의 최종 판정자.
 //!
-//! 사용법: terrive_server [--port 7777] [--db postgres://사용자:비밀번호@주소/DB이름] [--key 파일]
-//! --db 대신 환경 변수 TERRIVE_DATABASE_URL을 써도 된다. 둘 다 없으면 메모리에만 저장한다.
+//! 사용법: terrive_server [--port 7777] [--db postgres://사용자:비밀번호@주소/DB이름] [--save 파일] [--key 파일]
+//! --db 대신 환경 변수 TERRIVE_DATABASE_URL을 써도 된다. --save를 주면 데이터베이스 없이
+//! 그 파일에 저장한다. 모두 없으면 메모리에만 저장한다.
 //!
 //! 서버 신원 키: 통신 암호화 손잡기에서 서버임을 증명하는 열쇠. --key(기본 terrive_server.key) 파일에
 //! 보관하며 없으면 새로 만든다. 이 파일을 잃거나 바꾸면 클라이언트가 "서버 키가 바뀌었다"며 접속을 거부한다.
@@ -17,7 +18,7 @@ use terrive_net::Endpoint;
 use terrive_net::secure::{SecureServer, ServerIdentity, fingerprint};
 use terrive_shared::protocol::DEFAULT_PORT;
 use terrive_shared::{PROTOCOL_VERSION, TICK_RATE};
-use terrive_store::{MemoryStore, Store};
+use terrive_store::{FileStore, MemoryStore, Store};
 
 fn main() {
     let port = parse_port().unwrap_or(DEFAULT_PORT);
@@ -51,6 +52,7 @@ fn main() {
         fingerprint(&identity.public_key())
     );
     let mut server = game::Server::new(SecureServer::new(endpoint, identity), store);
+    server.spawn_residents();
     let mut timestep = FixedTimestep::from_rate(TICK_RATE);
     let step = timestep.step();
     let tick_interval = Duration::from_secs_f64(step);
@@ -132,10 +134,15 @@ fn write_secret(path: &str, text: &str) -> std::io::Result<()> {
 fn open_store() -> Result<Box<dyn Store>, String> {
     let url = arg("--db").or_else(|| std::env::var("TERRIVE_DATABASE_URL").ok());
     match url {
-        None => {
-            println!("[server] 데이터베이스 설정 없음: 메모리에만 저장합니다 (--db 참고)");
-            Ok(Box::new(MemoryStore::new()))
-        }
+        None => match arg("--save") {
+            Some(path) => FileStore::open(path)
+                .map(|s| Box::new(s) as Box<dyn Store>)
+                .map_err(|e| e.to_string()),
+            None => {
+                println!("[server] 저장 설정 없음: 메모리에만 저장합니다 (--save 또는 --db)");
+                Ok(Box::new(MemoryStore::new()))
+            }
+        },
         #[cfg(feature = "postgres")]
         Some(url) => terrive_store::PostgresStore::connect(&url)
             .map(|s| Box::new(s) as Box<dyn Store>)

@@ -20,9 +20,13 @@
 use terrive_math::Vec3;
 use terrive_net::{MAX_PACKET, Reader, Writer};
 
-use crate::components::{Action, MoveInput, Pose};
+use crate::avatar::Avatar;
+use crate::components::{Action, Emote, Look, MoveInput, Pose, Stance, Vault};
 use crate::home::{DecorPiece, MAX_DECOR};
 use crate::items::{ItemId, MAX_SLOTS};
+use crate::map::ZoneId;
+use crate::profile::{MAX_FRIENDS, MAX_NOTES, Progress};
+use crate::profile::{read_avatar, write_avatar};
 use crate::work::WorkDay;
 
 pub const MAGIC: u32 = 0x5452_5631; // "TRV1"
@@ -39,14 +43,77 @@ pub const MAX_NAME_CHARS: usize = 12;
 /// 채팅 한 줄 최대 글자 수
 pub const MAX_CHAT_CHARS: usize = 100;
 /// WhoIs 한 번에 물어볼 수 있는 사람 수
-pub const MAX_WHOIS: usize = 16;
+pub const MAX_WHOIS: usize = 7;
 
 const HEADER: usize = 5;
 const SNAPSHOT_HEADER: usize = 4 + 8 + 8 + 4 + 2;
-const ENTITY_STATE_SIZE: usize = 8 + 2 + 12 + 4 + 4 + 4 + 12 + 8 + 1 + 1 + 1;
+// 끝의 1 + 3 + 20: 자세 깃발, 시선, 장애물 넘기 (없으면 보내지 않지만 가장 클 때로 센다)
+const ENTITY_STATE_SIZE: usize = 8 + 2 + 12 + 4 + 4 + 4 + 12 + 8 + 1 + 3 + 1 + 1 + 3 + 20;
 /// 스냅샷 패킷 하나에 담을 수 있는 엔티티 수
 pub const ENTITIES_PER_SNAPSHOT: usize =
     (MAX_PACKET - HEADER - SNAPSHOT_HEADER) / ENTITY_STATE_SIZE;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SocialOp {
+    AskFriend,
+    AcceptFriend,
+    Unfriend,
+    Invite,
+    AcceptInvite,
+    /// 신청·초대 거절
+    Decline,
+}
+
+impl SocialOp {
+    const ALL: [SocialOp; 6] = [
+        SocialOp::AskFriend,
+        SocialOp::AcceptFriend,
+        SocialOp::Unfriend,
+        SocialOp::Invite,
+        SocialOp::AcceptInvite,
+        SocialOp::Decline,
+    ];
+}
+
+/// 친구가 지금 있는 곳
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Whereabouts {
+    Offline,
+    Outside,
+    Office,
+    OwnHome,
+    OtherHome,
+}
+
+impl Whereabouts {
+    const ALL: [Whereabouts; 5] = [
+        Whereabouts::Offline,
+        Whereabouts::Outside,
+        Whereabouts::Office,
+        Whereabouts::OwnHome,
+        Whereabouts::OtherHome,
+    ];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FriendView {
+    pub account: u64,
+    pub name: String,
+    pub place: Whereabouts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskView {
+    /// 집 초대인지 (아니면 친구 신청)
+    pub invite: bool,
+    pub account: u64,
+    pub name: String,
+}
+
+/// 한 번에 기다리는 신청·초대 수
+pub const MAX_ASKS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientMsg {
@@ -113,6 +180,39 @@ pub enum ClientMsg {
         count: u32,
     },
     /// 바닥에 놓인 물건 줍기
+    /// 이름과 외형 정하기 (빈 이름이면 그대로)
+    SetLook {
+        request: u32,
+        name: String,
+        avatar: Avatar,
+    },
+    /// 주민에게 말 걸기 (엔티티 번호)
+    Talk {
+        request: u32,
+        entity: u64,
+    },
+    /// 친구·초대. `who`: 친구 신청이면 엔티티 번호, 나머지는 계정 번호
+    Social {
+        request: u32,
+        op: SocialOp,
+        who: u64,
+    },
+    /// 귓속말 (친구에게만)
+    Whisper {
+        request: u32,
+        to: u64,
+        text: String,
+    },
+    /// 지금 있는 집의 방명록에 남기기
+    WriteNote {
+        request: u32,
+        text: String,
+    },
+    /// 그만두기: 받은 부탁(false) 또는 첫 안내(true)
+    GiveUp {
+        request: u32,
+        guide: bool,
+    },
     Take {
         request: u32,
         id: u32,
@@ -172,6 +272,10 @@ pub struct InputFrame {
     pub jump: bool,
     /// 점프 키를 누르고 있다 (높이 뛰기)
     pub jump_held: bool,
+    pub stance: Stance,
+    pub look: Option<Look>,
+    pub face_look: bool,
+    pub lean: i8,
     pub action: Action,
 }
 
@@ -185,6 +289,11 @@ impl InputFrame {
             walk: input.walk,
             jump: input.jump,
             jump_held: input.jump_held,
+            stance: input.stance,
+            // 서버가 받을 값 그대로 예측한다
+            look: input.look.map(Look::rounded),
+            face_look: input.face_look,
+            lean: input.lean.signum(),
             action: input.action,
         }
     }
@@ -201,6 +310,10 @@ impl InputFrame {
             walk: self.walk,
             jump: self.jump,
             jump_held: self.jump_held,
+            stance: self.stance,
+            look: self.look,
+            face_look: self.face_look,
+            lean: self.lean.signum(),
             action: self.action,
         }
     }
@@ -226,9 +339,9 @@ pub enum ServerMsg {
         entity: u64,
         text: String,
     },
-    /// WhoIs에 대한 답: (엔티티, 이름)
+    /// WhoIs에 대한 답: (엔티티, 이름, 외형)
     Names {
-        entries: Vec<(u64, String)>,
+        entries: Vec<(u64, String, Avatar)>,
     },
     /// 내 지갑과 가방 전체
     Wallet {
@@ -284,6 +397,29 @@ pub enum ServerMsg {
     Ground {
         items: Vec<GroundItem>,
     },
+    /// 내 이름과 진행 (바뀔 때와 몇 초마다)
+    Me {
+        name: String,
+        progress: Progress,
+    },
+    /// 친구들과, 대답을 기다리는 부탁
+    Friends {
+        friends: Vec<FriendView>,
+        asks: Vec<AskView>,
+    },
+    Whisper {
+        id: u32,
+        /// 상대 이름
+        name: String,
+        text: String,
+        /// 내가 보낸 말이 전해졌다는 알림
+        mine: bool,
+    },
+    /// 지금 있는 집의 방명록 (이름, 글)
+    Notes {
+        zone: ZoneId,
+        entries: Vec<(String, String)>,
+    },
 }
 
 /// 한 번에 알려 주는 바닥 물건 수
@@ -329,9 +465,50 @@ pub struct EntityState {
     pub climb: Vec3,
     pub on_ground: bool,
     /// 생김새 번호 (클라이언트 팔레트에서 색을 고른다)
-    pub look: u8,
+    /// 외형의 도장과 주민 번호 (avatar::resident_tag). 외형 자체는 WhoIs로 묻는다
+    pub look: u32,
     /// 지금 하고 있는 동작
     pub pose: Pose,
+    pub stance: Stance,
+    pub look_at: Option<Look>,
+    pub face_look: bool,
+    pub lean: i8,
+    pub vault: Option<Vault>,
+}
+
+/// 자세 깃발: 0~1 자세, 2 시선 있음, 3 보는 쪽 향하기, 4 왼쪽 기울이기, 5 오른쪽, 6 넘는 중
+fn stance_flags(stance: Stance, look: bool, face_look: bool, lean: i8, vault: bool) -> u8 {
+    stance.code()
+        | (look as u8) << 2
+        | (face_look as u8) << 3
+        | ((lean < 0) as u8) << 4
+        | ((lean > 0) as u8) << 5
+        | (vault as u8) << 6
+}
+
+/// 깃발에서 기울이기 (둘 다 켜져 있으면 잘못된 값)
+fn lean_of(flags: u8) -> Option<i8> {
+    match flags >> 4 & 3 {
+        0 => Some(0),
+        1 => Some(-1),
+        2 => Some(1),
+        _ => None,
+    }
+}
+
+fn write_look(w: &mut Writer, look: Option<Look>) {
+    if let Some(l) = look {
+        let (yaw, pitch) = l.to_wire();
+        w.u16(yaw).u8(pitch as u8);
+    }
+}
+
+fn read_look(r: &mut Reader, flags: u8) -> Option<Option<Look>> {
+    if flags & 4 == 0 {
+        return Some(None);
+    }
+    let yaw = r.u16()?;
+    Some(Some(Look::from_wire(yaw, r.u8()? as i8)))
 }
 
 fn write_action(w: &mut Writer, a: Action) {
@@ -344,6 +521,7 @@ fn write_action(w: &mut Writer, a: Action) {
         Action::Fish => w.u8(5),
         Action::SitGround => w.u8(6),
         Action::Lie => w.u8(7),
+        Action::Emote(e) => w.u8(8 + e as u8),
     };
 }
 
@@ -357,7 +535,7 @@ fn read_action(r: &mut Reader) -> Option<Action> {
         5 => Action::Fish,
         6 => Action::SitGround,
         7 => Action::Lie,
-        _ => return None,
+        c => Action::Emote(*Emote::ALL.get(c as usize - 8)?),
     })
 }
 
@@ -398,6 +576,14 @@ impl ClientMsg {
                         | (f.jump as u8) << 1
                         | (f.jump_held as u8) << 2
                         | (f.walk as u8) << 3);
+                    w.u8(stance_flags(
+                        f.stance,
+                        f.look.is_some(),
+                        f.face_look,
+                        f.lean,
+                        false,
+                    ));
+                    write_look(&mut w, f.look);
                     write_action(&mut w, f.action);
                 }
                 w
@@ -462,6 +648,41 @@ impl ClientMsg {
                 w.u32(*request).u16(*item).u32(*count);
                 w
             }
+            ClientMsg::SetLook {
+                request,
+                name,
+                avatar,
+            } => {
+                let mut w = header(17);
+                w.u32(*request).string(name);
+                write_avatar(&mut w, avatar);
+                w
+            }
+            ClientMsg::Talk { request, entity } => {
+                let mut w = header(18);
+                w.u32(*request).u64(*entity);
+                w
+            }
+            ClientMsg::Social { request, op, who } => {
+                let mut w = header(19);
+                w.u32(*request).u8(*op as u8).u64(*who);
+                w
+            }
+            ClientMsg::Whisper { request, to, text } => {
+                let mut w = header(20);
+                w.u32(*request).u64(*to).text(text);
+                w
+            }
+            ClientMsg::WriteNote { request, text } => {
+                let mut w = header(21);
+                w.u32(*request).text(text);
+                w
+            }
+            ClientMsg::GiveUp { request, guide } => {
+                let mut w = header(22);
+                w.u32(*request).bool(*guide);
+                w
+            }
             ClientMsg::Take { request, id } => {
                 let mut w = header(16);
                 w.u32(*request).u32(*id);
@@ -502,6 +723,11 @@ impl ClientMsg {
                     if flags > 15 {
                         return None;
                     }
+                    let body = r.u8()?;
+                    if body > 63 {
+                        return None;
+                    }
+                    let look = read_look(&mut r, body)?;
                     let action = read_action(&mut r)?;
                     frames.push(InputFrame {
                         seq: first.checked_add(i as u32)?,
@@ -511,6 +737,10 @@ impl ClientMsg {
                         walk: flags & 8 != 0,
                         jump: flags & 2 != 0,
                         jump_held: flags & 4 != 0,
+                        stance: Stance::from_code(body & 3)?,
+                        look,
+                        face_look: body & 8 != 0,
+                        lean: lean_of(body)?,
                         action,
                     });
                 }
@@ -558,6 +788,33 @@ impl ClientMsg {
                 request: r.u32()?,
                 item: r.u16()?,
                 count: r.u32()?,
+            },
+            17 => ClientMsg::SetLook {
+                request: r.u32()?,
+                name: r.string()?,
+                avatar: read_avatar(&mut r)?,
+            },
+            18 => ClientMsg::Talk {
+                request: r.u32()?,
+                entity: r.u64()?,
+            },
+            19 => ClientMsg::Social {
+                request: r.u32()?,
+                op: *SocialOp::ALL.get(r.u8()? as usize)?,
+                who: r.u64()?,
+            },
+            20 => ClientMsg::Whisper {
+                request: r.u32()?,
+                to: r.u64()?,
+                text: r.text()?,
+            },
+            21 => ClientMsg::WriteNote {
+                request: r.u32()?,
+                text: r.text()?,
+            },
+            22 => ClientMsg::GiveUp {
+                request: r.u32()?,
+                guide: r.bool()?,
             },
             16 => ClientMsg::Take {
                 request: r.u32()?,
@@ -618,8 +875,20 @@ impl ServerMsg {
                         .f32(e.climb.x)
                         .f32(e.climb.z)
                         .bool(e.on_ground)
-                        .u8(e.look)
-                        .u8(e.pose.code());
+                        .u16(e.look as u16)
+                        .u8((e.look >> 16) as u8)
+                        .u8(e.pose.code())
+                        .u8(stance_flags(
+                            e.stance,
+                            e.look_at.is_some(),
+                            e.face_look,
+                            e.lean,
+                            e.vault.is_some(),
+                        ));
+                    write_look(&mut w, e.look_at);
+                    if let Some(v) = &e.vault {
+                        w.vec3(v.to).f32(v.over).f32(v.left);
+                    }
                 }
                 w
             }
@@ -632,8 +901,9 @@ impl ServerMsg {
                 debug_assert!(entries.len() <= MAX_WHOIS);
                 let mut w = header(5);
                 w.u8(entries.len() as u8);
-                for (id, name) in entries {
+                for (id, name, avatar) in entries {
                     w.u64(*id).string(name);
+                    write_avatar(&mut w, avatar);
                 }
                 w
             }
@@ -725,6 +995,44 @@ impl ServerMsg {
                     .u16(score.1);
                 w
             }
+            ServerMsg::Me { name, progress } => {
+                let mut w = header(17);
+                w.string(name);
+                progress.write(&mut w);
+                w
+            }
+            ServerMsg::Friends { friends, asks } => {
+                debug_assert!(friends.len() <= MAX_FRIENDS && asks.len() <= MAX_ASKS);
+                let mut w = header(18);
+                w.u8(friends.len() as u8);
+                for f in friends {
+                    w.u64(f.account).string(&f.name).u8(f.place as u8);
+                }
+                w.u8(asks.len() as u8);
+                for a in asks {
+                    w.bool(a.invite).u64(a.account).string(&a.name);
+                }
+                w
+            }
+            ServerMsg::Whisper {
+                id,
+                name,
+                text,
+                mine,
+            } => {
+                let mut w = header(19);
+                w.u32(*id).string(name).text(text).bool(*mine);
+                w
+            }
+            ServerMsg::Notes { zone, entries } => {
+                debug_assert!(entries.len() <= MAX_NOTES);
+                let mut w = header(20);
+                w.u16(*zone).u8(entries.len() as u8);
+                for (name, text) in entries {
+                    w.string(name).text(text);
+                }
+                w
+            }
             ServerMsg::Ground { items } => {
                 debug_assert!(items.len() <= MAX_GROUND);
                 let mut w = header(16);
@@ -765,7 +1073,7 @@ impl ServerMsg {
                 }
                 let mut entities = Vec::with_capacity(count);
                 for _ in 0..count {
-                    entities.push(EntityState {
+                    let mut e = EntityState {
                         id: r.u64()?,
                         zone: r.u16()?,
                         position: r.vec3()?,
@@ -776,9 +1084,30 @@ impl ServerMsg {
                         jump_buffer: r.f32()?,
                         climb: Vec3::new(r.f32()?, 0.0, r.f32()?),
                         on_ground: r.bool()?,
-                        look: r.u8()?,
+                        look: r.u16()? as u32 | (r.u8()? as u32) << 16,
                         pose: Pose::from_code(r.u8()?)?,
-                    });
+                        stance: Stance::Stand,
+                        look_at: None,
+                        face_look: false,
+                        lean: 0,
+                        vault: None,
+                    };
+                    let body = r.u8()?;
+                    if body > 127 {
+                        return None;
+                    }
+                    e.stance = Stance::from_code(body & 3)?;
+                    e.look_at = read_look(&mut r, body)?;
+                    e.face_look = body & 8 != 0;
+                    e.lean = lean_of(body)?;
+                    if body & 64 != 0 {
+                        e.vault = Some(Vault {
+                            to: r.vec3()?,
+                            over: r.f32()?,
+                            left: r.f32()?,
+                        });
+                    }
+                    entities.push(e);
                 }
                 ServerMsg::Snapshot(Snapshot {
                     tick,
@@ -800,7 +1129,7 @@ impl ServerMsg {
                 }
                 let mut entries = Vec::with_capacity(count);
                 for _ in 0..count {
-                    entries.push((r.u64()?, r.string()?));
+                    entries.push((r.u64()?, r.string()?, read_avatar(&mut r)?));
                 }
                 ServerMsg::Names { entries }
             }
@@ -926,6 +1255,43 @@ impl ServerMsg {
                 }
                 ServerMsg::Ground { items }
             }
+            17 => ServerMsg::Me {
+                name: r.string()?,
+                progress: Progress::read(&mut r)?,
+            },
+            18 => {
+                let mut friends = Vec::new();
+                for _ in 0..r.u8()? {
+                    friends.push(FriendView {
+                        account: r.u64()?,
+                        name: r.string()?,
+                        place: *Whereabouts::ALL.get(r.u8()? as usize)?,
+                    });
+                }
+                let mut asks = Vec::new();
+                for _ in 0..r.u8()? {
+                    asks.push(AskView {
+                        invite: r.bool()?,
+                        account: r.u64()?,
+                        name: r.string()?,
+                    });
+                }
+                ServerMsg::Friends { friends, asks }
+            }
+            19 => ServerMsg::Whisper {
+                id: r.u32()?,
+                name: r.string()?,
+                text: r.text()?,
+                mine: r.bool()?,
+            },
+            20 => {
+                let zone = r.u16()?;
+                let mut entries = Vec::new();
+                for _ in 0..r.u8()? {
+                    entries.push((r.string()?, r.text()?));
+                }
+                ServerMsg::Notes { zone, entries }
+            }
             _ => return None,
         };
         r.is_empty().then_some(msg)
@@ -977,7 +1343,16 @@ mod tests {
             climb: Vec3::new(0.0, 0.0, -1.0),
             on_ground: false,
             look: 3,
-            pose: Pose::Sit,
+            pose: Pose::Emote(Emote::Laugh),
+            stance: Stance::Crouch,
+            look_at: Some(Look::from_wire(40000, -90)),
+            face_look: true,
+            lean: -1,
+            vault: Some(Vault {
+                to: Vec3::new(1.0, 0.0, 2.0),
+                over: 0.95,
+                left: 0.2,
+            }),
         }
     }
 
@@ -999,6 +1374,10 @@ mod tests {
                         walk: false,
                         jump: false,
                         jump_held: true,
+                        stance: Stance::Prone,
+                        look: Some(Look::from_wire(12345, 60)),
+                        face_look: true,
+                        lean: 1,
                         action: Action::Sit(513),
                     },
                     InputFrame {
@@ -1009,7 +1388,11 @@ mod tests {
                         walk: true,
                         jump: true,
                         jump_held: false,
-                        action: Action::Lie,
+                        stance: Stance::Stand,
+                        look: None,
+                        face_look: false,
+                        lean: 0,
+                        action: Action::Emote(Emote::SwayDance),
                     },
                 ],
             },
@@ -1052,12 +1435,67 @@ mod tests {
                 count: 3,
             },
             ClientMsg::Take { request: 19, id: 7 },
+            ClientMsg::SetLook {
+                request: 20,
+                name: "민트".into(),
+                avatar: Avatar::from_seed(5),
+            },
+            ClientMsg::Talk {
+                request: 21,
+                entity: 1 << 40,
+            },
+            ClientMsg::Social {
+                request: 22,
+                op: SocialOp::Decline,
+                who: 9,
+            },
+            ClientMsg::Whisper {
+                request: 23,
+                to: 9,
+                text: "안녕".into(),
+            },
+            ClientMsg::WriteNote {
+                request: 24,
+                text: "집이 예뻐요".into(),
+            },
+            ClientMsg::GiveUp {
+                request: 25,
+                guide: true,
+            },
             ClientMsg::PickUp {
                 request: 14,
                 piece: 3,
             },
         ] {
             assert_eq!(ClientMsg::decode(&m.encode()), Some(m));
+        }
+    }
+
+    #[test]
+    fn fullest_friend_list_and_notes_fit_one_packet() {
+        let name = "가".repeat(MAX_NAME_CHARS);
+        let friends = (0..MAX_FRIENDS as u64)
+            .map(|account| FriendView {
+                account,
+                name: name.clone(),
+                place: Whereabouts::OwnHome,
+            })
+            .collect();
+        let asks = (0..MAX_ASKS as u64)
+            .map(|account| AskView {
+                invite: account == 1,
+                account,
+                name: name.clone(),
+            })
+            .collect();
+        let entries = vec![(name.clone(), "나".repeat(crate::profile::MAX_NOTE_CHARS)); MAX_NOTES];
+        for m in [
+            ServerMsg::Friends { friends, asks },
+            ServerMsg::Notes { zone: 1, entries },
+        ] {
+            let bytes = m.encode();
+            assert!(bytes.len() <= MAX_PACKET, "{}", bytes.len());
+            assert_eq!(ServerMsg::decode(&bytes), Some(m));
         }
     }
 
@@ -1086,7 +1524,10 @@ mod tests {
                 text: "반가워요".into(),
             },
             ServerMsg::Names {
-                entries: vec![(5, "민트".into()), (6, "하늘".into())],
+                entries: vec![
+                    (5, "민트".into(), Avatar::from_seed(3)),
+                    (6, "하늘".into(), Avatar::default()),
+                ],
             },
             ServerMsg::Wallet {
                 coins: 1850,
@@ -1148,6 +1589,20 @@ mod tests {
                     yaw: 0.5,
                 }],
             },
+            ServerMsg::Me {
+                name: "민트".into(),
+                progress: crate::profile::sample().me,
+            },
+            ServerMsg::Whisper {
+                id: 3,
+                name: "하늘".into(),
+                text: "놀러 와요".into(),
+                mine: false,
+            },
+            ServerMsg::Notes {
+                zone: 1042,
+                entries: vec![("하늘".into(), "예뻐요".into())],
+            },
             ServerMsg::Decor {
                 zone: 1042,
                 owner: "민트".into(),
@@ -1203,6 +1658,10 @@ mod tests {
                 walk: false,
                 jump: false,
                 jump_held: true,
+                stance: Stance::Crouch,
+                look: Some(Look::default()),
+                face_look: true,
+                lean: 1,
                 action: Action::Sit(1),
             })
             .collect();
@@ -1234,7 +1693,7 @@ mod tests {
             })
         );
         let entries = (0..MAX_WHOIS as u64)
-            .map(|i| (i, "가".repeat(MAX_NAME_CHARS)))
+            .map(|i| (i, "가".repeat(MAX_NAME_CHARS), Avatar::default()))
             .collect();
         assert!(ServerMsg::Names { entries }.encode().len() <= MAX_PACKET);
     }

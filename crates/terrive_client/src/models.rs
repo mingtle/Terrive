@@ -9,11 +9,22 @@
 
 use terrive_math::{Mat4, Vec3};
 use terrive_render::{MeshData, Renderer, Rgb, Surface, load_glb, load_glb_markers};
+use terrive_shared::avatar::Field;
+use terrive_shared::components::Emote;
 use terrive_shared::map::FurnitureKind;
 
 use crate::components::{NightLight, Part};
 use crate::skeleton::{BONE_COUNT, Bone};
 use terrive_render::Material;
+
+mod boutique;
+mod clay;
+mod hair;
+mod hands;
+mod seam;
+pub mod tailor;
+
+pub use boutique::bow;
 
 const STREET_LAMP: &[u8] = include_bytes!("../../../assets/models/street_lamp.glb");
 const FISH_STALL: &[u8] = include_bytes!("../../../assets/models/fish_stall.glb");
@@ -74,7 +85,6 @@ const PEOPLE: [(&str, &[u8]); 12] = [
         include_bytes!("../../../assets/models/people/male-f.glb"),
     ),
 ];
-const BUILDING_KIT: &[u8] = include_bytes!("../../../assets/models/building_kit.glb");
 const GRASS_TUFT: &[u8] = include_bytes!("../../../assets/models/grass_tuft.glb");
 const FENCE: &[u8] = include_bytes!("../../../assets/models/fence.glb");
 const STEPPING_STONE: &[u8] = include_bytes!("../../../assets/models/stepping_stone.glb");
@@ -194,53 +204,31 @@ pub enum Tint {
     Hat,
     /// 머리카락
     Hair,
+    /// 머리 가닥 몇 개 (브리지)
+    Streak,
+    /// 눈동자 (캐릭터의 왼쪽인지)
+    Eye {
+        left: bool,
+    },
+    /// 다리 살 (타이츠를 신으면 양말 색)
+    Leg,
+    Sock,
+    Shoe,
+    /// 눈썹
+    Brow,
+    /// 이 항목에서 고른 색으로 (밝기 %)
+    Dye(Field, u8),
+    /// 화장: 이 항목의 색을 살색에 섞는 정도 (%)
+    Makeup(Field, u8),
+    /// 볼 화장: 살색에 섞는 정도 (%)
+    Blush(u8),
+    Glasses,
+    Scarf,
+    Backpack,
     /// 건물 벽 색
     Wall,
     /// 건물 지붕 색
     Roof,
-}
-
-/// 칠하는 방식이 붙은 조각
-type TintedPart = (Part, Option<Tint>);
-
-/// 건물 부품 모음: 부품 이름마다 조각들 (게임이 벽에 붙여 조립한다)
-#[derive(Debug, Clone, Default)]
-pub struct Kit {
-    pieces: Vec<(String, Vec<TintedPart>)>,
-}
-
-/// 건물 부품을 칠할 색
-#[derive(Debug, Clone, Copy)]
-pub struct KitColors {
-    pub wall: Rgb,
-    pub roof: Rgb,
-    /// 덧창·처마·차양 색
-    pub accent: Rgb,
-}
-
-impl Kit {
-    /// 부품 하나를 `at` 자리에 놓은 조각들
-    pub fn place(&self, name: &str, at: Mat4, colors: KitColors, out: &mut Vec<Part>) -> bool {
-        let Some((_, parts)) = self.pieces.iter().find(|(n, _)| n == name) else {
-            return false;
-        };
-        for (part, tint) in parts {
-            let mut p = *part;
-            p.local = at * p.local;
-            p.color = match tint {
-                Some(Tint::Wall) => colors.wall,
-                Some(Tint::Roof) => colors.roof,
-                Some(_) => colors.accent,
-                None => p.color,
-            };
-            out.push(p);
-        }
-        true
-    }
-
-    pub fn has(&self, name: &str) -> bool {
-        self.pieces.iter().any(|(n, _)| n == name)
-    }
 }
 
 /// 캐릭터 부위 중 게임이 따로 움직이거나 골라 쓰는 것
@@ -270,14 +258,58 @@ pub enum Feature {
     HairStyle(u8),
     /// 옷 한 벌 (OUTFIT_STYLES의 번호, 사람마다 한 벌만 그린다)
     Outfit(u8),
+    /// 치마 속에 넣어 입은 윗옷과 겉옷의 몸판 (바지에는 골반까지 내려오는 것을 그린다)
+    TuckedOutfit(u8),
+    TuckedOuter(u8),
+    /// 셔츠 깃
+    Collar,
+    /// 옷에 달린 리본·넥타이·끈
+    Trim(u8),
+    /// 아래옷 (avatar의 부품 이름)
+    Bottom(&'static str),
+    /// 다리 살 (긴 바지를 입으면 감춘다)
+    Bare,
+    /// 치마 안에 늘 입는 속바지
+    Under,
+    /// 이 항목에서 이 번호를 고르면 걸치는 것 (겉옷, 신발, 장신구…)
+    Pick(Field, u8),
+    /// 이 항목에서 색을 고르면 그리는 화장
+    Paint(Field),
+    /// 눈동자 속 그림 (그 표정일 때만)
+    Pupil {
+        expr: crate::expression::Expression,
+        kind: u8,
+    },
+    /// 양말: 0 발목까지, 1 정강이, 2 허벅지
+    Sock(u8),
+    /// 볼 화장, 얼굴 장식 (avatar의 번호)
+    Blush(u8),
+    Mark(u8),
+}
+
+impl Feature {
+    /// 넣어 입은 옷도 같은 옷으로 친다 (색과 무늬를 고를 때)
+    pub fn garment(self) -> Feature {
+        match self {
+            Feature::TuckedOutfit(i) => Feature::Outfit(i),
+            Feature::TuckedOuter(n) => Feature::Pick(Field::Outer, n),
+            f => f,
+        }
+    }
 }
 
 /// 머리 모양 이름 (모델의 `opt_hair_<이름>`): 단발 · 긴 생머리 · 포니테일 · 남자 짧은 머리 · 남자 덮은 머리
-pub const HAIR_STYLES: [&str; 5] = ["bob", "long", "pony", "short", "mid"];
+/// 뒤의 다섯은 boutique.rs가 만든다
+pub const HAIR_STYLES: [&str; 16] = [
+    "bob", "long", "pony", "short", "mid", "bun", "twin", "braid", "odango", "cap", "crop",
+    "dandy", "parted", "swept", "spiky", "wolf",
+];
+/// 바지 위로 골반까지 내려오는 겉옷 (치마를 입으면 허리에서 끝난다)
+pub const LONG_OUTERS: [&str; 3] = ["cardigan", "jacket", "gilet"];
 /// 옷 종류 이름 (모델의 `opt_outfit_<이름>`): 세일러복 · 스웨터 차림 · 남자 교복 셔츠 · 후드티
 pub const OUTFIT_STYLES: [&str; 4] = ["sailor", "sweater", "shirt", "hoodie"];
 
-/// 손 모양 (모델의 `hand_<이름>`)
+/// 손 모양. 앞의 셋은 모델에 들어 있고 (`hand_<이름>`), 나머지는 hands.rs가 빚는다
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HandShape {
     /// 살짝 오므린 편 손 (평소)
@@ -287,29 +319,74 @@ pub enum HandShape {
     Fist,
     /// 막대를 쥔 손 (낚싯대, 벽 잡기)
     Grip,
+    /// 손가락을 벌려 활짝 편 손 (손 흔들기, 손 들기)
+    Palm,
+    /// 손가락을 붙여 곧게 편 손 (경례, 박수)
+    Flat,
+    /// 엄지만 세운 주먹 (최고)
+    Thumb,
+    /// 검지만 뻗은 주먹 (가리키기)
+    Point,
+    /// 엄지와 검지로 턱을 받치는 손 (생각하기)
+    Chin,
 }
 
 impl HandShape {
-    pub const ALL: [HandShape; 3] = [HandShape::Open, HandShape::Fist, HandShape::Grip];
+    /// 모델 파일에 들어 있는 것
+    pub const BUNDLED: [HandShape; 3] = [HandShape::Open, HandShape::Fist, HandShape::Grip];
+    /// hands.rs가 빚는 것
+    pub const SCULPTED: [HandShape; 5] = [
+        HandShape::Palm,
+        HandShape::Flat,
+        HandShape::Thumb,
+        HandShape::Point,
+        HandShape::Chin,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             HandShape::Open => "open",
             HandShape::Fist => "fist",
             HandShape::Grip => "grip",
+            HandShape::Palm => "palm",
+            HandShape::Flat => "flat",
+            HandShape::Thumb => "thumb",
+            HandShape::Point => "point",
+            HandShape::Chin => "chin",
         }
     }
 
-    /// 지금 동작에 맞는 손
-    pub fn for_motion(blend: &crate::skeleton::Blend) -> HandShape {
+    /// 지금 동작에 맞는 [왼손, 오른손]
+    pub fn for_motion(blend: &crate::skeleton::Blend) -> [HandShape; 2] {
+        use HandShape::*;
         if blend.climb > 0.5 || blend.fish > 0.5 {
-            HandShape::Grip
-        } else if blend.wave + blend.clap + blend.dance + blend.resting() + blend.air > 0.5 {
-            HandShape::Open
-        } else if blend.speed > 3.5 {
-            HandShape::Fist
+            return [Grip; 2];
+        }
+        if blend.wave > 0.5 {
+            return [Open, Palm];
+        }
+        if blend.clap > 0.5 {
+            return [Flat; 2];
+        }
+        if blend.emote > 0.5
+            && let Some((e, _)) = blend.emote_now
+        {
+            return match e {
+                Emote::Salute => [Flat; 2],
+                Emote::ThumbsUp => [Open, Thumb],
+                Emote::Point => [Open, Point],
+                Emote::Think => [Open, Chin],
+                Emote::Cheer | Emote::StepDance => [Fist; 2],
+                Emote::HandsUp | Emote::SwayDance | Emote::Stretch => [Palm; 2],
+                Emote::Heart => [Flat; 2],
+                _ => [Open; 2],
+            };
+        }
+        let still = blend.prone + blend.vault + blend.dance + blend.resting() + blend.air > 0.5;
+        if blend.speed > 3.5 && !still {
+            [Fist; 2]
         } else {
-            HandShape::Open
+            [Open; 2]
         }
     }
 }
@@ -326,7 +403,7 @@ impl Feature {
             .and_then(|(_, rest)| HAIR_STYLES.iter().position(|s| rest.starts_with(s)))
         {
             Feature::HairStyle(i as u8)
-        } else if let Some(shape) = HandShape::ALL
+        } else if let Some(shape) = HandShape::BUNDLED
             .into_iter()
             .find(|h| name.contains(&format!("hand_{}_", h.name())))
         {
@@ -374,10 +451,14 @@ pub struct CharacterRig {
     pub pivots: [Vec3; BONE_COUNT],
     /// 머리 꼭대기 높이 (이름표 자리)
     pub height: f32,
+    /// 얼굴 막대와 날개·꼬리가 움직일 뼈를 둘 자리
+    pub marks: crate::face::Marks,
     /// 두 눈 가운데 (깜빡일 때 이 높이를 중심으로 납작해진다)
     pub eye_center: Vec3,
     /// 사람마다 다르게 칠하는 부위(tint)를 어떻게 칠할지
     pub paint: Paint,
+    /// 머리 모양마다 정수리 옆이 단발보다 부푼 정도 (1이면 같다): 머리띠와 모자가 파묻히지 않게
+    pub puff: Vec<f32>,
     /// 이 모델에 든 머리 모양들 (HAIR_STYLES 번호, 첫째가 기본)
     pub hair_styles: Vec<u8>,
     /// 이 모델에 든 옷 종류들 (OUTFIT_STYLES 번호, 첫째가 기본)
@@ -390,8 +471,6 @@ pub enum Paint {
     /// tint 부위는 그 사람의 색 그대로 (마을 사람 모델)
     #[default]
     Look,
-    /// 모델에 칠해진 색 그대로 (내 캐릭터)
-    Own,
     /// 모델의 색을 그 사람의 색 쪽으로 바꿔 칠한다 (주인공 모델로 그리는 마을 사람)
     Recolor,
 }
@@ -402,9 +481,11 @@ impl Default for CharacterRig {
             parts: Vec::new(),
             pivots: crate::skeleton::default_pivots(),
             height: 2.0,
+            marks: Default::default(),
             eye_center: Vec3::new(0.0, 1.41, 0.385),
             paint: Paint::Look,
             hair_styles: Vec::new(),
+            puff: vec![1.0; HAIR_STYLES.len()],
             outfits: Vec::new(),
         }
     }
@@ -473,17 +554,14 @@ impl CharacterRig {
 #[derive(Default, Clone)]
 pub struct Models {
     pub character: Option<CharacterRig>,
-    /// 내 캐릭터 모델
-    pub heroine: Option<CharacterRig>,
     /// 마을 사람 모델 여럿 (사람마다 하나를 고른다)
     pub people: Vec<CharacterRig>,
-    /// 마을 사람 모델마다 여자인지 (여자는 주인공 모델을 바꿔 칠해 그린다)
-    people_female: Vec<bool>,
     /// 주인공 모델을 사람마다 바꿔 칠하는 마을 사람용
     pub townsgirl: Option<CharacterRig>,
     /// 남자 마을 사람용 (같은 만화풍 남자 모델을 사람마다 바꿔 칠한다)
     pub townsboy: Option<CharacterRig>,
-    pub building_kit: Kit,
+    /// 머리 장식
+    pub gear: Vec<crate::gear::Gear>,
     pub grass_tuft: Asset,
     pub bush: Asset,
     pub bush_flowers: Asset,
@@ -497,36 +575,38 @@ pub struct Models {
 
 impl Models {
     pub fn upload(renderer: &mut Renderer) -> Self {
-        let heroine = rig(renderer, "girl_a", GIRL_A).map(|(mut r, bounds)| {
-            r.fit_pivots(&bounds);
-            r.read_pivots(GIRL_A);
-            r.paint = Paint::Own;
-            r
-        });
-        let (people, people_female): (Vec<_>, Vec<_>) = PEOPLE
+        let mut groups = [("girl_a", GIRL_A), ("boy_a", BOY_A)]
+            .map(|(label, bytes)| read_groups(label, bytes).unwrap_or_default());
+        let [girl, boy] = &mut groups;
+        let [girl_marks, boy_marks] = tailor::fit(girl, boy);
+        let [girl, boy] = groups;
+        let mut person = |groups: tailor::Groups, bytes, marks| {
+            let hair = hair_sides(&groups);
+            build_rig(renderer, groups).map(|(mut r, bounds)| {
+                r.fit_pivots(&bounds);
+                r.read_pivots(bytes);
+                r.paint = Paint::Recolor;
+                r.marks = marks;
+                r.puff = puffs(&hair, r.height, r.eye_center.y);
+                r
+            })
+        };
+        let townsgirl = person(girl, GIRL_A, girl_marks);
+        let townsboy = person(boy, BOY_A, boy_marks);
+        let people: Vec<_> = PEOPLE
             .iter()
             .filter_map(|(label, bytes)| {
                 let (mut r, bounds) = rig(renderer, label, bytes)?;
                 r.fit_pivots(&bounds);
-                Some((r, label.starts_with("female")))
+                Some(r)
             })
-            .unzip();
+            .collect();
         Self {
             character: rig(renderer, "character", CHARACTER).map(|(r, _)| r),
-            townsgirl: heroine.clone().map(|r| CharacterRig {
-                paint: Paint::Recolor,
-                ..r
-            }),
-            townsboy: rig(renderer, "boy_a", BOY_A).map(|(mut r, bounds)| {
-                r.fit_pivots(&bounds);
-                r.read_pivots(BOY_A);
-                r.paint = Paint::Recolor;
-                r
-            }),
-            heroine,
+            townsgirl,
+            townsboy,
+            gear: crate::gear::upload(renderer),
             people,
-            people_female,
-            building_kit: kit(renderer, "building_kit", BUILDING_KIT),
             grass_tuft: asset(renderer, "grass_tuft", GRASS_TUFT),
             // 덤불은 사진 잎 카드로 (trees.rs)
             bush: leaf_bush(renderer, 0x6275_7368, [0.9, 1.0, 0.85]),
@@ -565,7 +645,7 @@ impl Models {
 }
 
 /// 합칠 수 있는 조각인지 가르는 열쇠: 색, 외곽선, 밤 불빛, 색 바꾸기
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct Look {
     color: Rgb,
     outline: bool,
@@ -593,7 +673,13 @@ fn look_of(full: &str, color: Rgb) -> Look {
         } else {
             NightLight::None
         },
-        tint: if name.contains("tint_skin") {
+        tint: if name.contains("acc_glasses") {
+            Some(Tint::Glasses)
+        } else if name.contains("acc_scarf") {
+            Some(Tint::Scarf)
+        } else if name.contains("acc_backpack") {
+            Some(Tint::Backpack)
+        } else if name.contains("tint_skin") || name.contains("face_mat_skin") {
             Some(Tint::Skin)
         } else if name.contains("tint_outfit") {
             Some(Tint::Outfit)
@@ -707,23 +793,76 @@ fn merge(parts: Vec<terrive_render::ModelPart>) -> Vec<(Look, MeshData)> {
 /// 캐릭터 모델: 뼈 이름이 붙은 부위만 쓴다. 부위마다 크기(뼈, 최소, 최대)도 돌려준다.
 type PartBounds = Vec<(Bone, Vec3, Vec3)>;
 
-fn rig(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Option<(CharacterRig, PartBounds)> {
-    let model = match load_glb(bytes) {
-        Ok(m) => m,
+/// 머리 모양마다 귀 위쪽 옆 단면에 놓인 머리카락 자리들
+fn hair_sides(groups: &tailor::Groups) -> Vec<Vec<Vec3>> {
+    let mut out = vec![Vec::new(); HAIR_STYLES.len()];
+    for (l, m) in groups {
+        if let Feature::HairStyle(i) = l.feature
+            && l.tint == Some(Tint::Hair)
+        {
+            out[i as usize].extend(m.positions().iter().filter(|p| p.z.abs() < 0.05));
+        }
+    }
+    out
+}
+
+/// 머리 장식을 얹는 공보다 머리카락이 얼마나 더 부풀었는지 (머리띠가 지나는 비스듬한 위쪽에서 잰다)
+fn puffs(hair: &[Vec<Vec3>], height: f32, eye: f32) -> Vec<f32> {
+    /// 장식이 맞게 얹히는 단발의 부피
+    const SNUG: f32 = 0.985;
+    let r = (height - eye).max(0.05) * 0.81;
+    hair.iter()
+        .map(|points| {
+            let mut far: Vec<f32> = points
+                .iter()
+                .map(|p| Vec3::new(p.x, p.y - (height - r), 0.0) * (1.0 / r))
+                .filter(|q| q.x.abs() > 0.45 && q.y > 0.15 && q.length() < 1.35)
+                .map(|q| q.length())
+                .collect();
+            if far.len() < 12 {
+                return 1.0;
+            }
+            far.sort_unstable_by(f32::total_cmp);
+            (far[far.len() * 19 / 20] / SNUG).clamp(1.0, 1.10)
+        })
+        .collect()
+}
+
+fn read_groups(label: &str, bytes: &[u8]) -> Option<tailor::Groups> {
+    match load_glb(bytes) {
+        Ok(m) => Some(merge(m)),
         Err(e) => {
             eprintln!("[models] {label} 모델을 읽지 못함 (기본 도형으로 그림): {e}");
-            return None;
+            None
         }
-    };
+    }
+}
+
+fn rig(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Option<(CharacterRig, PartBounds)> {
+    build_rig(renderer, read_groups(label, bytes)?)
+}
+
+fn build_rig(
+    renderer: &mut Renderer,
+    groups: tailor::Groups,
+) -> Option<(CharacterRig, PartBounds)> {
     let mut rig = CharacterRig::default();
     let mut bounds = Vec::new();
     let mut eyes: Option<(Vec3, Vec3)> = None;
-    for (look, mesh) in merge(model) {
+    for (look, mesh) in groups {
         let Some(bone) = look.bone else {
             continue;
         };
         if let Some((lo, hi)) = mesh.bounds() {
-            bounds.push((bone, lo, hi));
+            // 덧붙인 장식·꼬리는 관절 자리를 재는 데 넣지 않는다 (머리 높이가 달라지지 않게)
+            let added = match look.feature {
+                Feature::HairStyle(i) => i > 0,
+                Feature::Pick(..) | Feature::Paint(_) | Feature::Pupil { .. } => true,
+                _ => false,
+            };
+            if !added {
+                bounds.push((bone, lo, hi));
+            }
             // 눈 가운데(깜빡임 중심)는 평소 얼굴의 뜬 눈으로 잰다
             let neutral_eye = Feature::Face {
                 expr: crate::expression::Expression::Neutral,
@@ -777,78 +916,21 @@ fn rig(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Option<(CharacterR
 }
 
 impl Models {
-    /// 이 사람의 캐릭터 모델: 마을 사람 모델 중 생김새로 하나를 고른다
-    /// 내 캐릭터(mine)는 따로 만든 모델로 그린다.
-    pub fn rig_for(
-        &self,
-        look: &crate::components::CharacterLook,
-        mine: bool,
-    ) -> Option<&CharacterRig> {
-        if mine && self.heroine.is_some() {
-            return self.heroine.as_ref();
-        }
-        if self.people.is_empty() {
-            return self.character.as_ref();
-        }
-        let i = (crate::character::look_index(look) as usize) % self.people.len();
-        // 여자 마을 사람은 주인공과 같은 만화풍 모델을 그 사람의 색으로
-        let anime = if self.people_female.get(i) == Some(&true) {
+    /// 이 사람의 캐릭터 모델: 외형에서 고른 몸. 만화풍 모델이 없으면 있는 것 가운데 하나
+    pub fn rig_for(&self, look: &crate::components::CharacterLook) -> Option<&CharacterRig> {
+        let anime = if look.body == 0 {
             self.townsgirl.as_ref()
         } else {
             self.townsboy.as_ref()
         };
-        if anime.is_some() {
-            return anime;
-        }
-        self.people.get(i)
-    }
-}
-
-/// 건물 부품 모음: 조각을 부품 이름("부품__설명"의 앞)별로 나눠 합친다
-fn kit(renderer: &mut Renderer, label: &str, bytes: &[u8]) -> Kit {
-    let model = match load_glb(bytes) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("[models] {label} 모델을 읽지 못함 (기본 도형으로 그림): {e}");
-            return Kit::default();
-        }
-    };
-    let mut kit = Kit::default();
-    for (name, parts) in split_pieces(model) {
-        let parts = merge(parts)
-            .into_iter()
-            .map(|(look, mesh)| {
-                (
-                    Part {
-                        mesh: renderer.upload_mesh(&mesh),
-                        local: Mat4::IDENTITY,
-                        color: look.color,
-                        outline: look.outline,
-                        night: look.night,
-                        surface: look.surface,
-                        material: look.material,
-                    },
-                    look.tint,
-                )
+        anime
+            .or_else(|| {
+                let n = self.people.len().max(1);
+                self.people
+                    .get(crate::character::look_index(look) as usize % n)
             })
-            .collect();
-        kit.pieces.push((name, parts));
+            .or(self.character.as_ref())
     }
-    kit
-}
-
-fn split_pieces(
-    model: Vec<terrive_render::ModelPart>,
-) -> Vec<(String, Vec<terrive_render::ModelPart>)> {
-    let mut pieces: Vec<(String, Vec<terrive_render::ModelPart>)> = Vec::new();
-    for p in model {
-        let name = p.name.split("__").next().unwrap_or("").to_string();
-        match pieces.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, list)) => list.push(p),
-            None => pieces.push((name, vec![p])),
-        }
-    }
-    pieces
 }
 
 /// 잎 카드 덤불 (높이 약 1m)
@@ -936,26 +1018,6 @@ mod tests {
         assert!(rug.iter().all(|(l, _)| !l.outline));
     }
 
-    /// 건물 부품: 조립에 쓰는 부품이 다 있고, 창문 틀은 밤에 켜지지 않는다 (유리만 켜짐)
-    #[test]
-    fn building_kit_has_pieces() {
-        let pieces = split_pieces(load_glb(BUILDING_KIT).unwrap());
-        for name in crate::scenery::KIT_PIECES {
-            assert!(pieces.iter().any(|(n, _)| n == name), "{name}");
-        }
-        let (_, window) = pieces.iter().find(|(n, _)| n == "house_window").unwrap();
-        let groups = merge(window.clone());
-        let lit = groups
-            .iter()
-            .filter(|(l, _)| l.night == NightLight::Window)
-            .count();
-        assert_eq!(lit, 1);
-        let (_, roof) = pieces.iter().find(|(n, _)| n == "gable_roof").unwrap();
-        let groups = merge(roof.clone());
-        assert!(groups.iter().any(|(l, _)| l.tint == Some(Tint::Wall)));
-        assert!(groups.iter().any(|(l, _)| l.tint == Some(Tint::Roof)));
-    }
-
     /// 캐릭터 부위는 모두 뼈에 붙어 있고, 뼈 11개가 다 쓰이며, 피부·옷·바지·모자를 칠할 수 있다
     /// 주인공 모델: 치마는 치마 뼈와 두 허벅지 사이에서 휘고, 머리카락은 머리와 머리카락 뼈 사이에서 휜다
     #[test]
@@ -1019,6 +1081,44 @@ mod tests {
         };
         assert_eq!(styles(GIRL_A), ["bob", "long", "pony"]);
         assert_eq!(styles(BOY_A), ["short", "mid"]);
+        // 재단사를 거치면 두 몸 모두 고를 수 있는 머리 모양이 다 있다
+        let mut girl = merge(load_glb(GIRL_A).unwrap());
+        let mut boy = merge(load_glb(BOY_A).unwrap());
+        tailor::fit(&mut girl, &mut boy);
+        use terrive_shared::avatar::{Avatar, Field};
+        for (body, groups) in [(0, &girl), (1, &boy)] {
+            let a = Avatar::DEFAULT.with(Field::Body, body);
+            let has = |f: Feature| groups.iter().any(|(l, _)| l.feature == f);
+            for (name, part, _) in a.choices(Field::Hair) {
+                let i = HAIR_STYLES.iter().position(|s| s == part).unwrap();
+                assert!(has(Feature::HairStyle(i as u8)), "{body} {name}");
+            }
+            // 만두 머리와 똥머리는 짧은 머리보다 위로 솟는다
+            let top = |style: &str| {
+                let i = HAIR_STYLES.iter().position(|s| *s == style).unwrap();
+                groups
+                    .iter()
+                    .filter(|(l, _)| l.feature == Feature::HairStyle(i as u8))
+                    .filter_map(|(_, m)| m.bounds())
+                    .fold(0.0f32, |t, (_, hi)| t.max(hi.y))
+            };
+            for up in ["bun", "odango"] {
+                assert!(top(up) > top("bob") + 0.02, "{body} {up}");
+            }
+            for left in [true, false] {
+                let tint = Some(Tint::Eye { left });
+                assert!(groups.iter().any(|(l, _)| l.tint == tint));
+            }
+            for n in 1..a.count(Field::Blush) {
+                assert!(has(Feature::Blush(n)), "볼 {n}");
+            }
+            for n in 1..a.count(Field::Mark) {
+                assert!(has(Feature::Mark(n)), "얼굴 장식 {n}");
+            }
+            for tint in [Tint::Sock, Tint::Shoe, Tint::Streak] {
+                assert!(groups.iter().any(|(l, _)| l.tint == Some(tint)), "{tint:?}");
+            }
+        }
         // 옷 두 벌씩 (여자: 세일러복·스웨터, 남자: 셔츠·후드티): 양손 소매와 몸판이 다 있다
         for (model, outfits) in [(GIRL_A, 0..2), (BOY_A, 2..4)] {
             let groups = merge(load_glb(model).unwrap());
@@ -1051,7 +1151,7 @@ mod tests {
         for tint in [Tint::Skin, Tint::Hair, Tint::Outfit, Tint::Pants] {
             assert!(groups.iter().any(|(l, _)| l.tint == Some(tint)), "{tint:?}");
         }
-        for shape in HandShape::ALL {
+        for shape in HandShape::BUNDLED {
             let parts: Vec<_> = groups
                 .iter()
                 .filter(|(l, _)| l.feature == Feature::Hand(shape))

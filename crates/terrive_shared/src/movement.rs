@@ -4,7 +4,7 @@
 use terrive_core::ecs::World;
 use terrive_math::{Vec3, lerp_angle};
 
-use crate::components::{Action, InZone, Motion, MoveInput, Mover, Transform};
+use crate::components::{Action, InZone, Motion, MoveInput, Mover, Stance, Transform, Vault};
 use crate::map::{
     Nearby, Rect, SEAT_REACH, SharedMap, Solid, WorldMap, ZoneDef, ZoneId, ZoneKind,
     horizontal_distance,
@@ -132,6 +132,16 @@ fn step_near(
         dir
     };
 
+    motion.look = input.look;
+    motion.lean = input.lean;
+    motion.face_look = input.face_look && input.look.is_some();
+
+    // 장애물을 넘는 중: 끝날 때까지 다른 입력은 받지 않는다
+    if let Some(v) = motion.vault {
+        vault(t, motion, v, dt);
+        return;
+    }
+
     // 동작: 움직이거나 뛰면 취소. 앉기는 가까운 자리에 몸을 맞추고 이번 틱 이동을 끝낸다.
     let wants_move = dir.length() > 0.01 || input.jump;
     motion.action = if wants_move {
@@ -151,19 +161,37 @@ fn step_near(
                 motion.velocity = Vec3::ZERO;
                 motion.ground_speed = 0.0;
                 motion.on_ground = true;
+                motion.stance = Stance::Stand;
                 return;
             }
             _ => motion.action = Action::None,
         }
     }
 
-    let speed = if input.run {
-        mover.run_speed
-    } else if input.walk {
-        mover.stroll_speed
+    // 자세: 웅크리거나 엎드려 있으면 느리다. 동작을 하는 동안은 선 자세로 본다
+    motion.stance = if motion.action == Action::None {
+        input.stance
     } else {
-        mover.walk_speed
+        Stance::Stand
     };
+    // 보는 쪽을 향한 채로는 앞으로 갈 때만 달리고, 뒷걸음은 조금 느리다
+    let ahead = match (motion.face_look, input.look) {
+        (true, Some(l)) => dir.dot(Vec3::new(l.yaw.sin(), 0.0, l.yaw.cos())),
+        _ => dir.length(),
+    };
+    let run = input.run && ahead > 0.4 * dir.length();
+    let mut speed = match motion.stance {
+        Stance::Stand if run => mover.run_speed,
+        Stance::Stand if input.walk => mover.stroll_speed,
+        Stance::Stand => mover.walk_speed,
+        Stance::Crouch if run => mover.crouch_run_speed,
+        Stance::Crouch => mover.crouch_speed,
+        Stance::Prone if run => mover.prone_run_speed,
+        Stance::Prone => mover.prone_speed,
+    };
+    if ahead < -0.3 {
+        speed *= 0.8;
+    }
 
     let radius = mover.body_radius;
     let floor_before = floor_at(t.position, &near.solids);
@@ -194,8 +222,23 @@ fn step_near(
         motion.velocity + change.normalize() * most
     };
     motion.velocity.y = 0.0;
-    if dir.length() > 0.01 {
-        let turn = if grounded { TURN_RATE } else { AIR_TURN_RATE };
+    if let Some(look) = input.look.filter(|_| motion.face_look) {
+        if dir.length() > 0.01 {
+            t.yaw = lerp_angle(t.yaw, look.yaw, (TURN_RATE * dt).min(1.0));
+        } else {
+            // 서 있을 때는 고개와 윗몸이 먼저 보고, 많이 돌아가면 발을 옮겨 따라 돈다
+            let off = angle_between(t.yaw, look.yaw);
+            let over = off.abs() - TWIST_LIMIT;
+            if over > 0.0 {
+                t.yaw += over.min(TURN_IN_PLACE * dt).copysign(off);
+            }
+        }
+    } else if dir.length() > 0.01 {
+        let turn = match motion.stance {
+            Stance::Prone => 4.0,
+            _ if grounded => TURN_RATE,
+            _ => AIR_TURN_RATE,
+        };
         t.yaw = lerp_angle(t.yaw, dir.x.atan2(dir.z), (turn * dt).min(1.0));
     }
     let before = t.position;
@@ -213,6 +256,19 @@ fn step_near(
         && let Some(wall) = wall_ahead(t.position, radius, dir, &near.solids)
     {
         start_climb(t, motion, wall);
+        return;
+    }
+    // 허리 높이 장애물 앞이면 뛰는 대신 짚고 넘는다
+    if motion.jump_buffer > 0.0
+        && grounded
+        && let Some(v) = vault_ahead(t.position, radius, dir, motion.velocity, def, near, extra)
+    {
+        motion.vault = Some(v);
+        motion.jump_buffer = 0.0;
+        motion.vertical_speed = 0.0;
+        motion.on_ground = false;
+        let d = v.to - t.position;
+        t.yaw = d.x.atan2(d.z);
         return;
     }
     if motion.jump_buffer > 0.0 && grounded {
@@ -284,6 +340,144 @@ fn step_near(
     }
 }
 
+/// 서서 볼 때 윗몸만 돌리는 한계 (라디안)과, 넘으면 발을 옮겨 도는 빠르기 (rad/s)
+const TWIST_LIMIT: f32 = 0.95;
+const TURN_IN_PLACE: f32 = 5.0;
+
+/// a에서 b로 가는 가장 짧은 각도 (-π..π)
+fn angle_between(a: f32, b: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (b - a + PI).rem_euclid(TAU) - PI
+}
+
+/// 짚고 넘을 수 있는 높이 (발에서)
+const VAULT_MIN: f32 = 0.7;
+const VAULT_MAX: f32 = 1.6;
+/// 이만큼 앞의 장애물까지 본다 (빠를수록 조금 더)
+const VAULT_REACH: f32 = 0.55;
+/// 이보다 얇으면 넘어가고, 두꺼우면 위에 올라선다
+const VAULT_THICK: f32 = 1.3;
+/// 넘는 데 걸리는 시간 (초), 올라서는 시간
+pub const VAULT_TIME: f32 = 0.6;
+/// 넘는 동안의 진행 (0~1)
+pub fn vault_progress(v: &Vault) -> f32 {
+    (1.0 - v.left / VAULT_TIME).clamp(0.0, 1.0)
+}
+
+/// 가는 쪽 바로 앞에 넘을 수 있는 장애물이 있으면 어디로 넘을지
+fn vault_ahead(
+    p: Vec3,
+    radius: f32,
+    dir: Vec3,
+    velocity: Vec3,
+    zone: &ZoneDef,
+    near: &Nearby,
+    extra: &[Rect],
+) -> Option<Vault> {
+    if dir.length() < 0.3 {
+        return None;
+    }
+    let dir = dir.normalize();
+    let reach = radius + VAULT_REACH + velocity.length() * 0.06;
+    let (solid, hit) = near
+        .solids
+        .iter()
+        .filter(|s| matches!(s.roof, crate::map::Roof::Flat(_)))
+        .filter(|s| (VAULT_MIN..=VAULT_MAX).contains(&(s.peak() - p.y)))
+        .filter_map(|s| Some((s, enter_exit(&s.rect, p, dir)?)))
+        .filter(|(_, (enter, _))| (0.0..=reach).contains(enter))
+        .min_by(|a, b| a.1.0.total_cmp(&b.1.0))?;
+    let top = solid.peak();
+    let clear = |q: Vec3| {
+        let far = |r: &Rect| {
+            let (cx, cz) = r.clamp(q.x, q.z);
+            (q.x - cx).hypot(q.z - cz) >= radius - 0.02
+        };
+        q.x.abs() < zone.half_x - 1.0
+            && q.z.abs() < zone.half_z - 1.0
+            && near
+                .circles
+                .iter()
+                .all(|(c, r)| horizontal_distance(*c, q) > r + radius)
+            && near.boxes.iter().chain(extra).all(far)
+            && near
+                .solids
+                .iter()
+                .all(|s| s.peak() <= q.y + STEP || far(&s.rect))
+    };
+    let thick = hit.1 - hit.0;
+    let over = p + dir * (hit.1 + radius + 0.1);
+    let over = Vec3::new(over.x, floor_at(p, &near.solids).min(p.y), over.z);
+    if thick < VAULT_THICK && clear(over) {
+        return Some(Vault {
+            to: over,
+            over: top,
+            left: VAULT_TIME,
+        });
+    }
+    // 두꺼우면 위에 올라선다
+    let on = p + dir * (hit.0 + (thick * 0.5).min(radius + 0.2));
+    let on = Vec3::new(on.x, top, on.z);
+    clear(on).then_some(Vault {
+        to: on,
+        over: top,
+        left: VAULT_TIME,
+    })
+}
+
+/// 반직선이 사각형에 들어가고 나오는 거리
+fn enter_exit(r: &Rect, p: Vec3, dir: Vec3) -> Option<(f32, f32)> {
+    let mut span = (f32::MIN, f32::MAX);
+    for (o, d, lo, hi) in [
+        (p.x, dir.x, r.min_x, r.max_x),
+        (p.z, dir.z, r.min_z, r.max_z),
+    ] {
+        if d.abs() < 1e-5 {
+            if o < lo || o > hi {
+                return None;
+            }
+            continue;
+        }
+        let (a, b) = ((lo - o) / d, (hi - o) / d);
+        span = (span.0.max(a.min(b)), span.1.min(a.max(b)));
+    }
+    (span.0 <= span.1).then_some(span)
+}
+
+/// 넘기 한 틱: 짚고 올라가 (앞 절반) 넘어서 내려선다. 남은 시간만큼씩 나눠 가므로 시작점이 필요 없다
+fn vault(t: &mut Transform, motion: &mut Motion, mut v: Vault, dt: f32) {
+    let toward = |now: f32, goal: f32, left: f32| {
+        if left <= dt {
+            goal
+        } else {
+            now + (goal - now) * (dt / left)
+        }
+    };
+    let before = t.position;
+    // 앞 45%는 올라가고, 65%부터 내려온다
+    let up = v.left - VAULT_TIME * 0.55;
+    if up > 0.0 {
+        t.position.y = toward(t.position.y, v.over, up);
+    } else if v.left < VAULT_TIME * 0.35 {
+        t.position.y = toward(t.position.y, v.to.y, v.left);
+    }
+    t.position.x = toward(t.position.x, v.to.x, v.left);
+    t.position.z = toward(t.position.z, v.to.z, v.left);
+    let mut flat = v.to - before;
+    flat.y = 0.0;
+    motion.velocity = if v.left > dt {
+        flat * (1.0 / v.left)
+    } else {
+        // 넘던 기세로 이어 걷는다
+        motion.velocity
+    };
+    motion.ground_speed = motion.velocity.length();
+    motion.vertical_speed = 0.0;
+    v.left -= dt;
+    motion.on_ground = v.left <= 0.0;
+    motion.vault = (v.left > 0.0).then_some(v);
+}
+
 /// 이만큼 낮은 턱은 걸어서 올라선다
 const STEP: f32 = 0.35;
 /// 벽을 오르는 빠르기, 옆으로 옮기는 빠르기 (m/s)
@@ -350,6 +544,7 @@ fn wall_ahead(p: Vec3, radius: f32, dir: Vec3, solids: &[Solid]) -> Option<Wall>
 
 fn start_climb(t: &mut Transform, motion: &mut Motion, wall: Wall) {
     motion.climb = wall.normal;
+    motion.stance = Stance::Stand;
     motion.velocity = Vec3::ZERO;
     motion.vertical_speed = 0.0;
     motion.jump_buffer = 0.0;
@@ -971,6 +1166,83 @@ mod tests {
         let t = *w.get::<Transform>(e).unwrap();
         assert!((t.position.y - 0.5).abs() < 1e-3, "벤치 위: {t:?}");
         assert!(w.get::<Motion>(e).unwrap().on_ground);
+    }
+
+    /// 울타리 앞에서 점프하면 짚고 넘고, 차 앞에서는 위에 올라선다. 예측을 중간부터 다시 해도 같다
+    #[test]
+    fn vaults_over_thin_and_onto_thick() {
+        let run = |solid: Solid| {
+            let mut zone = open_field();
+            zone.solids.push(solid);
+            let jump = MoveInput {
+                jump: true,
+                ..walk(0.0, 1.0)
+            };
+            let (mut w, e) = world_with(map_with(zone, vec![]), jump);
+            w.insert(
+                e,
+                Motion {
+                    on_ground: true,
+                    ..Default::default()
+                },
+            );
+            run_ticks(&mut w, 1);
+            let v = w.get::<Motion>(e).unwrap().vault.expect("넘기 시작");
+            w.insert(e, walk(0.0, 1.0));
+            let mut peak = 0.0f32;
+            while w.get::<Motion>(e).unwrap().vault.is_some() {
+                run_ticks(&mut w, 1);
+                peak = peak.max(w.get::<Transform>(e).unwrap().position.y);
+            }
+            let p = w.get::<Transform>(e).unwrap().position;
+            assert!((p - v.to).length() < 1e-3, "{p:?} {v:?}");
+            assert!(peak <= solid.peak() + 1e-3);
+            assert!(w.get::<Motion>(e).unwrap().ground_speed > 0.5);
+            p
+        };
+        let p = run(Solid::flat(Rect::new(-5.0, 0.6, 5.0, 0.8), 0.95, false));
+        assert!(p.z > 1.1 && p.y == 0.0, "{p:?}");
+        let p = run(Solid::flat(Rect::new(-1.0, 0.6, 1.0, 5.0), 1.45, false));
+        assert!((p.y - 1.45).abs() < 1e-3, "{p:?}");
+    }
+
+    /// 웅크리면 느리고, 엎드리면 더 느리다. 보는 쪽을 향하면 뒷걸음질해도 몸은 그대로다
+    #[test]
+    fn stances_and_facing() {
+        let dist = |input: MoveInput| {
+            let (mut w, e) = world_with(map_with(open_field(), vec![]), input);
+            run_ticks(&mut w, 60);
+            let t = *w.get::<Transform>(e).unwrap();
+            (t.position.length(), t.yaw)
+        };
+        let with = |stance, run| MoveInput {
+            stance,
+            run,
+            ..walk(0.0, 1.0)
+        };
+        let stand = dist(with(Stance::Stand, false)).0;
+        let crouch = dist(with(Stance::Crouch, false)).0;
+        let fast = dist(with(Stance::Crouch, true)).0;
+        let prone = dist(with(Stance::Prone, false)).0;
+        assert!(stand > fast && fast > crouch && crouch > prone && prone > 0.5);
+        let look = Some(crate::components::Look::default().rounded());
+        let (back, yaw) = dist(MoveInput {
+            look,
+            face_look: true,
+            run: true,
+            ..walk(0.0, -1.0)
+        });
+        assert!(yaw.abs() < 1e-3 && back < stand, "뒷걸음: {back} {yaw}");
+        // 서서 뒤를 보면 몸이 따라 돌되, 윗몸으로 볼 수 있는 만큼은 남긴다
+        let (_, yaw) = dist(MoveInput {
+            look: Some(crate::components::Look {
+                yaw: 2.5,
+                pitch: 0.0,
+            }),
+            face_look: true,
+            ..Default::default()
+        });
+        assert!((yaw - (2.5 - TWIST_LIMIT)).abs() < 0.02, "{yaw}");
     }
 
     /// 박공지붕 위를 걸으면 비탈을 따라 오르내린다

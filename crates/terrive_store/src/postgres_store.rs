@@ -82,6 +82,8 @@ const MIGRATIONS: &[&str] = &[
     // 7: 달리기 가장 빠른 기록
     "ALTER TABLE accounts ADD COLUMN race_best_ms INT;
      CREATE INDEX accounts_race_best ON accounts (race_best_ms) WHERE race_best_ms IS NOT NULL;",
+    // 8: 진행 기록 (외형, 안내, 친구, 부탁, 할 일, 도감, 방명록을 판 번호 붙은 묶음 하나로)
+    "ALTER TABLE accounts ADD COLUMN profile BYTEA;",
 ];
 
 pub struct PostgresStore {
@@ -162,13 +164,15 @@ impl Store for PostgresStore {
             "INSERT INTO accounts (token_hash, name) VALUES ($1, $2)
              ON CONFLICT (token_hash) DO UPDATE
                SET last_login = now(),
-                   name = CASE WHEN $2 = '' THEN accounts.name ELSE $2 END
-             RETURNING id, name, race_best_ms",
+                   name = CASE WHEN $2 = '' OR accounts.profile IS NOT NULL
+                               THEN accounts.name ELSE $2 END
+             RETURNING id, name, race_best_ms, profile",
             &[&token.as_slice(), &name],
         )?;
         let id: i64 = row.get(0);
         let name: String = row.get(1);
         let race_best = row.get::<_, Option<i32>>(2).map(|ms| ms.max(0) as u32);
+        let profile: Option<Vec<u8>> = row.get(3);
         let character = self
             .client
             .query_opt(
@@ -264,6 +268,7 @@ impl Store for PostgresStore {
             home,
             garden,
             race_best,
+            profile,
         })
     }
 
@@ -315,6 +320,14 @@ impl Store for PostgresStore {
             "UPDATE accounts SET race_best_ms = LEAST(COALESCE(race_best_ms, $2), $2)
              WHERE id = $1",
             &[&(account as i64), &ms],
+        )?;
+        Ok(())
+    }
+
+    fn save_profile(&mut self, account: u64, name: &str, profile: &[u8]) -> Result<()> {
+        self.client.execute(
+            "UPDATE accounts SET name = $2, profile = $3 WHERE id = $1",
+            &[&(account as i64), &name, &profile],
         )?;
         Ok(())
     }

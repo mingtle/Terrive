@@ -52,6 +52,22 @@ pub const LETTUCE: ItemId = 34;
 pub const TOMATO: ItemId = 35;
 pub const STRAWBERRY: ItemId = 36;
 pub const SUNFLOWER: ItemId = 37;
+pub const BLOSSOM_FISH: ItemId = 25;
+pub const SWEETFISH: ItemId = 26;
+pub const SALMON: ItemId = 27;
+pub const SMELT: ItemId = 28;
+pub const GLASSES: ItemId = 40;
+pub const SCARF: ItemId = 41;
+pub const BACKPACK: ItemId = 42;
+pub const STRAW_HAT: ItemId = 43;
+pub const FLOWER_PIN: ItemId = 44;
+pub const BERET: ItemId = 45;
+pub const SWEATER: ItemId = 46;
+pub const HOODIE: ItemId = 47;
+pub const PARCEL: ItemId = 50;
+
+/// 옷·장신구를 쓰면 보여 줄 말 (입지 못했을 때)
+const WEAR: &str = "지금 캐릭터에는 맞지 않는 옷이에요";
 
 /// 씨앗을 쓰면 보여 줄 말 (화분 앞이 아닐 때)
 const PLANT_AT_HOME: &str = "씨앗은 내 집 화분 앞에서 쓰면 심어요";
@@ -217,6 +233,84 @@ pub const ITEMS: &[ItemDef] = &[
         id: SUNFLOWER,
         name: "해바라기",
         use_text: "커다란 해바라기를 바라봤어요. 기분이 환해져요.",
+        furniture: None,
+    },
+    ItemDef {
+        id: BLOSSOM_FISH,
+        name: "꽃붕어",
+        use_text: RELEASE,
+        furniture: None,
+    },
+    ItemDef {
+        id: SWEETFISH,
+        name: "은어",
+        use_text: RELEASE,
+        furniture: None,
+    },
+    ItemDef {
+        id: SALMON,
+        name: "연어",
+        use_text: RELEASE,
+        furniture: None,
+    },
+    ItemDef {
+        id: SMELT,
+        name: "빙어",
+        use_text: RELEASE,
+        furniture: None,
+    },
+    ItemDef {
+        id: GLASSES,
+        name: "안경",
+        use_text: WEAR,
+        furniture: None,
+    },
+    ItemDef {
+        id: SCARF,
+        name: "목도리",
+        use_text: WEAR,
+        furniture: None,
+    },
+    ItemDef {
+        id: BACKPACK,
+        name: "책가방",
+        use_text: WEAR,
+        furniture: None,
+    },
+    ItemDef {
+        id: STRAW_HAT,
+        name: "밀짚모자",
+        use_text: WEAR,
+        furniture: None,
+    },
+    ItemDef {
+        id: FLOWER_PIN,
+        name: "꽃 머리핀",
+        use_text: WEAR,
+        furniture: None,
+    },
+    ItemDef {
+        id: BERET,
+        name: "베레모",
+        use_text: WEAR,
+        furniture: None,
+    },
+    ItemDef {
+        id: SWEATER,
+        name: "니트 스웨터",
+        use_text: WEAR,
+        furniture: None,
+    },
+    ItemDef {
+        id: HOODIE,
+        name: "후드티",
+        use_text: WEAR,
+        furniture: None,
+    },
+    ItemDef {
+        id: PARCEL,
+        name: "꾸러미",
+        use_text: "누군가에게 전해 줄 꾸러미예요. 열어 보면 안 돼요!",
         furniture: None,
     },
 ];

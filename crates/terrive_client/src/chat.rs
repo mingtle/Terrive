@@ -6,7 +6,8 @@
 use std::collections::VecDeque;
 
 use terrive_core::ecs::World;
-use terrive_shared::protocol::{ClientMsg, MAX_CHAT_CHARS, clean_text};
+use terrive_shared::profile::MAX_NOTE_CHARS;
+use terrive_shared::protocol::{ClientMsg, MAX_CHAT_CHARS, MAX_NAME_CHARS, clean_text};
 
 use crate::net::{NetClient, NetState};
 
@@ -26,13 +27,49 @@ pub struct ChatLine {
     pub mine: bool,
 }
 
+/// 지금 쓰는 글이 갈 곳
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Target {
+    #[default]
+    Chat,
+    /// 친구에게 귓속말 (계정, 이름)
+    Whisper(u64, String),
+    /// 방명록
+    Note,
+    /// 내 이름 (꾸미기 창)
+    Name,
+}
+
+impl Target {
+    fn max_chars(&self) -> usize {
+        match self {
+            Target::Chat | Target::Whisper(..) => MAX_CHAT_CHARS,
+            Target::Note => MAX_NOTE_CHARS,
+            Target::Name => MAX_NAME_CHARS,
+        }
+    }
+
+    /// 입력창 앞에 보여 줄 말
+    pub fn label(&self) -> String {
+        match self {
+            Target::Chat => String::new(),
+            Target::Whisper(_, name) => format!("{name}에게  "),
+            Target::Note => "방명록  ".into(),
+            Target::Name => "내 이름  ".into(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ChatState {
     pub typing: bool,
+    pub target: Target,
     pub buffer: String,
     /// 입력기에서 조합 중인 글자
     pub preedit: String,
     pub log: VecDeque<ChatLine>,
+    /// 지금까지 쌓인 말 수 (새 말 소리)
+    lines: usize,
     next_seq: u32,
     /// (순번, 말, 남은 전송 횟수)
     outbox: Vec<(u32, String, u8)>,
@@ -40,10 +77,21 @@ pub struct ChatState {
 }
 
 impl ChatState {
+    /// 귓속말·방명록·이름 쓰기를 시작한다
+    pub fn open_for(&mut self, target: Target) {
+        self.open();
+        self.target = target;
+    }
+
     pub fn open(&mut self) {
+        self.target = Target::Chat;
         self.typing = true;
         self.buffer.clear();
         self.preedit.clear();
+    }
+
+    pub fn received(&self) -> usize {
+        self.lines
     }
 
     pub fn cancel(&mut self) {
@@ -54,7 +102,7 @@ impl ChatState {
 
     pub fn type_text(&mut self, text: &str) {
         for c in text.chars() {
-            if self.buffer.chars().count() >= MAX_CHAT_CHARS {
+            if self.buffer.chars().count() >= self.target.max_chars() {
                 break;
             }
             self.buffer.push(c);
@@ -73,7 +121,7 @@ impl ChatState {
         let mut raw = std::mem::take(&mut self.buffer);
         raw.push_str(&self.preedit);
         self.cancel();
-        let text = clean_text(&raw, MAX_CHAT_CHARS);
+        let text = clean_text(&raw, self.target.max_chars());
         (!text.is_empty()).then_some(text)
     }
 
@@ -87,6 +135,7 @@ impl ChatState {
         if self.log.len() == LOG_LINES {
             self.log.pop_front();
         }
+        self.lines += 1;
         self.log.push_back(ChatLine {
             name: name.to_string(),
             text: text.to_string(),

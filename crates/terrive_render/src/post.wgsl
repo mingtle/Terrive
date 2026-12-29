@@ -6,8 +6,8 @@ struct Params {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
     camera: vec4<f32>,  // xyz: 카메라 위치, w: 초점 거리
-    effects: vec4<f32>, // x: 구석 그늘, y: 먼 곳 흐림, z: 햇살 줄기
-    sun: vec4<f32>,     // xy: 해의 화면 위치, z: 보이는 정도
+    effects: vec4<f32>, // x: 구석 그늘, y: 먼 곳 흐림, z: 햇살 줄기, w: 또렷하게
+    sun: vec4<f32>,     // xy: 해의 화면 위치, z: 보이는 정도, w: 화면 밝기
     sun_color: vec4<f32>,
 };
 
@@ -86,28 +86,15 @@ fn fs_up(i: VOut) -> @location(0) vec4<f32> {
     return vec4<f32>(c / 16.0, 1.0);
 }
 
-/// 밝은 곳만 부드럽게 눌러 하얗게 날아가지 않게 한다 (어두운 곳·중간은 그대로)
-// 영화식 톤 매핑 (ACES, Stephen Hill의 근사): 밝은 곳이 하얗게 날아가지 않고 부드럽게 눌리며,
-// 아주 밝은 색은 실제 필름처럼 흰색 쪽으로 바랜다. 어두운 곳은 살짝 눌러 깊이를 준다.
-fn rrt_odt(v: vec3<f32>) -> vec3<f32> {
-    let a = v * (v + 0.0245786) - 0.000090537;
-    let b = v * (0.983729 * v + 0.4329510) + 0.238081;
-    return a / b;
-}
-
+/// 그림 같은 톤 매핑: 중간 밝기까지는 칠한 색 그대로 두고, 밝은 곳만 부드럽게 누른다
+/// (영화식 곡선은 색을 바래게 해 만화풍 색이 잿빛이 된다)
 fn tonemap(c: vec3<f32>) -> vec3<f32> {
-    // sRGB → ACES 입력 색공간, 다시 sRGB (열 순서로 적음)
-    let to_aces = mat3x3<f32>(
-        vec3<f32>(0.59719, 0.07600, 0.02840),
-        vec3<f32>(0.35458, 0.90834, 0.13383),
-        vec3<f32>(0.04823, 0.01566, 0.83777));
-    let from_aces = mat3x3<f32>(
-        vec3<f32>(1.60475, -0.10208, -0.00327),
-        vec3<f32>(-0.53108, 1.10813, -0.07276),
-        vec3<f32>(-0.07367, -0.00605, 1.07602));
-    // 이 곡선은 중간 밝기를 조금 어둡게 만들므로 미리 올려 기존 노출과 맞춘다
-    let x = to_aces * (c * 1.45);
-    return clamp(from_aces * rrt_odt(x), vec3<f32>(0.0), vec3<f32>(1.0));
+    let knee = 0.62;
+    let over = max(c - vec3<f32>(knee), vec3<f32>(0.0)) / (1.0 - knee);
+    let soft = min(c, vec3<f32>(knee)) + (1.0 - knee) * (vec3<f32>(1.0) - exp(-over));
+    // 아주 밝은 색은 흰색 쪽으로 (햇빛·불빛)
+    let peak = max(c.r, max(c.g, c.b));
+    return clamp(mix(soft, vec3<f32>(max(soft.r, max(soft.g, soft.b))), smoothstep(1.2, 5.0, peak) * 0.7), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // 작은 무늬 노이즈: 색 띠(밴딩)를 없앤다
@@ -253,6 +240,17 @@ fn fs_final(i: VOut) -> @location(0) vec4<f32> {
     var c = textureSampleLevel(src, samp, i.uv, 0.0).rgb;
     let dist = textureSampleLevel(gbuf_tex, samp, i.uv, 0.0).w;
 
+    // 또렷하게: 이웃 평균과의 차이를 키운다 (이웃의 밝기 범위는 넘지 않아 테가 지지 않게)
+    if (p.effects.w > 0.0) {
+        let t = texel();
+        let n0 = textureSampleLevel(src, samp, i.uv + vec2<f32>(t.x, 0.0), 0.0).rgb;
+        let n1 = textureSampleLevel(src, samp, i.uv - vec2<f32>(t.x, 0.0), 0.0).rgb;
+        let n2 = textureSampleLevel(src, samp, i.uv + vec2<f32>(0.0, t.y), 0.0).rgb;
+        let n3 = textureSampleLevel(src, samp, i.uv - vec2<f32>(0.0, t.y), 0.0).rgb;
+        let lo = min(c, min(min(n0, n1), min(n2, n3)));
+        let hi = max(c, max(max(n0, n1), max(n2, n3)));
+        c = clamp(c + (c - (n0 + n1 + n2 + n3) * 0.25) * p.effects.w * 1.2, lo, hi);
+    }
     // 구석 그늘: 장면 색에 곱한다
     if (p.effects.x > 0.0) {
         let ao = textureSampleLevel(ao_tex, samp, i.uv, 0.0).r;
@@ -281,10 +279,12 @@ fn fs_final(i: VOut) -> @location(0) vec4<f32> {
         c += p.sun_color.rgb * rays * near_sun * air * p.effects.z * p.sun.z;
     }
     c *= p.bloom.w;
-    c = tonemap(c);
+    c = pow(tonemap(c), vec3<f32>(1.0 / p.sun.w));
 
     // 대비: 중간 회색을 기준으로 살짝
-    c = clamp((c - 0.5) * p.grade.z + 0.5, vec3<f32>(0.0), vec3<f32>(1.0));
+    // (눈에 보이는 밝기에서 한다: 빛의 양으로 하면 어두운 곳이 뿌옇게 뜬다)
+    let seen = pow(c, vec3<f32>(1.0 / 2.2));
+    c = pow(clamp((seen - 0.5) * p.grade.z + 0.5, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
     // 채도
     let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
     c = max(mix(vec3<f32>(l), c, p.grade.x), vec3<f32>(0.0));

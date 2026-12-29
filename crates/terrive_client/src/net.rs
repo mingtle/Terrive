@@ -12,19 +12,23 @@ use terrive_core::ecs::{Entity, World};
 use terrive_net::secure::{SecureClient, SecureError, fingerprint};
 use terrive_net::{Conditions, Endpoint};
 use terrive_shared::PROTOCOL_VERSION;
-use terrive_shared::components::{Action, InZone, Motion, Pose, Transform};
+use terrive_shared::avatar::resident_index;
+use terrive_shared::components::{Action, InZone, Pose, Transform};
 use terrive_shared::interpolation::{Sample, ServerClock};
+use terrive_shared::map::ZoneId;
+use terrive_shared::people;
 use terrive_shared::prediction::{Body, Predictor};
+use terrive_shared::profile::Progress;
 use terrive_shared::protocol::{
-    ClientMsg, EntityState, MAX_NAME_CHARS, MAX_WHOIS, ServerMsg, Snapshot, TIMEOUT_SECS,
-    TOKEN_LEN, clean_text,
+    AskView, ClientMsg, EntityState, FriendView, MAX_NAME_CHARS, MAX_WHOIS, ServerMsg, Snapshot,
+    TIMEOUT_SECS, TOKEN_LEN, clean_text,
 };
 
 use crate::actions::{ActionState, SIT_CONFIRM_SECS};
 use crate::chat::ChatState;
 use crate::components::{
-    BUBBLE_SECS, CharacterLook, ChatBubble, DisplayName, Interpolated, LocalPlayer, Remote,
-    WalkAnim,
+    BUBBLE_SECS, CharacterLook, ChatBubble, DisplayName, Interpolated, LocalPlayer, LookTag, NetId,
+    Remote, Resident, WalkAnim,
 };
 use crate::local::LocalSim;
 
@@ -45,6 +49,21 @@ pub struct WalletView {
     pub items: Vec<(terrive_shared::items::ItemId, u32)>,
     /// 서버에서 한 번이라도 받았는지
     pub known: bool,
+}
+
+/// 서버가 알려 준 내 진행 (외형·안내·부탁·할 일·도감)
+#[derive(Default)]
+pub struct MeView {
+    pub progress: Progress,
+    pub known: bool,
+}
+
+/// 친구들과 기다리는 신청, 지금 있는 집의 방명록
+#[derive(Default)]
+pub struct SocialView {
+    pub friends: Vec<FriendView>,
+    pub asks: Vec<AskView>,
+    pub notes: Option<(ZoneId, Vec<(String, String)>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +95,8 @@ pub struct NetClient {
     ping_ms: Option<f32>,
     bye_sent: bool,
     whois_timer: f32,
+    /// 모습이 바뀌어 다시 물어봐야 하는 사람들
+    unknown: std::collections::HashSet<u64>,
     /// 요청 번호 (이 접속에서 늘어난다)
     last_request: u32,
     /// 겹쳐 보낼 요청과 남은 횟수
@@ -119,6 +140,7 @@ impl NetClient {
             ping_ms: None,
             bye_sent: false,
             whois_timer: 0.0,
+            unknown: Default::default(),
             last_request: 0,
             requests: Vec::new(),
         })
@@ -325,17 +347,74 @@ pub fn net_receive(world: &mut World, dt: f32) {
                 } => world
                     .resource_mut::<crate::play::BallView>()
                     .receive(position, velocity, score),
+                ServerMsg::Me { name, progress } => {
+                    let me = world.query::<LocalPlayer>().map(|(e, _)| e).next();
+                    if let Some(e) = me {
+                        world.insert(e, DisplayName(clean_text(&name, MAX_NAME_CHARS)));
+                    }
+                    let view = world.resource_mut::<MeView>();
+                    view.progress = progress;
+                    view.known = true;
+                }
+                ServerMsg::Friends { friends, asks } => {
+                    let view = world.resource_mut::<SocialView>();
+                    view.friends = friends;
+                    view.asks = asks;
+                    for f in &mut view.friends {
+                        f.name = clean_text(&f.name, MAX_NAME_CHARS);
+                    }
+                    for a in &mut view.asks {
+                        a.name = clean_text(&a.name, MAX_NAME_CHARS);
+                    }
+                }
+                ServerMsg::Notes { zone, entries } => {
+                    world.resource_mut::<SocialView>().notes = Some((
+                        zone,
+                        entries
+                            .into_iter()
+                            .map(|(n, t)| {
+                                (
+                                    clean_text(&n, MAX_NAME_CHARS),
+                                    clean_text(&t, terrive_shared::profile::MAX_NOTE_CHARS),
+                                )
+                            })
+                            .collect(),
+                    ));
+                }
+                ServerMsg::Whisper {
+                    id,
+                    name,
+                    text,
+                    mine,
+                } => {
+                    let chat = world.resource_mut::<ChatState>();
+                    if chat.first_time(id) {
+                        let name = clean_text(&name, MAX_NAME_CHARS);
+                        let who = if mine {
+                            format!("{name}에게 귓속말")
+                        } else {
+                            format!("{name}의 귓속말")
+                        };
+                        chat.add_line(&who, &text, mine);
+                    }
+                }
                 ServerMsg::Notice { text } => {
                     if let Some(actions) = world.try_resource_mut::<ActionState>() {
                         actions.notify(text);
                     }
                 }
                 ServerMsg::Names { entries } => {
-                    for (id, name) in entries {
+                    for (id, name, avatar) in entries {
                         if let Some(&e) = net.remotes.get(&id)
                             && world.is_alive(e)
                         {
                             world.insert(e, DisplayName(clean_text(&name, MAX_NAME_CHARS)));
+                            // 도장이 맞지 않으면 묻는 사이에 또 바뀐 것: 다시 묻는다
+                            let tag = world.get::<LookTag>(e).map_or(0, |t| t.0);
+                            if tag as u16 == avatar.tag() {
+                                world.insert(e, CharacterLook::from_avatar(avatar));
+                                net.unknown.remove(&id);
+                            }
                         }
                     }
                 }
@@ -361,7 +440,10 @@ pub fn net_receive(world: &mut World, dt: f32) {
                 let ids: Vec<u64> = net
                     .remotes
                     .iter()
-                    .filter(|(_, e)| world.is_alive(**e) && !world.has::<DisplayName>(**e))
+                    .filter(|(id, e)| {
+                        world.is_alive(**e)
+                            && (!world.has::<DisplayName>(**e) || net.unknown.contains(*id))
+                    })
                     .map(|(id, _)| *id)
                     .take(MAX_WHOIS)
                     .collect();
@@ -446,23 +528,13 @@ fn apply_snapshot(world: &mut World, net: &mut NetClient, s: &Snapshot) {
         }
     }
     if let NetState::Connected { players, .. } = &mut net.state {
-        *players = net.remotes.len() + 1;
-    }
-}
-
-fn body_of(state: &EntityState) -> Body {
-    Body {
-        transform: Transform::at(state.position).with_yaw(state.yaw),
-        motion: Motion {
-            velocity: state.velocity,
-            jump_buffer: state.jump_buffer,
-            climb: state.climb,
-            vertical_speed: state.vertical_speed,
-            ground_speed: state.ground_speed,
-            on_ground: state.on_ground,
-            ..Default::default()
-        },
-        zone: state.zone,
+        // 주민은 사람 수에 넣지 않는다
+        *players = net
+            .remotes
+            .values()
+            .filter(|e| !world.has::<Resident>(**e))
+            .count()
+            + 1;
     }
 }
 
@@ -470,10 +542,11 @@ fn body_of(state: &EntityState) -> Body {
 fn reconcile_local(world: &mut World, ack: u32, state: &EntityState) {
     let player = world.query::<LocalPlayer>().map(|(e, _)| e).next();
     if let Some(e) = player {
-        world.insert(e, CharacterLook::from_index(state.look));
+        let avatar = world.resource::<MeView>().progress.avatar;
+        world.insert(e, CharacterLook::from_avatar(avatar));
     }
     if let Some(sim) = world.try_resource_mut::<LocalSim>() {
-        sim.reconcile(ack, body_of(state));
+        sim.reconcile(ack, Body::from_state(state));
     }
     // 앉으려 했는데 서버가 앉혀 주지 않는다: 다른 사람이 먼저 앉았다
     if let Some(actions) = world.try_resource_mut::<ActionState>()
@@ -493,7 +566,7 @@ fn update_remote(world: &mut World, net: &mut NetClient, tick: u32, state: &Enti
         position: state.position,
         yaw: state.yaw,
     };
-    let motion = body_of(state).motion;
+    let motion = Body::from_state(state).motion;
     if let Some(&e) = net.remotes.get(&state.id)
         && world.is_alive(e)
     {
@@ -503,8 +576,13 @@ fn update_remote(world: &mut World, net: &mut NetClient, tick: u32, state: &Enti
         }
         world.insert(e, motion);
         world.insert(e, InZone(state.zone));
-        world.insert(e, CharacterLook::from_index(state.look));
         world.insert(e, state.pose);
+        // 모습이 바뀌었다: 새 모습을 물어본다 (올 때까지 옛 모습 그대로)
+        if world.get::<LookTag>(e).is_none_or(|t| t.0 != state.look) {
+            world.insert(e, LookTag(state.look));
+            net.unknown.insert(state.id);
+            net.whois_timer = 0.0;
+        }
         return;
     }
     let mut interp = Interpolated::default();
@@ -514,11 +592,22 @@ fn update_remote(world: &mut World, net: &mut NetClient, tick: u32, state: &Enti
         motion,
         interp,
         WalkAnim::default(),
-        CharacterLook::from_index(state.look),
+        LookTag(state.look),
         Remote,
         InZone(state.zone),
     ));
     world.insert(e, state.pose);
+    world.insert(e, NetId(state.id));
+    if let Some(i) = resident_index(state.look) {
+        world.insert(e, Resident(i));
+        if let Some(r) = people::ALL.get(i as usize) {
+            world.insert(e, CharacterLook::from_avatar(r.avatar));
+        }
+    } else {
+        // 모습을 알게 될 때까지는 그리지 않는다
+        net.unknown.insert(state.id);
+        net.whois_timer = 0.0;
+    }
     net.remotes.insert(state.id, e);
 }
 
@@ -550,5 +639,7 @@ pub fn remote_interpolation(world: &mut World, dt: f32) {
     }
     if let Some(net) = world.try_resource_mut::<NetClient>() {
         net.remotes.retain(|_, e| !stale.contains(e));
+        let remotes = &net.remotes;
+        net.unknown.retain(|id| remotes.contains_key(id));
     }
 }

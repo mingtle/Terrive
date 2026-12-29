@@ -13,27 +13,27 @@ struct Palette {
 }
 
 const DAY: Palette = Palette {
-    sky_top: Vec3::new(0.18, 0.45, 0.95),
-    sky_horizon: Vec3::new(0.70, 0.86, 1.00),
-    light: Vec3::new(1.00, 0.96, 0.88),
-    shadow: Vec3::new(0.38, 0.42, 0.70),
-    ground_ambient: Vec3::new(0.30, 0.40, 0.20),
+    sky_top: Vec3::new(0.075, 0.30, 0.86),
+    sky_horizon: Vec3::new(0.48, 0.77, 1.00),
+    light: Vec3::new(1.00, 0.955, 0.85),
+    shadow: Vec3::new(0.30, 0.38, 0.66),
+    ground_ambient: Vec3::new(0.30, 0.40, 0.24),
 };
 
 const SUNSET: Palette = Palette {
-    sky_top: Vec3::new(0.30, 0.28, 0.70),
-    sky_horizon: Vec3::new(1.00, 0.55, 0.35),
-    light: Vec3::new(1.00, 0.68, 0.42),
-    shadow: Vec3::new(0.38, 0.28, 0.55),
-    ground_ambient: Vec3::new(0.30, 0.22, 0.25),
+    sky_top: Vec3::new(0.17, 0.25, 0.68),
+    sky_horizon: Vec3::new(1.00, 0.56, 0.36),
+    light: Vec3::new(1.00, 0.70, 0.42),
+    shadow: Vec3::new(0.42, 0.32, 0.62),
+    ground_ambient: Vec3::new(0.36, 0.26, 0.28),
 };
 
 const NIGHT: Palette = Palette {
-    sky_top: Vec3::new(0.010, 0.015, 0.060),
-    sky_horizon: Vec3::new(0.050, 0.070, 0.160),
-    light: Vec3::new(0.45, 0.55, 0.95),
-    shadow: Vec3::new(0.06, 0.07, 0.18),
-    ground_ambient: Vec3::new(0.02, 0.03, 0.06),
+    sky_top: Vec3::new(0.008, 0.022, 0.085),
+    sky_horizon: Vec3::new(0.045, 0.105, 0.24),
+    light: Vec3::new(0.40, 0.58, 1.00),
+    shadow: Vec3::new(0.05, 0.08, 0.21),
+    ground_ambient: Vec3::new(0.025, 0.045, 0.085),
 };
 
 fn mix(a: &Palette, b: &Palette, t: f32) -> Palette {
@@ -50,8 +50,8 @@ fn mix(a: &Palette, b: &Palette, t: f32) -> Palette {
 pub fn indoor_lighting() -> Lighting {
     Lighting {
         sun_dir: Vec3::new(0.35, 1.0, 0.55).normalize(),
-        sun_intensity: 1.0,
-        sun_color: [1.00, 0.95, 0.86],
+        sun_intensity: 0.62,
+        sun_color: [1.00, 0.94, 0.84],
         shadow_color: [0.55, 0.52, 0.66],
         sky_top: [0.30, 0.27, 0.36],
         sky_horizon: [0.52, 0.46, 0.52],
@@ -68,6 +68,7 @@ pub fn indoor_lighting() -> Lighting {
             vignette: 0.18,
             // 실내는 좁아 먼 곳이 없고, 구석 그늘이 더 잘 보인다
             depth_of_field: 0.0,
+            saturation: 1.0,
             ambient_occlusion: 0.8,
             ..PostSettings::default()
         },
@@ -124,15 +125,15 @@ pub fn lighting(clock: &WorldClock) -> Lighting {
         wind: 0.35,
         post: PostSettings {
             // 밤에는 불빛이 더 번진다
-            bloom_strength: 0.3 + 0.6 * (1.0 - day),
+            bloom_strength: 0.32 + 0.12 * (1.0 - day),
             bloom_threshold: 1.6 - 0.8 * (1.0 - day),
-            exposure: 0.84 + 0.16 * (1.0 - day),
+            exposure: 0.95 + 0.25 * (1.0 - day),
             warmth: 0.2 + 0.35 * golden,
             // 햇살 줄기는 해가 낮을 때(아침·저녁) 가장 잘 보인다
             sun_rays: 0.3 * day + 0.6 * golden,
             // 화사한 그림 같은 색: 채도는 조금 높이고 대비는 살짝 눌러 그늘이 부드럽게
-            saturation: 1.12,
-            contrast: 0.95,
+            saturation: 1.1,
+            contrast: 1.04,
             ..PostSettings::default()
         },
     }

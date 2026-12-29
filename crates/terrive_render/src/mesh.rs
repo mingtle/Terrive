@@ -128,11 +128,11 @@ impl MeshData {
         self.skin.get(i).copied().unwrap_or(SkinWeights::rigid(0))
     }
 
-    fn uv(&self, i: usize) -> [f32; 2] {
+    pub fn uv(&self, i: usize) -> [f32; 2] {
         self.uvs.get(i).copied().unwrap_or(NO_UV)
     }
 
-    fn color(&self, i: usize) -> [f32; 3] {
+    pub fn color(&self, i: usize) -> [f32; 3] {
         self.colors.get(i).copied().unwrap_or([1.0; 3])
     }
 
@@ -259,6 +259,13 @@ impl MeshData {
         &self.indices
     }
 
+    /// 정점의 자리와 법선만 바꾼다 (색·뼈·이음은 그대로)
+    pub fn set_shape(&mut self, positions: Vec<Vec3>, normals: Vec<Vec3>) {
+        assert_eq!(positions.len(), self.positions.len());
+        assert_eq!(normals.len(), self.positions.len());
+        (self.positions, self.normals) = (positions, normals);
+    }
+
     pub fn vertex_count(&self) -> usize {
         self.positions.len()
     }
@@ -272,6 +279,111 @@ impl MeshData {
                 Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z)),
             )
         }))
+    }
+
+    /// 고른 삼각형만 남긴다 (쓰지 않는 정점은 버린다)
+    pub fn filter(&self, keep: impl Fn([usize; 3]) -> bool) -> MeshData {
+        let mut out = MeshData::default();
+        let mut map = vec![u32::MAX; self.positions.len()];
+        for t in self.indices.chunks(3) {
+            let t = [t[0] as usize, t[1] as usize, t[2] as usize];
+            if !keep(t) {
+                continue;
+            }
+            for i in t {
+                if map[i] == u32::MAX {
+                    map[i] = out.positions.len() as u32;
+                    out.positions.push(self.positions[i]);
+                    out.normals.push(self.normals[i]);
+                    if !self.colors.is_empty() {
+                        out.colors.push(self.colors[i]);
+                    }
+                    if !self.uvs.is_empty() {
+                        out.uvs.push(self.uvs[i]);
+                    }
+                    if !self.skin.is_empty() {
+                        out.skin.push(self.skin[i]);
+                    }
+                }
+                out.indices.push(map[i]);
+            }
+        }
+        out
+    }
+
+    /// 서로 이어진 덩어리마다 나눈다 (같은 자리의 정점은 이어진 것으로 본다)
+    pub fn pieces(&self) -> Vec<MeshData> {
+        fn root(up: &mut [usize], mut i: usize) -> usize {
+            while up[i] != i {
+                up[i] = up[up[i]];
+                i = up[i];
+            }
+            i
+        }
+        let mut same: HashMap<[i32; 3], usize> = HashMap::new();
+        let weld: Vec<usize> = self
+            .positions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let key = [p.x, p.y, p.z].map(|c| (c * 1e5).round() as i32);
+                *same.entry(key).or_insert(i)
+            })
+            .collect();
+        let mut up: Vec<usize> = (0..self.positions.len()).collect();
+        for t in self.indices.chunks(3) {
+            let a = root(&mut up, weld[t[0] as usize]);
+            for i in [t[1], t[2]] {
+                let b = root(&mut up, weld[i as usize]);
+                up[b] = a;
+            }
+        }
+        let of: Vec<usize> = weld.iter().map(|w| root(&mut up, *w)).collect();
+        let mut roots = Vec::new();
+        for t in self.indices.chunks(3) {
+            let r = of[t[0] as usize];
+            if !roots.contains(&r) {
+                roots.push(r);
+            }
+        }
+        roots
+            .into_iter()
+            .map(|r| self.filter(|t| of[t[0]] == r))
+            .collect()
+    }
+
+    /// 정점마다 자리를 옮긴다. 법선은 새 모양에서 다시 구한다 (같은 자리는 부드럽게 이어진다)
+    pub fn map_positions(&mut self, f: impl Fn(Vec3) -> Vec3) {
+        for p in &mut self.positions {
+            *p = f(*p);
+        }
+        let key = |p: Vec3| [p.x, p.y, p.z].map(|c| (c * 1e5).round() as i32);
+        let mut sum: HashMap<[i32; 3], Vec3> = HashMap::new();
+        for t in self.indices.chunks(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| self.positions[t[i] as usize]);
+            let n = (b - a).cross(c - a);
+            for v in [a, b, c] {
+                *sum.entry(key(v)).or_default() += n;
+            }
+        }
+        for (p, n) in self.positions.iter().zip(&mut self.normals) {
+            if let Some(s) = sum.get(&key(*p)).filter(|s| s.length() > 1e-12) {
+                *n = s.normalize();
+            }
+        }
+    }
+
+    /// 정점 색의 평균 (없으면 흰색)
+    pub fn mean_color(&self) -> [f32; 3] {
+        let n = self.positions.len().max(1) as f32;
+        let mut sum = [0.0; 3];
+        for i in 0..self.positions.len() {
+            let c = self.color(i);
+            for (s, c) in sum.iter_mut().zip(c) {
+                *s += c / n;
+            }
+        }
+        sum
     }
 
     /// XZ 평면, 중심 원점, 위(+Y)를 향함.

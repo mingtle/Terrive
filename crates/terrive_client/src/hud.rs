@@ -139,15 +139,19 @@ pub fn build(
             .and_then(|look| {
                 world
                     .try_resource::<crate::models::Models>()
-                    .and_then(|m| m.rig_for(look, world.has::<LocalPlayer>(e)))
-                    .map(|r| r.height + 0.3)
+                    .and_then(|m| m.rig_for(look))
+                    .map(|r| {
+                        crate::figure::Figure::of(&look.avatar).level(&r.pivots, r.height) + 0.3
+                    })
             })
             .unwrap_or(HEAD_TOP);
         // 앉거나 엎드리면 머리가 내려온 만큼 이름표도 내린다
         let low = world
             .get::<crate::components::WalkAnim>(e)
             .and_then(|a| a.blend)
-            .map_or(0.0, |b| b.sit * 0.22 + b.ground * 0.42 + b.lie * 0.6)
+            .map_or(0.0, |b| {
+                b.sit * 0.22 + b.ground * 0.42 + b.lie * 0.6 + b.crouch * 0.24 + b.prone * 0.6
+            })
             .min(0.6);
         let head = t.position + Vec3::Y * top * (1.0 - low);
         let mut tag = Text::new(
@@ -230,8 +234,9 @@ pub fn build(
     );
     let minutes = ((status.hour.fract()) * 60.0) as u32;
     let clock = format!(
-        "{}일차 {:02}:{:02}",
+        "{}일차 {} {:02}:{:02}",
         status.day + 1,
+        terrive_shared::season::Season::of(status.day).name(),
         status.hour as u32,
         minutes
     );
@@ -267,6 +272,34 @@ pub fn build(
     );
 
     let mut tasks: Vec<String> = Vec::new();
+    // 가야 할 곳: 할 일과 거리, 같은 구역이면 그 자리에 표지
+    if let Some(goal) = crate::guide::goal(world) {
+        let far = goal
+            .target
+            .filter(|(z, _)| *z == zone)
+            .map(|(_, p)| horizontal_distance(p, me));
+        let title = match far {
+            Some(d) => format!("{} ({d:.0}m)", goal.title),
+            None => goal.title,
+        };
+        tasks.push(format!("{title} · {}", goal.detail));
+        if let (Some((_, p)), Some(d)) = (goal.target, far)
+            && d > 3.0
+        {
+            let mut t = Text::new(
+                format!("여기! {d:.0}m"),
+                Anchor::World {
+                    position: p + Vec3::Y * 2.7,
+                    lift: 0.0,
+                },
+                15.0,
+                INK,
+            );
+            t.background = Some([ui::GOLD[0], ui::GOLD[1], ui::GOLD[2], 0.92]);
+            t.pivot = (0.5, 1.0);
+            out.texts.push(t);
+        }
+    }
     if let Some(work) = &status.work {
         tasks.push(work.clone());
     }
@@ -280,7 +313,10 @@ pub fn build(
         let (head, rest) = task.split_once(" · ").unwrap_or((task.as_str(), ""));
         let rows = if rest.is_empty() { 1.0 } else { 2.0 };
         let bh = 10.0 + rows * 18.0;
-        ui::band(out, x0 - 6.0, ty, 290.0, bh, 1.0);
+        let bw = (ui::text_width(head, 14.0) + 50.0)
+            .max(ui::text_width(rest, 12.0) + 50.0)
+            .max(290.0);
+        ui::band(out, x0 - 6.0, ty, bw, bh, 1.0);
         ui::bullet(out, x0 + 6.0, ty + 14.0);
         ui::label_at(out, head, x0 + 18.0, ty + 14.0, 14.0, ui::GOLD, (0.0, 0.5));
         if !rest.is_empty() {
@@ -308,7 +344,7 @@ pub fn build(
         out.icon(Icon::Chat, chat_x + 12.0, h - 35.0, 16.0, ui::GOLD);
         ui::label_at(
             out,
-            format!("{}{}|", chat.buffer, chat.preedit),
+            format!("{}{}{}|", chat.target.label(), chat.buffer, chat.preedit),
             chat_x + 28.0,
             h - 35.0,
             15.0,
@@ -408,7 +444,7 @@ pub fn build(
     }
 
     // 오른쪽 아래: 자주 쓰는 동작 단추
-    if !chat.typing {
+    if !chat.typing && bindings.is(crate::controls::Opt::Hints) {
         let (jx, jy) = (w - 62.0, h - 66.0);
         ui::icon_button(
             out,
@@ -434,7 +470,7 @@ pub fn build(
             jx - 20.0,
             jy - 78.0,
             20.0,
-            Some("1·2·3"),
+            Some(&key(Control::Emotes)),
             false,
         );
         ui::icon_button(
@@ -445,6 +481,48 @@ pub fn build(
             18.0,
             Some("Enter"),
             false,
+        );
+        // 그 왼쪽: 몸 자세와 시점 키
+        let hints = [
+            (key(Control::Crouch), "웅크리기"),
+            (key(Control::Prone), "엎드리기"),
+            (
+                format!("{}·{}", key(Control::LeanLeft), key(Control::LeanRight)),
+                "기울이기",
+            ),
+            (key(Control::ViewSwitch), "시점"),
+        ];
+        out.panels.push(
+            Panel::new(jx - 204.0, jy - 63.0, 100.0, 96.0, ui::alpha(ui::INK, 0.5)).round(8.0),
+        );
+        for (i, (k, name)) in hints.iter().enumerate() {
+            let y = jy + 20.0 - (hints.len() - 1 - i) as f32 * 23.0;
+            let x = jx - 196.0;
+            ui::label_at(
+                out,
+                *name,
+                x + 34.0,
+                y,
+                12.0,
+                ui::alpha(ui::CREAM, 0.9),
+                (0.0, 0.5),
+            );
+            let kw = ui::text_width(k, 11.0) + 10.0;
+            ui::keycap(out, k, x + 24.0 - kw.max(17.0), y - 8.5, 11.0);
+        }
+    }
+    // 어깨 시점·1인칭: 보는 곳을 알려 주는 작은 점
+    let dot = world
+        .try_resource::<crate::camera::OrbitCamera>()
+        .is_some_and(|c| c.first_person || c.want.aim > 0.5);
+    if dot {
+        ui::shape(
+            out,
+            terrive_render::ShapeKind::Dot,
+            w / 2.0,
+            h / 2.0,
+            2.2,
+            ui::alpha(ui::CREAM, 0.75),
         );
     }
 

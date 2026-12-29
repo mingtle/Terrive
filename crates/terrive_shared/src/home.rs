@@ -96,6 +96,25 @@ pub fn next_id(pieces: &[DecorPiece]) -> u32 {
         .unwrap_or(1)
 }
 
+/// 집 꾸미기 점수: 가구 하나에 10점, 다른 종류마다 25점 더
+pub fn score(pieces: &[DecorPiece]) -> u32 {
+    let mut kinds: Vec<ItemId> = pieces.iter().map(|p| p.item).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    pieces.len() as u32 * 10 + kinds.len() as u32 * 25
+}
+
+/// 점수에 따른 이름
+pub fn grade(score: u32) -> &'static str {
+    match score {
+        0 => "빈 집",
+        1..=99 => "이사 온 집",
+        100..=199 => "아늑한 집",
+        200..=349 => "멋진 집",
+        _ => "마을의 자랑",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +125,26 @@ mod tests {
         width: 2.2,
         depth: 0.9,
     };
+
+    #[test]
+    fn variety_scores_more_than_many_of_one() {
+        let piece = |id, item| DecorPiece {
+            id,
+            item,
+            x: 0.0,
+            z: 0.0,
+            yaw: 0.0,
+        };
+        let same: Vec<_> = (0..4).map(|i| piece(i, items::CHAIR)).collect();
+        let mixed: Vec<_> = [items::CHAIR, items::RUG, items::LAMP, items::BED]
+            .iter()
+            .enumerate()
+            .map(|(i, item)| piece(i as u32, *item))
+            .collect();
+        assert!(score(&mixed) > score(&same));
+        assert_eq!(grade(score(&[])), "빈 집");
+        assert_ne!(grade(score(&mixed)), grade(score(&same)));
+    }
 
     #[test]
     fn placed_ahead_on_grid_and_inside() {

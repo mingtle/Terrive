@@ -25,6 +25,16 @@ pub fn icon(id: ItemId) -> Icon {
         it::TOMATO => Icon::Tomato,
         it::STRAWBERRY => Icon::Berry,
         it::SUNFLOWER => Icon::Sunflower,
+        it::BLOSSOM_FISH | it::SWEETFISH | it::SALMON | it::SMELT => Icon::Fish,
+        it::GLASSES => Icon::Glasses,
+        it::SCARF => Icon::Scarf,
+        it::BACKPACK => Icon::Satchel,
+        it::STRAW_HAT => Icon::StrawHat,
+        it::FLOWER_PIN => Icon::Hairpin,
+        it::BERET => Icon::Beret,
+        it::SWEATER => Icon::Sweater,
+        it::HOODIE => Icon::Hoodie,
+        it::PARCEL => Icon::Parcel,
         _ => Icon::Bag,
     }
 }
@@ -55,6 +65,18 @@ pub fn color(id: ItemId) -> Rgba {
         it::TOMATO => [1.0, 0.34, 0.24],
         it::STRAWBERRY => [1.0, 0.3, 0.4],
         it::SUNFLOWER => [1.0, 0.82, 0.2],
+        it::BLOSSOM_FISH => [1.0, 0.68, 0.8],
+        it::SWEETFISH => [0.6, 0.9, 0.7],
+        it::SALMON => [1.0, 0.55, 0.42],
+        it::SMELT => [0.7, 0.88, 1.0],
+        it::GLASSES => [0.6, 0.66, 0.78],
+        it::SCARF | it::BERET => [0.92, 0.36, 0.38],
+        it::BACKPACK => [0.72, 0.48, 0.32],
+        it::STRAW_HAT => [0.96, 0.8, 0.46],
+        it::FLOWER_PIN => [1.0, 0.64, 0.76],
+        it::SWEATER => [0.94, 0.86, 0.7],
+        it::HOODIE => [0.55, 0.68, 0.9],
+        it::PARCEL => [0.84, 0.64, 0.4],
         _ => [0.9, 0.86, 0.76],
     };
     [c[0], c[1], c[2], 1.0]
@@ -76,7 +98,15 @@ pub fn look(id: ItemId) -> Look {
         return Look::Crate;
     }
     match id {
-        it::MINNOW | it::CRUCIAN | it::CARP | it::TROUT | it::GOLDEN_CARP => Look::Fish,
+        it::MINNOW
+        | it::CRUCIAN
+        | it::CARP
+        | it::TROUT
+        | it::GOLDEN_CARP
+        | it::BLOSSOM_FISH
+        | it::SWEETFISH
+        | it::SALMON
+        | it::SMELT => Look::Fish,
         it::FISHING_ROD => Look::Rod,
         _ => Look::Pouch,
     }
@@ -87,7 +117,14 @@ pub fn describe(id: ItemId) -> &'static str {
     if it::item(id).is_some_and(|d| d.furniture.is_some()) {
         return "내 집에서 쓰면 바라보는 곳에 놓여요";
     }
+    if terrive_shared::avatar::wearable(id) {
+        return "쓰면 입고, 다시 쓰면 벗어요";
+    }
     match id {
+        it::BLOSSOM_FISH | it::SWEETFISH | it::SALMON | it::SMELT => {
+            "이 계절에만 잡혀요 · 낚시터 매점에 팔 수 있어요"
+        }
+        it::PARCEL => "수첩에 적힌 주민에게 가서 말을 걸면 전해 줘요",
         it::COFFEE | it::SANDWICH | it::COOKIE | it::LETTUCE | it::TOMATO | it::STRAWBERRY => {
             "쓰면 먹어요 · 가게에 팔 수도 있어요"
         }
@@ -106,6 +143,7 @@ pub fn describe(id: ItemId) -> &'static str {
 /// 귀한 물건 (하나여도 내려놓기 전에 한 번 더 묻는다)
 pub fn precious(id: ItemId) -> bool {
     it::item(id).is_some_and(|d| d.furniture.is_some())
+        || terrive_shared::avatar::wearable(id)
         || matches!(id, it::GOLDEN_CARP | it::TROUT | it::FISHING_ROD)
 }
 

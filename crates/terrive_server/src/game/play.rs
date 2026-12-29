@@ -2,14 +2,18 @@
 
 use std::net::SocketAddr;
 
+use terrive_math::Vec3;
 use terrive_shared::components::{Action, InZone, Motion, Transform};
+use terrive_shared::daily::Task;
 use terrive_shared::items::{self, FISHING_ROD, format_coins, object_particle};
 use terrive_shared::map::{OUTDOOR, ZoneId};
 use terrive_shared::play::{
-    BITE_MAX_SECS, BITE_MIN_SECS, BITE_WINDOW_SECS, FESTIVAL_MAX_PER_DAY, FESTIVAL_PAY,
-    FESTIVAL_PAY_STEP_MINUTES, FIELD, Goal, ball_step, festival_on, in_plaza, near_pond, roll_fish,
+    BITE_MAX_SECS, BITE_MIN_SECS, BITE_WINDOW_SECS, DANCE_TOGETHER, FESTIVAL_MAX_PER_DAY,
+    FESTIVAL_PAY, FESTIVAL_PAY_STEP_MINUTES, FIELD, GOAL_MAX_PER_DAY, GOAL_PAY, Goal, ball_step,
+    festival_on, in_plaza, near_pond, roll_fish,
 };
 use terrive_shared::protocol::{FishState, ServerMsg};
+use terrive_shared::season::Season;
 use terrive_shared::{TICK_RATE, TIME_SCALE};
 
 use super::{Server, WALLET_RESEND_TICKS};
@@ -132,7 +136,8 @@ impl Server {
         };
         if cast.state == FishState::Bite {
             let (kind, size) = (self.rng.next_f32(), self.rng.next_f32());
-            let (fish, cm) = roll_fish(kind, size);
+            let season = Season::of(self.clock().day());
+            let (fish, cm) = roll_fish(season, kind, size);
             let name = items::item(fish.item).map_or("물고기", |d| d.name);
             let c = self.clients.get_mut(&from).expect("위에서 확인함");
             if c.wallet.add(fish.item, 1) {
@@ -141,6 +146,8 @@ impl Server {
                     from,
                     format!("{name}{} 낚았어요! ({cm}cm)", object_particle(name)),
                 );
+                self.collected(from, fish.item, 1);
+                self.did(from, Task::Fish, 1);
             } else {
                 self.notice(from, format!("{name}! 그런데 가방이 가득 차서 놓아 줬어요"));
             }
@@ -226,6 +233,39 @@ impl Server {
             for addr in to {
                 self.notice(addr, text.clone());
             }
+            self.pay_goal();
+        }
+    }
+
+    /// 둘 이상이 운동장에서 뛰고 있었으면 골의 기쁨을 나눈다
+    fn pay_goal(&mut self) {
+        let day = self.clock().day();
+        let players: Vec<SocketAddr> = self
+            .clients
+            .keys()
+            .copied()
+            .filter(|a| {
+                self.place_of(*a).is_some_and(|(z, t)| {
+                    z == OUTDOOR && FIELD.contains(t.position.x, t.position.z)
+                })
+            })
+            .collect();
+        if players.len() < 2 {
+            return;
+        }
+        for addr in players {
+            let c = self.clients.get_mut(&addr).expect("목록에서 꺼냄");
+            let earned = self.goal_earned.entry(c.id).or_insert((day, 0));
+            if earned.0 != day {
+                *earned = (day, 0);
+            }
+            if earned.1 >= GOAL_MAX_PER_DAY {
+                continue;
+            }
+            earned.1 += GOAL_PAY;
+            c.wallet.earn(GOAL_PAY);
+            self.wallet_changed(addr);
+            self.notice(addr, format!("함께 뛴 골 +{GOAL_PAY}코인"));
         }
     }
 
@@ -246,10 +286,11 @@ impl Server {
         let on = festival_on(hour);
         if on != self.festival_was_on {
             self.festival_was_on = on;
+            let name = Season::of(day).festival();
             let text = if on {
-                "저녁 광장 축제가 시작됐어요! 광장에서 춤추면(3) 코인을 받아요"
+                format!("{name}가 시작됐어요! 광장에서 춤추면(3) 코인을 받아요. 함께 추면 두 배!")
             } else {
-                "오늘의 광장 축제가 끝났어요. 내일 저녁 7시에 또 만나요"
+                format!("오늘의 {name}가 끝났어요. 내일 저녁 7시에 또 만나요")
             };
             let outdoors: Vec<SocketAddr> = self
                 .clients
@@ -265,7 +306,7 @@ impl Server {
                 .map(|(a, _)| *a)
                 .collect();
             for addr in outdoors {
-                self.notice(addr, text);
+                self.notice(addr, text.clone());
             }
         }
         if !on {
@@ -274,9 +315,25 @@ impl Server {
         let step = FESTIVAL_PAY_STEP_MINUTES as f64 * 60.0;
         let game_seconds = dt as f64 * TIME_SCALE;
         let addrs: Vec<SocketAddr> = self.clients.keys().copied().collect();
+        let dancers: Vec<(SocketAddr, Vec3)> = addrs
+            .iter()
+            .filter_map(|a| {
+                let (zone, t, m) = self.zone_and_motion(*a)?;
+                (m.action == Action::Dance && in_plaza(zone, t.position))
+                    .then_some((*a, t.position))
+            })
+            .collect();
         for addr in addrs {
             let Some((zone, t, motion)) = self.zone_and_motion(addr) else {
                 continue;
+            };
+            let together = dancers
+                .iter()
+                .any(|(a, p)| *a != addr && (*p - t.position).length() <= DANCE_TOGETHER);
+            let (pay, most) = if together {
+                (FESTIVAL_PAY * 2, FESTIVAL_MAX_PER_DAY * 2)
+            } else {
+                (FESTIVAL_PAY, FESTIVAL_MAX_PER_DAY)
             };
             if motion.action != Action::Dance || !in_plaza(zone, t.position) {
                 continue;
@@ -288,25 +345,31 @@ impl Server {
             }
             c.festival_seconds -= step;
             let account = c.id;
+            self.did(addr, Task::Dance, 1);
             let earned = self.festival_earned.entry(account).or_insert((day, 0));
             if earned.0 != day {
                 *earned = (day, 0);
             }
-            if earned.1 >= FESTIVAL_MAX_PER_DAY {
+            if earned.1 >= most {
                 continue;
             }
-            earned.1 += FESTIVAL_PAY;
+            earned.1 += pay;
             let total = earned.1;
             let c = self.clients.get_mut(&addr).expect("목록에서 꺼냄");
-            c.wallet.earn(FESTIVAL_PAY);
+            c.wallet.earn(pay);
             self.wallet_changed(addr);
             self.notice(
                 addr,
                 format!(
-                    "축제 참여 +{}코인 (오늘 {} / {})",
-                    format_coins(FESTIVAL_PAY),
+                    "{} +{}코인 (오늘 {} / {})",
+                    if together {
+                        "함께 춤춰서 두 배!"
+                    } else {
+                        "축제 참여"
+                    },
+                    format_coins(pay),
                     format_coins(total),
-                    format_coins(FESTIVAL_MAX_PER_DAY)
+                    format_coins(most)
                 ),
             );
         }

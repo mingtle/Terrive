@@ -63,7 +63,7 @@ pub fn height(x: f32, z: f32) -> f32 {
     let hills = smoothstep(FLAT, FLAT + 70.0, edge) * (2.0 + fbm(x * 0.012, z * 0.012, 4) * 18.0);
     // 산: 능선이 날카로운 노이즈 (1 - |n|)
     let ridge = 1.0 - (fbm(x * 0.004 + 3.0, z * 0.004 + 7.0, 5) * 2.0 - 1.0).abs();
-    let mountains = smoothstep(620.0, 1150.0, r) * (60.0 + ridge * ridge * 280.0);
+    let mountains = smoothstep(620.0, 1150.0, r) * (45.0 + ridge * ridge * 150.0);
     // 남쪽은 바다: 해변 너머로 땅이 물 밑으로 가라앉는다
     let sea = smoothstep(0.42, 0.62, z / r.max(1.0)) * smoothstep(FLAT - 80.0, FLAT, z);
     let h = (hills + mountains) * (1.0 - sea) - 6.0 * sea;
@@ -186,7 +186,7 @@ mod tests {
                 height(a.cos() * 1300.0, a.sin() * 1300.0)
             })
             .fold(0.0f32, f32::max);
-        assert!(far > 80.0, "먼 산 높이 {far}");
+        assert!(far > 55.0, "먼 산 높이 {far}");
         // 남쪽 먼바다는 물 밑
         assert!(height(0.0, 900.0) < -1.0);
     }

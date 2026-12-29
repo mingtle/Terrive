@@ -70,10 +70,19 @@ pub enum Icon {
     Book,
     Close,
     Drop,
+    Glasses,
+    Scarf,
+    Satchel,
+    StrawHat,
+    Hairpin,
+    Beret,
+    Sweater,
+    Hoodie,
+    Parcel,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 53] = [
+    pub const ALL: [Icon; 62] = [
         Icon::Bag,
         Icon::Map,
         Icon::Menu,
@@ -127,6 +136,15 @@ impl Icon {
         Icon::Book,
         Icon::Close,
         Icon::Drop,
+        Icon::Glasses,
+        Icon::Scarf,
+        Icon::Satchel,
+        Icon::StrawHat,
+        Icon::Hairpin,
+        Icon::Beret,
+        Icon::Sweater,
+        Icon::Hoodie,
+        Icon::Parcel,
     ];
 
     fn index(self) -> u32 {
@@ -571,6 +589,82 @@ impl Icon {
             Icon::Drop => (segment(p, v(0.0, -0.85), v(0.0, 0.1)) - 0.1)
                 .min(polygon(p, &[v(-0.45, 0.0), v(0.45, 0.0), v(0.0, 0.5)]))
                 .min(rbox(p - v(0.0, 0.8), v(0.82, 0.08), 0.08)),
+            Icon::Glasses => {
+                let q = v(p.x.abs(), p.y);
+                let lens = circle(q - v(0.45, 0.1), 0.36).abs() - 0.08;
+                let bridge = segment(p, v(-0.1, 0.02), v(0.1, 0.02)) - 0.07;
+                let arm = segment(q, v(0.8, 0.0), v(0.92, -0.3)) - 0.07;
+                lens.min(bridge).min(arm)
+            }
+            Icon::Scarf => {
+                let wrap = rbox(p - v(0.0, -0.4), v(0.72, 0.24), 0.22);
+                let tail = rbox(rotate(p - v(0.22, 0.3), 0.12), v(0.2, 0.52), 0.05);
+                let fringe = (segment(p, v(0.02, 0.62), v(0.42, 0.57)) - 0.04)
+                    .min(segment(p, v(-0.5, -0.36), v(0.5, -0.36)) - 0.035);
+                wrap.min(tail).max(-fringe)
+            }
+            Icon::Satchel => {
+                let body = rbox(p - v(0.0, 0.18), v(0.62, 0.66), 0.22);
+                let handle = (circle(p - v(0.0, -0.52), 0.24).abs() - 0.08).max(p.y + 0.42);
+                let pocket = rbox(p - v(0.0, 0.42), v(0.4, 0.24), 0.08).abs() - 0.045;
+                let flap = segment(p, v(-0.5, -0.02), v(0.5, -0.02)) - 0.045;
+                body.min(handle).max(-pocket).max(-flap)
+            }
+            Icon::StrawHat => {
+                let brim = circle(v(p.x, (p.y - 0.32) * 3.4), 0.92) / 3.4;
+                let crown = rbox(p - v(0.0, -0.1), v(0.48, 0.42), 0.26);
+                let band = segment(p, v(-0.48, 0.12), v(0.48, 0.12)) - 0.05;
+                brim.min(crown).max(-band)
+            }
+            Icon::Hairpin => {
+                let mut petals = f32::MAX;
+                for k in 0..5 {
+                    let q = rotate(p - v(-0.2, -0.2), k as f32 / 5.0 * std::f32::consts::TAU);
+                    petals = petals.min(circle(q - v(0.0, -0.36), 0.27));
+                }
+                let core = circle(p - v(-0.2, -0.2), 0.2).abs() - 0.045;
+                let pin = segment(p, v(0.2, 0.2), v(0.8, 0.8)) - 0.08;
+                petals.max(-core).min(pin)
+            }
+            Icon::Beret => {
+                let q = rotate(p - v(0.0, 0.0), 0.2);
+                let top = circle(v(q.x, q.y * 1.9), 0.85) / 1.9;
+                let band = rbox(q - v(0.0, 0.42), v(0.5, 0.1), 0.08);
+                let stem = segment(q, v(0.05, -0.45), v(0.1, -0.68)) - 0.06;
+                let gap = segment(q, v(-0.5, 0.29), v(0.5, 0.29)) - 0.035;
+                top.min(band).max(-gap).min(stem)
+            }
+            Icon::Sweater => {
+                let q = v(p.x.abs(), p.y);
+                let body = rbox(p - v(0.0, 0.12), v(0.46, 0.62), 0.08);
+                let sleeve = segment(q, v(0.42, -0.32), v(0.76, 0.42)) - 0.17;
+                let neck = circle(p - v(0.0, -0.56), 0.2);
+                let knit = (segment(p, v(-0.4, 0.0), v(0.4, 0.0)) - 0.035)
+                    .min(segment(p, v(-0.4, 0.2), v(0.4, 0.2)) - 0.035)
+                    .min(segment(p, v(-0.4, 0.56), v(0.4, 0.56)) - 0.035);
+                body.min(sleeve).max(-neck).max(-knit)
+            }
+            Icon::Hoodie => {
+                let q = v(p.x.abs(), p.y);
+                let body = rbox(p - v(0.0, 0.2), v(0.46, 0.58), 0.08);
+                let sleeve = segment(q, v(0.42, -0.2), v(0.76, 0.48)) - 0.17;
+                let hood = circle(p - v(0.0, -0.46), 0.42);
+                let face = circle(p - v(0.0, -0.42), 0.22);
+                let strings = segment(q, v(0.1, -0.12), v(0.12, 0.14)) - 0.03;
+                let pocket = rbox(p - v(0.0, 0.46), v(0.28, 0.14), 0.06).abs() - 0.035;
+                body.min(sleeve)
+                    .min(hood)
+                    .max(-face)
+                    .max(-strings)
+                    .max(-pocket)
+            }
+            Icon::Parcel => {
+                let body = rbox(p - v(0.0, 0.16), v(0.72, 0.58), 0.08);
+                let ribbon = (segment(p, v(0.0, -0.4), v(0.0, 0.76)) - 0.06)
+                    .min(segment(p, v(-0.72, 0.1), v(0.72, 0.1)) - 0.06);
+                let bow = circle(v(p.x.abs() - 0.24, p.y + 0.62), 0.2).abs() - 0.065;
+                body.max(-ribbon).min(bow)
+            }
         }
     }
 }

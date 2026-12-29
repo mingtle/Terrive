@@ -1,43 +1,62 @@
 mod actions;
+mod architecture;
+mod bend;
 mod camera;
 mod character;
 mod chat;
+mod cloth;
 mod components;
 mod controls;
+mod creator;
 mod cursor;
 mod environment;
 mod expression;
+mod face;
+mod figure;
+mod flesh;
 mod garden;
+mod gear;
 mod graphics;
 mod ground;
+mod guide;
 mod home;
 mod hud;
 mod identity;
 mod input;
 mod item_art;
+mod keepers;
 mod loading;
 mod local;
+mod menu;
 mod minimap;
 mod models;
+mod motion_shots;
+mod moves;
+mod music;
 mod nature;
 mod net;
 mod pacer;
 mod perf;
 mod play;
+mod props;
 mod race;
 mod scenery;
 mod screenshot;
+mod shop_rooms;
 mod signs;
 mod skeleton;
+mod sounds;
 mod street_furniture;
 mod systems;
 mod terrain;
 mod textures;
+mod title;
 mod trees;
 mod ui;
 mod vegetation;
 mod water;
 mod weather;
+mod wheel;
 mod windows;
 
 use terrive_core::WorldClock;
@@ -48,6 +67,7 @@ use terrive_platform::{App, Event, Flow, Key, Window, WindowConfig};
 use terrive_render::{DrawList, MeshData, MeshId, Overlay, Renderer, Scene};
 use terrive_shared::components::{InZone, Motion, MoveInput, Mover, Transform};
 use terrive_shared::map::{OUTDOOR, SharedMap, WorldMap, ZoneId, ZoneKind};
+use terrive_shared::protocol::ClientMsg;
 
 use camera::OrbitCamera;
 use components::{CharacterLook, DisplayName, LocalPlayer, WalkAnim};
@@ -93,8 +113,6 @@ pub struct Meshes {
     pub far_trees: [MeshId; 4],
     /// 원기둥 (반지름 0.5, 높이 1)
     pub cylinder: MeshId,
-    /// 차 지붕·유리창
-    pub car_cabin: MeshId,
     /// 활엽수 (가지, 잎 카드)
     pub broadleaf: [(MeshId, MeshId); 4],
     /// 침엽수 (가지, 잎 카드)
@@ -167,7 +185,6 @@ impl Meshes {
                 renderer.upload_mesh(&trees::far_tree(0x6661_7200 + i as u64, i < 2))
             }),
             cylinder: renderer.upload_mesh(&street_furniture::cylinder(16)),
-            car_cabin: renderer.upload_mesh(&street_furniture::car_cabin()),
             broadleaf: std::array::from_fn(|i| {
                 upload_tree(renderer, &trees::broadleaf(0x7472_6565 + i as u64))
             }),
@@ -222,7 +239,11 @@ struct Client {
     /// 프로그램을 켠 때 (구름·바람·물결 시간)
     born: std::time::Instant,
     /// 일시정지 메뉴 (조작 키 바꾸기)
-    menu: controls::Menu,
+    menu: menu::Menu,
+    /// 프레임을 지키려고 3D 해상도를 맞추는 것
+    auto_scale: pacer::AutoScale,
+    /// 지금 켜져 있는 수직 동기화
+    vsync: bool,
     /// 창이 앞에 있는지
     focused: bool,
     /// 마지막으로 창에 맞춘 화면 모드와 창 크기
@@ -232,7 +253,18 @@ struct Client {
     /// 불러오기 화면 (다 걷히면 None)
     loading: Option<loading::Loading>,
     /// 마지막으로 정한 마우스 가두기 (같으면 다시 부르지 않는다)
+    /// 입력기(한글)가 켜져 있는지
+    text_input: bool,
     captured: Option<bool>,
+    /// 메인 화면 (게임 중이면 None)
+    front: Option<title::Title>,
+    /// 지금 쓰는 프로필과 그 캐릭터의 마지막 모습
+    profile: String,
+    card: Option<identity::Card>,
+    card_timer: f32,
+    /// 게임에 막 들어왔다 (화면이 밝아지는 중)
+    entered: Option<std::time::Instant>,
+    options: Options,
 }
 
 /// 실행 옵션:
@@ -240,6 +272,7 @@ struct Client {
 ///                  [--lag 왕복ms] [--jitter ms] [--loss %]   ← 지연 시뮬레이터 (시험용)
 ///                  [--bench 초]   ← 수직 동기화를 끄고 성능을 재어 찍은 뒤 끝낸다
 ///                                   (TERRIVE_BENCH_VSYNC=1이면 수직 동기화를 켠 채로 잰다)
+#[derive(Clone)]
 struct Options {
     server: String,
     name: String,
@@ -250,6 +283,8 @@ struct Options {
     /// 지정하면 창을 띄우지 않고 이 폴더에 스크린샷만 저장하고 끝낸다
     screenshot: Option<String>,
     bench: Option<f64>,
+    /// 메인 화면을 건너뛰고 바로 들어간다 (--profile·--name·--offline·--bench)
+    direct: bool,
 }
 
 impl Options {
@@ -271,58 +306,77 @@ impl Options {
                 value("--loss").and_then(|v| v.parse().ok()).unwrap_or(0.0),
             ),
             screenshot: value("--screenshot"),
+            direct: ["--profile", "--name", "--offline", "--bench"]
+                .iter()
+                .any(|f| args.iter().any(|a| a == f)),
             bench: value("--bench").and_then(|v| v.parse().ok()),
         }
     }
 }
 
+/// 한 캐릭터로 노는 동안의 것들을 처음 상태로 (캐릭터를 바꿀 때 앞사람 것이 남지 않게)
+fn fresh_session(world: &mut World, profile: &str) {
+    world.insert_resource(terrive_shared::new_world_clock());
+    world.insert_resource(chat::ChatState::default());
+    world.insert_resource(net::MeView::default());
+    world.insert_resource(net::SocialView::default());
+    world.insert_resource(actions::DressUp::default());
+    world.insert_resource(actions::ActionState::default());
+    world.insert_resource(net::WalletView::default());
+    world.insert_resource(hud::WorkView::default());
+    world.insert_resource(minimap::MapState::default());
+    world.insert_resource(home::HomeView::default());
+    world.insert_resource(play::FishView::default());
+    world.insert_resource(garden::GardenView::default());
+    world.insert_resource(race::RaceView::default());
+    world.insert_resource(play::BallView::default());
+    world.insert_resource(OrbitCamera::new());
+    world.insert_resource(windows::Windows::load(profile));
+    world.insert_resource(ground::GroundView::default());
+}
+
+fn connect(world: &mut World, options: &Options, profile: &str, name: &str) -> std::io::Result<()> {
+    let token = identity::load_or_create(profile)?;
+    let addr = terrive_net::resolve(&options.server)?;
+    let net = NetClient::connect(
+        addr,
+        options.server.clone(),
+        identity::known_server_key(&options.server),
+        name.to_string(),
+        token,
+        options.conditions,
+    )?;
+    println!("[net] 서버 {}에 접속 시도 중...", net.server());
+    world.insert_resource(net);
+    Ok(())
+}
+
 impl Client {
     fn new(options: Options) -> Self {
         let mut world = World::new();
-        world.insert_resource(terrive_shared::new_world_clock());
         world.insert_resource::<SharedMap>(WorldMap::shared());
         let mut input = Input::default();
         input.bindings = controls::Bindings::load();
         world.insert_resource(input);
-        world.insert_resource(chat::ChatState::default());
-        world.insert_resource(actions::ActionState::default());
-        world.insert_resource(net::WalletView::default());
-        world.insert_resource(hud::WorkView::default());
-        world.insert_resource(minimap::MapState::default());
-        world.insert_resource(home::HomeView::default());
-        world.insert_resource(play::FishView::default());
-        world.insert_resource(garden::GardenView::default());
-        world.insert_resource(race::RaceView::default());
-        world.insert_resource(play::BallView::default());
-        world.insert_resource(OrbitCamera::new());
-        world.insert_resource(windows::Windows::load(&options.profile));
-        world.insert_resource(ground::GroundView::default());
-
+        fresh_session(&mut world, &options.profile);
         if options.offline {
             println!("[net] 오프라인 모드");
-        } else {
-            let connect = identity::load_or_create(&options.profile).and_then(|token| {
-                let addr = terrive_net::resolve(&options.server)?;
-                let trusted = identity::known_server_key(&options.server);
-                NetClient::connect(
-                    addr,
-                    options.server.clone(),
-                    trusted,
-                    options.name.clone(),
-                    token,
-                    options.conditions,
-                )
-            });
-            match connect {
-                Ok(net) => {
-                    println!("[net] 서버 {}에 접속 시도 중...", net.server());
-                    world.insert_resource(net);
-                }
-                Err(e) => eprintln!(
-                    "[net] 접속 준비 실패 ({}): {e}. 오프라인으로 실행합니다.",
-                    options.server
-                ),
-            }
+        } else if options.direct
+            && let Err(e) = connect(&mut world, &options, &options.profile, &options.name)
+        {
+            eprintln!(
+                "[net] 접속 준비 실패 ({}): {e}. 오프라인으로 실행합니다.",
+                options.server
+            );
+        }
+
+        let graphics = graphics::Graphics::load_or_env();
+        world.insert_resource(sounds::SoundQueue::default());
+        // 성능을 잴 때는 소리를 내지 않는다
+        if options.bench.is_none()
+            && let Some(s) = sounds::Sounds::open(graphics.volumes)
+        {
+            world.insert_resource(s);
         }
 
         let mut schedule = Schedule::new();
@@ -333,10 +387,12 @@ impl Client {
         schedule.add("remote_interpolation", net::remote_interpolation);
         schedule.add("ball", play::ball_system);
         schedule.add("fishing_marker", play::fishing_marker);
+        schedule.add("keepers", keepers::keepers);
         schedule.add("walk_animation", systems::walk_animation);
         schedule.add("camera_follow", systems::camera_follow);
         schedule.add("bubble_timer", hud::bubble_timer);
         schedule.add("chat", chat::chat_system);
+        schedule.add("sound", sounds::sound_system);
 
         Self {
             window: None,
@@ -358,12 +414,21 @@ impl Client {
             bench_log: perf::BenchLog::default(),
             scene_ms: 0.0,
             born: std::time::Instant::now(),
-            menu: controls::Menu::with_graphics(graphics::Graphics::load_or_env()),
+            menu: menu::Menu::with_graphics(graphics),
+            auto_scale: pacer::AutoScale::default(),
+            vsync: true,
             focused: false,
             display_applied: None,
             last_fullscreen: terrive_platform::DisplayMode::Borderless,
             loading: None,
             captured: None,
+            text_input: false,
+            front: (!options.direct).then(|| title::Title::open(false)),
+            card: identity::load_card(&options.profile),
+            profile: options.profile.clone(),
+            card_timer: 0.0,
+            entered: None,
+            options,
         }
     }
 
@@ -384,6 +449,203 @@ impl Client {
             InZone(OUTDOOR),
         ));
         self.world.insert(player, DisplayName(self.name.clone()));
+    }
+
+    /// 이 캐릭터로 놀 준비: 앞사람 것을 치우고 내 캐릭터를 새로 세운다
+    fn start_session(&mut self, profile: &str) {
+        self.world.remove_resource::<NetClient>();
+        let old: Vec<_> = self
+            .world
+            .query::<LocalPlayer>()
+            .map(|(e, _)| e)
+            .chain(self.world.query::<components::Remote>().map(|(e, _)| e))
+            .collect();
+        for e in old {
+            self.world.despawn(e);
+        }
+        home::clear_decor(&mut self.world);
+        fresh_session(&mut self.world, profile);
+        self.profile = profile.to_string();
+        self.card = identity::load_card(profile);
+        self.card_timer = 0.0;
+        if let Some(c) = &self.card {
+            self.name = c.name.clone();
+            // 만들 때 이미 꾸몄다: 들어가자마자 꾸미기 창을 열지 않는다
+            self.world
+                .resource_mut::<actions::DressUp>()
+                .already_chosen();
+        }
+        self.spawn_local_player();
+        if let Some(c) = &self.card {
+            let look = CharacterLook::from_avatar(c.look);
+            let me = self.world.query::<LocalPlayer>().map(|(e, _)| e).next();
+            if let Some(e) = me {
+                self.world.insert(e, look);
+            }
+        }
+    }
+
+    /// 게임에서 캐릭터 고르기로
+    fn back_to_title(&mut self) {
+        self.keep_card();
+        self.start_session("default");
+        self.front = Some(title::Title::open(true));
+        self.captured = None;
+        self.sync_cursor();
+    }
+
+    /// 메인 화면이 부탁한 일
+    fn title_request(&mut self, r: title::Request) {
+        use title::Request;
+        match r {
+            Request::Join(profile) => {
+                self.start_session(&profile);
+                let name = self.card.as_ref().map_or(String::new(), |c| c.name.clone());
+                if let Err(e) = connect(&mut self.world, &self.options, &profile, &name)
+                    && let Some(t) = &mut self.front
+                {
+                    t.fail(format!("접속을 준비하지 못했어요: {e}"));
+                }
+            }
+            Request::Leave => {
+                self.world.remove_resource::<NetClient>();
+            }
+            Request::Alone => {
+                self.world.remove_resource::<NetClient>();
+                self.enter_game();
+            }
+            Request::Settings => {
+                self.menu.on_title = true;
+                self.menu.open_settings(0);
+            }
+            Request::Quit => self.exit = true,
+            Request::TextInput(on) => {
+                if let Some(w) = &self.window {
+                    w.set_text_input(on);
+                }
+            }
+        }
+    }
+
+    fn enter_game(&mut self) {
+        if let Some(mut t) = self.front.take() {
+            t.clear(&mut self.world);
+        }
+        self.menu.on_title = false;
+        // 메인 화면에서 감춰 둔 내 캐릭터를 다시 보인다
+        let distance = self
+            .world
+            .resource::<Input>()
+            .bindings
+            .get(controls::Opt::Distance);
+        let camera = self.world.resource_mut::<OrbitCamera>();
+        camera.first_person = false;
+        camera.distance = distance;
+        self.entered = Some(std::time::Instant::now());
+        self.captured = None;
+        self.sync_cursor();
+    }
+
+    /// 접속 중: 서버가 받아 주면 게임으로, 거절하면 까닭을 보여 준다
+    fn watch_join(&mut self) {
+        let Some(t) = &mut self.front else { return };
+        if t.screen != title::Screen::Joining {
+            return;
+        }
+        let Some(net) = self.world.try_resource::<NetClient>() else {
+            return;
+        };
+        if let NetState::Rejected(why) = &net.state {
+            t.fail(format!("들어가지 못했어요: {why}"));
+        } else if net.synced() {
+            self.enter_game();
+        }
+    }
+
+    /// 새로 만든 캐릭터의 이름과 모습을 서버에 알리고, 고르기 화면에 보일 카드를 적어 둔다
+    fn keep_card(&mut self) {
+        let me = self.world.resource::<net::MeView>();
+        if self.options.bench.is_some() || !me.known || !self.online() {
+            return;
+        }
+        let progress = me.progress;
+        if progress.guide == terrive_shared::guide::Guide::Look {
+            return;
+        }
+        let name = self
+            .world
+            .query2::<LocalPlayer, DisplayName>()
+            .map(|(_, _, n)| n.0.clone())
+            .next()
+            .unwrap_or_default();
+        if name.is_empty() {
+            return;
+        }
+        let card = identity::Card {
+            name,
+            look: progress.avatar,
+            coins: self.world.resource::<net::WalletView>().coins,
+            day: self.world.resource::<WorldClock>().day() + 1,
+            played: identity::now(),
+        };
+        if let Err(e) = identity::save_card(&self.profile, &card) {
+            eprintln!("[계정] 캐릭터 카드를 적지 못함: {e}");
+        }
+        self.card = Some(card);
+    }
+
+    /// 만들기 화면에서 고른 모습을 처음 한 번 보낸다 (꾸미기 창을 다시 띄우지 않게)
+    fn send_first_look(&mut self) {
+        let me = self.world.resource::<net::MeView>();
+        if !me.known || me.progress.guide != terrive_shared::guide::Guide::Look {
+            return;
+        }
+        let Some(card) = self.card.take() else { return };
+        if let Some(net) = self.world.try_resource_mut::<NetClient>() {
+            net.request(|request| ClientMsg::SetLook {
+                request,
+                name: card.name,
+                avatar: card.look,
+            });
+        }
+    }
+
+    /// 메인 화면 한 프레임: 뒤로 마을이 보이고 인물이 서 있다
+    fn render_title(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let Some((w, h)) = self.renderer.as_ref().map(|r| r.size()) else {
+            return Ok(());
+        };
+        let Some(title) = &mut self.front else {
+            return Ok(());
+        };
+        let camera = title.camera();
+        self.overlay.clear();
+        if !self.menu.is_open() {
+            title.draw(
+                &mut self.overlay,
+                (w as f32, h as f32),
+                &self.options.server,
+            );
+        }
+        let lighting = title_scene(&self.world, camera.position, &mut self.draws);
+        let bindings = self.world.resource::<Input>().bindings.clone();
+        self.menu
+            .draw(&bindings, (w as f32, h as f32), self.overlay.layer());
+        if let Some(l) = &mut self.loading {
+            l.draw(self.overlay.layer(), (w as f32, h as f32));
+        }
+        let scene = Scene {
+            camera,
+            time: (self.born.elapsed().as_secs_f64() % 10_000.0) as f32,
+            lighting,
+            draws: &self.draws,
+            bones: &self.draws.bones,
+            overlay: &self.overlay,
+        };
+        match &mut self.renderer {
+            Some(r) => r.render(&scene),
+            None => Ok(()),
+        }
     }
 
     fn render(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -422,6 +684,16 @@ impl Client {
             weather::particles(
                 &now,
                 camera.target,
+                camera.position,
+                seconds,
+                self.world.resource::<Meshes>(),
+                &mut self.draws,
+            );
+            weather::season_particles(
+                terrive_shared::season::Season::of(clock.day()),
+                &now,
+                camera.target,
+                camera.position,
                 seconds,
                 self.world.resource::<Meshes>(),
                 &mut self.draws,
@@ -446,7 +718,7 @@ impl Client {
         let status = hud::Status {
             place: &place,
             weather: now.kind.name(),
-            play: play::status_lines(&self.world, zone, clock.hour()),
+            play: play::status_lines(&self.world, zone, clock.day(), clock.hour()),
             day: clock.day(),
             hour: clock.hour(),
             work: if self.online() {
@@ -475,6 +747,9 @@ impl Client {
                     &mut self.overlay,
                 )
             });
+        if self.menu.graphics.show_fps {
+            self.perf.draw_fps(&mut self.overlay, w as f32);
+        }
         self.perf.draw(&mut self.overlay, h as f32);
         if self.perf.show && self.pacer.enabled {
             // 고르게 내기 목표 빠르기
@@ -490,12 +765,31 @@ impl Client {
             t.background = Some([0.0, 0.0, 0.0, 0.55]);
             self.overlay.texts.push(t);
         }
-        let bindings = self.world.resource::<Input>().bindings.clone();
+        let input = self.world.resource::<Input>();
+        let bindings = input.bindings.clone();
+        if input.wheel.open {
+            input.wheel.draw((w as f32, h as f32), &mut self.overlay);
+        }
         // 메뉴와 불러오기 화면은 창들 위에
         self.menu
             .draw(&bindings, (w as f32, h as f32), self.overlay.layer());
         if let Some(l) = &mut self.loading {
             l.draw(self.overlay.layer(), (w as f32, h as f32));
+        }
+        // 메인 화면에서 막 들어왔다: 어둠이 걷힌다
+        if let Some(at) = self.entered {
+            let k = 1.0 - at.elapsed().as_secs_f32() / 0.7;
+            if k <= 0.0 {
+                self.entered = None;
+            } else {
+                self.overlay.layer().panels.push(terrive_render::Panel::new(
+                    0.0,
+                    0.0,
+                    w as f32,
+                    h as f32,
+                    [0.004, 0.006, 0.014, k],
+                ));
+            }
         }
         self.scene_ms = started.elapsed().as_secs_f32() * 1000.0;
         let scene = Scene {
@@ -534,9 +828,12 @@ impl Client {
     }
 
     fn update_title(&mut self) {
-        let zone = systems::current_zone(&self.world);
-        let place = systems::place_name(&self.world, zone);
-        let title = format!("Terrive — {place}");
+        let title = if self.front.is_some() {
+            "Terrive".to_string()
+        } else {
+            let zone = systems::current_zone(&self.world);
+            format!("Terrive — {}", systems::place_name(&self.world, zone))
+        };
         if title != self.title {
             if let Some(win) = &self.window {
                 win.set_title(&title);
@@ -573,11 +870,27 @@ impl Client {
             }
             _ => {}
         }
+        let target = chat.target.clone();
         if close && let Some(w) = &self.window {
             w.set_text_input(false);
         }
-        if let Some(text) = said {
-            self.say(text);
+        self.text_input = !close;
+        let Some(text) = said else { return };
+        match target {
+            chat::Target::Chat => self.say(text),
+            chat::Target::Name => {
+                self.world.resource_mut::<windows::Windows>().draft_name = Some(text);
+            }
+            chat::Target::Whisper(to, _) => {
+                if let Some(net) = self.world.try_resource_mut::<NetClient>() {
+                    net.request(|request| ClientMsg::Whisper { request, to, text });
+                }
+            }
+            chat::Target::Note => {
+                if let Some(net) = self.world.try_resource_mut::<NetClient>() {
+                    net.request(|request| ClientMsg::WriteNote { request, text });
+                }
+            }
         }
     }
 
@@ -594,7 +907,13 @@ impl Client {
             );
         }
         let online = self.online();
-        let name = self.name.clone();
+        // 이름은 게임 안에서 바꿀 수 있다
+        let name = self
+            .world
+            .query2::<LocalPlayer, DisplayName>()
+            .map(|(_, _, n)| n.0.clone())
+            .next()
+            .unwrap_or_else(|| self.name.clone());
         let chat = self.world.resource_mut::<chat::ChatState>();
         chat.add_line(&name, &text, true);
         if online {
@@ -622,6 +941,10 @@ impl Client {
             Step::Map => {
                 let map = self.world.resource::<SharedMap>().clone();
                 renderer.set_map_image(&minimap::image(&map));
+                let city = architecture::Architecture::upload(renderer, &map);
+                let props = props::Props::upload(renderer, &map);
+                self.world.insert_resource(props);
+                self.world.insert_resource(city);
             }
             Step::Town => {
                 let map = self.world.resource::<SharedMap>().clone();
@@ -670,18 +993,27 @@ impl Client {
         }
     }
 
-    /// 마우스를 가둘지 정해 바뀌었을 때만 창에 알리고, 커서 그림을 고른다.
-    /// 게임 중에는 가둬 시점을 돌리고, 메뉴·창이 열렸거나 Alt를 누르고 있거나 불러오는 중이면 푼다
     /// 화질 설정을 렌더러·풀·프레임 빠르기에 맞춘다 (바뀐 것이 없으면 거의 일이 없다)
     fn apply_graphics(&mut self) {
         let g = self.menu.graphics;
         if let Some(r) = &mut self.renderer {
-            r.set_quality(g.quality());
+            let mut q = g.quality();
+            q.render_scale = (q.render_scale * self.auto_scale.factor()).max(0.45);
+            r.set_quality(q);
+            // 벤치마크는 수직 동기화를 따로 정한다
+            if g.vsync != self.vsync && self.bench.is_none() {
+                r.set_vsync(g.vsync);
+                self.vsync = g.vsync;
+            }
         }
         if let Some(m) = self.world.try_resource_mut::<nature::Meadow>() {
             m.reach = g.grass;
         }
         self.pacer.cap = g.fps_cap;
+        let muted = !self.focused;
+        if let Some(s) = self.world.try_resource_mut::<sounds::Sounds>() {
+            s.set_volumes(g.volumes, muted);
+        }
         // 화면 모드: 바뀌었을 때만 창에 알린다 (창 모드가 아니면 창 크기는 상관없다)
         let want = (g.display, g.window_size);
         let changed = match self.display_applied {
@@ -717,6 +1049,8 @@ impl Client {
         self.apply_graphics();
     }
 
+    /// 마우스를 가둘지 정해 바뀌었을 때만 창에 알리고, 커서 그림을 고른다.
+    /// 게임 중에는 가둬 시점을 돌리고, 메뉴·창이 열렸거나 Alt를 누르고 있거나 불러오는 중이면 푼다
     fn sync_cursor(&mut self) {
         let input = self.world.resource::<Input>();
         let alt = input.held(Key::Alt);
@@ -726,6 +1060,7 @@ impl Client {
             && !wins.any_open()
             && !alt
             && self.loading.as_ref().is_none_or(|l| !l.blocking())
+            && self.front.is_none()
             && self.bench.is_none();
         let look = if self.menu.is_open() {
             cursor::ARROW
@@ -743,11 +1078,26 @@ impl Client {
     }
 
     fn quit(&mut self) -> Flow {
+        if self.front.is_none() {
+            self.keep_card();
+        }
         if let Some(net) = self.world.try_resource_mut::<NetClient>() {
             net.say_goodbye();
         }
         Flow::Exit
     }
+}
+
+/// 메인 화면의 하늘 시각: 해가 낮아 빛이 따뜻한 아침
+const TITLE_HOUR: f64 = 9.0;
+
+/// 메인 화면의 배경: 봄날 아침의 광장 (내 캐릭터는 아직 없다)
+pub fn title_scene(world: &World, eye: Vec3, draws: &mut DrawList) -> terrive_render::Lighting {
+    let night = environment::night_factor(TITLE_HOUR);
+    systems::collect_draws(world, OUTDOOR, night, eye, draws);
+    let mut clock = terrive_shared::new_world_clock();
+    clock.set(0, TITLE_HOUR * 3600.0);
+    environment::lighting(&clock)
 }
 
 impl App for Client {
@@ -803,7 +1153,16 @@ impl App for Client {
                 return;
             }
             Event::CursorMoved { x, y } => {
-                self.menu.cursor_moved(*x, *y);
+                if self.menu.is_open() {
+                    let mut b = self.world.resource::<Input>().bindings.clone();
+                    self.menu.cursor_moved(*x, *y, &mut b);
+                    self.world.resource_mut::<Input>().bindings = b;
+                    return;
+                }
+                if let Some(t) = &mut self.front {
+                    t.event(&event);
+                    return;
+                }
                 self.world
                     .resource_mut::<windows::Windows>()
                     .mouse_move(*x, *y);
@@ -827,19 +1186,50 @@ impl App for Client {
         // 메뉴가 열려 있으면 메뉴가 입력을 모두 받는다
         if self.menu.is_open() {
             let mut bindings = self.world.resource::<Input>().bindings.clone();
-            let result = match event {
-                Event::Key { key, pressed: true } => self.menu.key(key, &mut bindings),
+            let result = match &event {
+                Event::Key { key, pressed: true } => self.menu.key(*key, &mut bindings),
                 Event::MouseButton {
                     button: terrive_platform::MouseButton::Left,
                     pressed: true,
-                } => self.menu.click(&mut bindings),
-                _ => controls::MenuResult::None,
+                } => self.menu.press(&mut bindings),
+                Event::MouseButton {
+                    button: terrive_platform::MouseButton::Left,
+                    pressed: false,
+                } => {
+                    self.menu.release(&bindings);
+                    menu::MenuResult::None
+                }
+                _ => menu::MenuResult::None,
             };
             self.world.resource_mut::<Input>().bindings = bindings;
+            if matches!(
+                event,
+                Event::Key { pressed: true, .. } | Event::MouseButton { pressed: true, .. }
+            ) {
+                sounds::cue(&mut self.world, sounds::Cue::Click);
+            }
             match result {
-                controls::MenuResult::Quit => self.exit = true,
-                controls::MenuResult::Resume => self.sync_cursor(),
-                controls::MenuResult::None => {}
+                menu::MenuResult::Quit => self.exit = true,
+                menu::MenuResult::Characters => self.back_to_title(),
+                menu::MenuResult::Resume => self.sync_cursor(),
+                menu::MenuResult::None => {}
+            }
+            return;
+        }
+        if let Some(t) = &mut self.front {
+            if let Event::Key {
+                key: Key::F3,
+                pressed: true,
+            } = event
+            {
+                self.perf.show = !self.perf.show;
+            }
+            let request = t.event(&event);
+            if matches!(event, Event::MouseButton { pressed: true, .. }) {
+                sounds::cue(&mut self.world, sounds::Cue::Click);
+            }
+            if let Some(r) = request {
+                self.title_request(r);
             }
             return;
         }
@@ -874,6 +1264,9 @@ impl App for Client {
                     .resource_mut::<windows::Windows>()
                     .mouse_button(button, pressed, shift);
                 if used {
+                    if pressed {
+                        sounds::cue(&mut self.world, sounds::Cue::Click);
+                    }
                     return;
                 }
                 // 열린 창 없이 세상을 누르면 다시 마우스로 시점을 돌린다 (다른 창에 갔다 왔을 때)
@@ -887,9 +1280,10 @@ impl App for Client {
                 }
             }
             // 창 위에서 바퀴를 굴려도 시점을 당기지 않는다
-            Event::Scroll { .. }
+            Event::Scroll { lines }
                 if !captured && self.world.resource::<windows::Windows>().over_ui() =>
             {
+                self.world.resource_mut::<windows::Windows>().scroll(lines);
                 return;
             }
             Event::Key {
@@ -971,8 +1365,30 @@ impl App for Client {
             .resource_mut::<WorldClock>()
             .advance(dt * time_scale);
 
-        self.schedule.run(&mut self.world, dt as f32);
-        self.world.resource_mut::<Input>().end_frame();
+        if let Some(mut t) = self.front.take() {
+            // 메인 화면: 접속만 처리하고 게임 입력은 받지 않는다
+            net::net_receive(&mut self.world, dt as f32);
+            t.update(&mut self.world, dt as f32);
+            systems::walk_animation(&mut self.world, dt as f32);
+            // 뒤에 서 있는 내 캐릭터는 감춘다
+            self.world.resource_mut::<OrbitCamera>().first_person = true;
+            sounds::sound_system(&mut self.world, dt as f32);
+            self.world.resource_mut::<Input>().end_frame();
+            self.front = Some(t);
+            self.watch_join();
+        } else {
+            self.schedule.run(&mut self.world, dt as f32);
+            if let Some(r) = &mut self.renderer {
+                shop_rooms::follow(&mut self.world, r);
+            }
+            self.world.resource_mut::<Input>().end_frame();
+            self.send_first_look();
+            self.card_timer += dt as f32;
+            if self.card_timer > 5.0 {
+                self.card_timer = 0.0;
+                self.keep_card();
+            }
+        }
         self.update_title();
         // 창 단추로 연 메뉴·지도
         let (menu, map) = {
@@ -990,14 +1406,23 @@ impl App for Client {
             m.big = !m.big;
         }
         // 서버에서 내 상태를 받았으면 (또는 오프라인이면) 불러오기 화면을 걷는다
-        let server_ready = self
-            .world
-            .try_resource::<NetClient>()
-            .is_none_or(|n| n.synced() || matches!(n.state, NetState::Rejected(_)));
+        let server_ready = self.front.is_some()
+            || self
+                .world
+                .try_resource::<NetClient>()
+                .is_none_or(|n| n.synced() || matches!(n.state, NetState::Rejected(_)));
         if let Some(l) = &mut self.loading {
             l.wait_for_server(server_ready);
             if l.gone() {
                 self.loading = None;
+            }
+        }
+        // 창의 단추로 글쓰기를 시작했으면 입력기를 켠다
+        if self.world.resource::<chat::ChatState>().typing && !self.text_input {
+            self.text_input = true;
+            self.world.resource_mut::<Input>().release_all();
+            if let Some(w) = &self.window {
+                w.set_text_input(true);
             }
         }
         self.sync_cursor();
@@ -1008,7 +1433,12 @@ impl App for Client {
         {
             r.set_present_at(at);
         }
-        if let Err(e) = self.render() {
+        let drawn = if self.front.is_some() {
+            self.render_title()
+        } else {
+            self.render()
+        };
+        if let Err(e) = drawn {
             eprintln!("렌더링 오류: {e}");
             return self.quit();
         }
@@ -1023,6 +1453,26 @@ impl App for Client {
                     .saturating_duration_since(started)
                     .as_secs_f64(),
             );
+        }
+        // 그래픽 카드가 버거우면 3D 해상도를 낮춘다 (성능을 잴 때와 창이 뒤에 있을 때는 그대로)
+        let auto = self.menu.graphics.auto_scale;
+        let measured = self.bench.is_some();
+        if auto == 0 || (measured && !self.pacer.enabled) {
+            self.auto_scale.reset();
+        } else if (self.focused || measured)
+            && let Some(r) = &self.renderer
+        {
+            let gpu: f32 = r.gpu_times().iter().map(|(_, ms)| ms).sum();
+            let budget = self.pacer.budget_ms(auto == 2);
+            let was = self.auto_scale.factor();
+            self.auto_scale.update(gpu, budget, dt as f32);
+            let now = self.auto_scale.factor();
+            if measured && now != was {
+                println!(
+                    "[scale] 3D 해상도 {:.0}% (GPU {gpu:.1}ms, 목표 {budget:.1}ms)",
+                    now * 100.0
+                );
+            }
         }
         let sample = perf::Sample {
             frame: frame_ms,

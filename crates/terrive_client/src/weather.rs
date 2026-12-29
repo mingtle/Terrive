@@ -3,6 +3,7 @@
 
 use terrive_math::{Mat4, Vec3};
 use terrive_render::{Draw, Lighting, Rgb};
+use terrive_shared::season::Season;
 use terrive_shared::weather::WeatherNow;
 
 use crate::Meshes;
@@ -12,6 +13,9 @@ const HALF: f32 = 16.0;
 const HEIGHT: f32 = 14.0;
 const MAX_DROPS: usize = 500;
 const MAX_FLAKES: usize = 400;
+/// 눈앞(m)의 것은 그리지 않는다 (굵은 막대처럼 보인다)
+const NEAR: f32 = 4.5;
+const SEASON_LEAVES: u32 = 90;
 const RAIN: Rgb = [0.70, 0.80, 0.98];
 const SNOW: Rgb = [1.0, 1.0, 1.0];
 const OVERCAST: [f32; 3] = [0.58, 0.62, 0.68];
@@ -76,7 +80,14 @@ pub fn apply(lighting: &mut Lighting, w: &WeatherNow) {
 }
 
 /// 빗줄기·눈송이 그리기. `seconds`는 계속 늘어나는 시간(초).
-pub fn particles(w: &WeatherNow, center: Vec3, seconds: f64, meshes: &Meshes, out: &mut Vec<Draw>) {
+pub fn particles(
+    w: &WeatherNow,
+    center: Vec3,
+    eye: Vec3,
+    seconds: f64,
+    meshes: &Meshes,
+    out: &mut Vec<Draw>,
+) {
     // 상자를 격자에 고정해서 카메라가 움직여도 빗줄기가 따라 미끄러지지 않게 한다
     let cell = HALF * 2.0;
     let wrap = |v: f32, origin: f32| origin + (v - origin).rem_euclid(cell) - HALF;
@@ -88,6 +99,9 @@ pub fn particles(w: &WeatherNow, center: Vec3, seconds: f64, meshes: &Meshes, ou
         let x = wrap(hash(i, 1) * cell, center.x);
         let z = wrap(hash(i, 2) * cell, center.z);
         let position = Vec3::new(x, HEIGHT - fall, z);
+        if (position - eye).length() < NEAR {
+            continue;
+        }
         out.push(Draw {
             mesh: meshes.cube,
             transform: Mat4::from_translation(position)
@@ -109,12 +123,71 @@ pub fn particles(w: &WeatherNow, center: Vec3, seconds: f64, meshes: &Meshes, ou
         let x = wrap(hash(i, 11) * cell + sway, center.x);
         let z = wrap(hash(i, 12) * cell, center.z);
         let position = Vec3::new(x, HEIGHT - fall, z);
+        if (position - eye).length() < NEAR {
+            continue;
+        }
         out.push(Draw {
             mesh: meshes.sphere,
             transform: Mat4::from_translation(position) * Mat4::from_scale(Vec3::splat(0.09)),
             color: SNOW,
             outline: false,
             glow: 0.5,
+            surface: terrive_render::Surface::Solid,
+            material: terrive_render::Material::Plain,
+            skin: None,
+        });
+    }
+}
+
+/// 봄에는 꽃잎, 가을에는 낙엽이 드문드문 날린다 (비나 눈이 오면 쉰다)
+pub fn season_particles(
+    season: Season,
+    w: &WeatherNow,
+    center: Vec3,
+    eye: Vec3,
+    seconds: f64,
+    meshes: &Meshes,
+    out: &mut Vec<Draw>,
+) {
+    let colors: [Rgb; 3] = match season {
+        Season::Spring => [[1.0, 0.72, 0.80], [1.0, 0.82, 0.88], [0.98, 0.62, 0.72]],
+        Season::Autumn => [[0.86, 0.42, 0.14], [0.90, 0.62, 0.18], [0.70, 0.26, 0.12]],
+        _ => return,
+    };
+    if w.rain.max(w.snow) > 0.1 {
+        return;
+    }
+    let cell = HALF * 2.0;
+    let wrap = |v: f32, origin: f32| origin + (v - origin).rem_euclid(cell) - HALF;
+    let size = if season == Season::Spring {
+        0.055
+    } else {
+        0.09
+    };
+    for i in 0..SEASON_LEAVES {
+        let t = seconds + hash(i, 24) as f64 * 100.0;
+        let speed = 0.5 + hash(i, 23) * 0.4;
+        let fall = ((t * speed as f64) % HEIGHT as f64) as f32;
+        let drift = (t % 1000.0) as f32 * 0.5;
+        let sway = ((t % 1000.0) as f32 * (0.9 + hash(i, 25))).sin() * 0.7;
+        let position = Vec3::new(
+            wrap(hash(i, 21) * cell + sway + drift, center.x),
+            HEIGHT - fall,
+            wrap(hash(i, 22) * cell, center.z),
+        );
+        if (position - eye).length() < NEAR {
+            continue;
+        }
+        let spin = (t % 1000.0) as f32 * (1.0 + hash(i, 26) * 2.0);
+        out.push(Draw {
+            mesh: meshes.sphere,
+            transform: Mat4::from_translation(position)
+                * Mat4::from_rotation_y(spin)
+                * Mat4::from_rotation_x(spin * 0.7)
+                * Mat4::from_scale(Vec3::new(size, size * 0.12, size * 1.5)),
+            color: colors[i as usize % colors.len()],
+            outline: false,
+            glow: 0.15,
             surface: terrive_render::Surface::Solid,
             material: terrive_render::Material::Plain,
             skin: None,

@@ -40,6 +40,13 @@ impl Server {
         if count == 0 {
             return;
         }
+        if item == items::PARCEL {
+            self.notice(
+                from,
+                "전해 주기로 한 꾸러미예요. 수첩에서 부탁을 그만둘 수 있어요",
+            );
+            return;
+        }
         if self.ground.iter().filter(|g| g.zone == zone).count() >= MAX_PER_ZONE {
             self.notice(from, "여기에는 더 내려놓을 자리가 없어요");
             return;

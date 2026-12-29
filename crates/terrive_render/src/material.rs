@@ -50,6 +50,19 @@ pub enum Material {
     ToonSkin,
     ToonHair,
     ToonCloth,
+    /// 무늬가 있는 만화풍 옷감 (모델 좌표로 그려 몸에 붙어 다닌다): 가로 줄, 세로 줄, 체크, 물방울, 물들임
+    ToonStripe,
+    ToonPinstripe,
+    ToonCheck,
+    ToonDot,
+    ToonDip,
+    /// 별, 하트, 마름모, 얼룩, 큰 체크, 꽃
+    ToonStar,
+    ToonHeart,
+    ToonArgyle,
+    ToonCamo,
+    ToonPlaid,
+    ToonFloral,
     /// 피부: 텍스처 없이 부드럽게 빛이 스민다
     Skin,
     /// 풀잎·들꽃: 뿌리는 땅에 붙어 있고 끝만 흔들리며, 뿌리 쪽이 어둡다.
@@ -59,9 +72,11 @@ pub enum Material {
     Leaves,
     /// 머리카락: 결을 따라 가는 줄무늬와 띠 모양 윤기
     Hair,
-    /// 빌딩 벽: 층마다 유리창이 줄지어 있고 (하늘이 비친다), 밤에는 군데군데 불이 켜진다.
-    /// 색은 창틀·벽 색. 층 높이 3.6m, 창 너비 3m.
-    Facade,
+    /// 유리창: 유리 너머에 방이 보이고 하늘이 비친다. 밤에는 군데군데 불이 켜진다.
+    /// 텍스처 좌표는 (칸, 층), 정점 색은 (쓰임 0 집·1 가게·2 사무실 + 씨앗 0~0.9, 칸 너비 m, 칸 높이 m).
+    Glass,
+    /// 실내 벽: 칠한 벽과 같지만 그림자를 드리우지 않는다 (방이 늘 환하게)
+    Inner,
 }
 
 /// 풀잎을 그리는 거리 (m). 그 밖은 잔디 텍스처만.
@@ -72,7 +87,20 @@ impl Material {
     pub fn is_toon(self) -> bool {
         matches!(
             self,
-            Material::ToonSkin | Material::ToonHair | Material::ToonCloth
+            Material::ToonSkin
+                | Material::ToonHair
+                | Material::ToonCloth
+                | Material::ToonStripe
+                | Material::ToonPinstripe
+                | Material::ToonCheck
+                | Material::ToonDot
+                | Material::ToonDip
+                | Material::ToonStar
+                | Material::ToonHeart
+                | Material::ToonArgyle
+                | Material::ToonCamo
+                | Material::ToonPlaid
+                | Material::ToonFloral
         )
     }
 
@@ -103,11 +131,23 @@ impl Material {
             Material::Blades => 101.0,
             Material::Leaves => 102.0,
             Material::Hair => 103.0,
-            Material::Facade => 104.0,
+            Material::Glass => 104.0,
             Material::Metal => 105.0,
+            Material::Inner => Material::Plaster.id(),
             Material::ToonSkin => 110.0,
             Material::ToonHair => 111.0,
             Material::ToonCloth => 112.0,
+            Material::ToonStripe => 113.0,
+            Material::ToonPinstripe => 114.0,
+            Material::ToonCheck => 115.0,
+            Material::ToonDot => 116.0,
+            Material::ToonDip => 117.0,
+            Material::ToonStar => 118.0,
+            Material::ToonHeart => 119.0,
+            Material::ToonArgyle => 120.0,
+            Material::ToonCamo => 121.0,
+            Material::ToonPlaid => 122.0,
+            Material::ToonFloral => 123.0,
             m => (Self::TEXTURED.iter().position(|t| *t == m).unwrap() + 1) as f32,
         }
     }
@@ -136,11 +176,23 @@ impl Material {
             Material::ToonSkin => "toon_skin",
             Material::ToonHair => "toon_hair",
             Material::ToonCloth => "toon_cloth",
+            Material::ToonStripe => "toon_stripe",
+            Material::ToonPinstripe => "toon_pinstripe",
+            Material::ToonCheck => "toon_check",
+            Material::ToonDot => "toon_dot",
+            Material::ToonDip => "toon_dip",
+            Material::ToonStar => "toon_star",
+            Material::ToonHeart => "toon_heart",
+            Material::ToonArgyle => "toon_argyle",
+            Material::ToonCamo => "toon_camo",
+            Material::ToonPlaid => "toon_plaid",
+            Material::ToonFloral => "toon_floral",
             Material::Skin => "skin",
             Material::Blades => "blades",
             Material::Leaves => "leaves",
             Material::Hair => "hair",
-            Material::Facade => "facade",
+            Material::Glass => "glass",
+            Material::Inner => "inner",
         }
     }
 }

@@ -190,10 +190,10 @@ fn places(map: &WorldMap) -> Vec<(Vec3, Rgba, &'static str, bool)> {
         }
     }
     for s in &map.shops {
-        if s.zone == OUTDOOR {
+        if let Some(at) = s.outside.or((s.zone == OUTDOOR).then_some(s.position)) {
             // 도시 가게는 가까울 때만, 마을 가게는 늘
-            let village = city::district_at(s.position.x, s.position.z) == District::Village;
-            out.push((s.position, SHOP, s.name, village));
+            let village = city::district_at(at.x, at.z) == District::Village;
+            out.push((at, SHOP, s.name, village));
         }
     }
     out.push((
@@ -510,6 +510,18 @@ pub fn draw(world: &World, zone: ZoneId, screen: (f32, f32), out: &mut Overlay) 
             ui::shape(out, ShapeKind::Dot, x, y, 3.6, [0.02, 0.05, 0.12, 0.9]);
             ui::shape(out, ShapeKind::Dot, x, y, 2.6, PEOPLE);
         }
+    }
+    // 가야 할 곳: 금빛 마름모 (미니맵에서 멀면 가장자리에)
+    if let Some((OUTDOOR, p)) = crate::guide::goal(world).and_then(|g| g.target) {
+        let (mut x, mut y) = view.to_screen(p.x, p.z);
+        if !big && !view.contains(x, y, 8.0) {
+            let (dx, dy) = (x - view.x, y - view.y);
+            let d = (dx * dx + dy * dy).sqrt().max(1e-3);
+            x = view.x + dx / d * (RADIUS - 8.0);
+            y = view.y + dy / d * (RADIUS - 8.0);
+        }
+        ui::shape(out, ShapeKind::Diamond, x, y, 9.5, [0.05, 0.04, 0.02, 0.95]);
+        ui::shape(out, ShapeKind::Diamond, x, y, 7.0, [1.0, 0.78, 0.2, 1.0]);
     }
     // 나: 보는 쪽 부채꼴 대신 옅은 원 + 화살표
     let (x, y) = view.to_screen(me.position.x, me.position.z);

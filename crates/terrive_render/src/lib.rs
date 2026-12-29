@@ -37,10 +37,25 @@ pub struct Quality {
     pub render_scale: f32,
     /// 해 그림자
     pub shadows: bool,
+    /// 그림자 가장자리를 곱게 (표본을 더 읽는다)
+    pub soft_shadows: bool,
     /// 땅의 입체 무늬(시차 매핑)·큰 얼룩, 먼 나무를 늦게 단순화하기 (끄면 가볍다)
     pub detail: bool,
     /// 풀잎이 보이는 거리 배율 (0.4~1)
     pub grass: f32,
+    /// 먼 것을 단순하게 바꾸는 거리의 배율 (0.5~1.5)
+    pub view: f32,
+    pub bloom: bool,
+    /// 구석 그늘 (SSAO)
+    pub corners: bool,
+    /// 햇살 줄기
+    pub rays: bool,
+    /// 먼 곳 흐리기
+    pub far_blur: bool,
+    /// 화면 밝기 (1 = 그대로)
+    pub brightness: f32,
+    /// 윤곽 세우기 (0~1)
+    pub sharpness: f32,
 }
 
 impl Default for Quality {
@@ -48,8 +63,16 @@ impl Default for Quality {
         Self {
             render_scale: 1.0,
             shadows: true,
+            soft_shadows: true,
             detail: true,
             grass: 1.0,
+            view: 1.0,
+            bloom: true,
+            corners: true,
+            rays: true,
+            far_blur: true,
+            brightness: 1.0,
+            sharpness: 0.0,
         }
     }
 }
@@ -91,7 +114,12 @@ pub struct Skin {
     pub palette: u32,
     /// 뼈 변환 전에 모델 좌표에서 먼저 거는 변환 (눈 깜빡임처럼 부위만 움직이는 것)
     pub pre: Mat4,
+    /// 두 번째 색: 옷 무늬 색, 머리 끝 물들임 색 (빨강이 음수면 없음)
+    pub accent: Rgb,
 }
+
+/// Skin::accent가 없음
+pub const NO_ACCENT: Rgb = [-1.0, 0.0, 0.0];
 
 /// 한 프레임에 그릴 것들과 캐릭터 뼈 변환(팔레트). `Vec<Draw>`처럼 쓸 수 있다.
 #[derive(Debug, Clone, Default)]
@@ -526,6 +554,8 @@ pub struct Renderer {
     instance_capacity: usize,
     meshes: Vec<GpuMesh>,
     bounds: Vec<batch::Bounds>,
+    /// 돌려받아 비어 있는 메시 번호
+    free_meshes: Vec<usize>,
     /// 이번 프레임에 그릴 순서 (draws 번호): 카메라에 보이는 것, 이어서 그림자를 드리우는 것
     order: Vec<u32>,
     camera_batches: Vec<batch::Batch>,
@@ -1134,6 +1164,7 @@ impl Renderer {
                 .map(|v| v.split(',').map(|s| s.trim().to_lowercase()).collect())
                 .unwrap_or_default(),
             bounds: Vec::new(),
+            free_meshes: Vec::new(),
             order: Vec::new(),
             camera_batches: Vec::new(),
             shadow_batches: Vec::new(),
@@ -1212,13 +1243,36 @@ impl Renderer {
                 contents: u32_bytes(&data.indices),
                 usage: wgpu::BufferUsages::INDEX,
             });
-        self.meshes.push(GpuMesh {
+        let mesh = GpuMesh {
             vertices,
             indices,
             index_count: data.indices.len() as u32,
-        });
-        self.bounds.push(batch::Bounds::of(data));
+        };
+        let bounds = batch::Bounds::of(data);
+        if let Some(i) = self.free_meshes.pop() {
+            self.meshes[i] = mesh;
+            self.bounds[i] = bounds;
+            return MeshId(i);
+        }
+        self.meshes.push(mesh);
+        self.bounds.push(bounds);
         MeshId(self.meshes.len() - 1)
+    }
+
+    /// 다시 쓰지 않을 메시의 메모리를 돌려준다. 번호는 다음에 올리는 메시가 쓰므로,
+    /// 이 메시를 그리는 것이 남아 있으면 안 된다
+    pub fn release_mesh(&mut self, mesh: MeshId) {
+        if mesh.0 >= self.meshes.len() || self.free_meshes.contains(&mesh.0) {
+            return;
+        }
+        self.meshes[mesh.0].index_count = 0;
+        self.meshes[mesh.0].vertices.destroy();
+        self.meshes[mesh.0].indices.destroy();
+        if let Some(l) = self.lods.get_mut(mesh.0) {
+            l.clear();
+        }
+        self.free_meshes.push(mesh.0);
+        self.shadow_cache.invalidate();
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -1261,8 +1315,12 @@ impl Renderer {
             return;
         }
         let rescale = q.render_scale != self.quality.render_scale;
+        if (q.shadows, q.detail, q.view)
+            != (self.quality.shadows, self.quality.detail, self.quality.view)
+        {
+            self.shadow_cache.invalidate();
+        }
         self.quality = q;
-        self.shadow_cache.invalidate();
         if rescale {
             self.resize_scene();
         }
@@ -1311,12 +1369,12 @@ impl Renderer {
         self.ready_at
     }
 
-    /// 마지막 프레임의 GPU 단계별 시간 (ms). `TERRIVE_GPU_TIMES`를 켰을 때만 찬다
+    /// 최근에 끝난 프레임의 GPU 단계별 시간 (ms). 장치가 지원하지 않으면 비어 있다
     pub fn gpu_times(&self) -> &[(&'static str, f32)] {
         self.gpu_timer.as_ref().map_or(&[], |t| &t.last)
     }
 
-    /// 지난번 부른 뒤로 모은 GPU 단계별 평균 시간 (ms). TERRIVE_GPU_TIMES를 켰을 때만
+    /// 지난번 부른 뒤로 모은 GPU 단계별 평균 시간 (ms)
     pub fn take_gpu_average(&mut self) -> Vec<(&'static str, f32)> {
         self.gpu_timer
             .as_mut()
@@ -1356,7 +1414,7 @@ impl Renderer {
         };
         let acquired = std::time::Instant::now();
         let mut encoder = self.encode(scene, &target);
-        if let Some(t) = &self.gpu_timer {
+        if let Some(t) = &mut self.gpu_timer {
             t.resolve(&mut encoder);
         }
         let commands = encoder.finish();
@@ -1462,8 +1520,17 @@ impl Renderer {
         self.stats.instances_ms = (t2 - t1).as_secs_f32() * 1000.0;
         self.stats.overlay_ms = (t3 - t2).as_secs_f32() * 1000.0;
         let frame = self.frame_view(scene);
+        let q = self.quality;
+        let off = |on: bool, v: f32| if on { v } else { 0.0 };
+        let look = PostSettings {
+            bloom_strength: off(q.bloom, scene.lighting.post.bloom_strength),
+            ambient_occlusion: off(q.corners, scene.lighting.post.ambient_occlusion),
+            sun_rays: off(q.rays, scene.lighting.post.sun_rays),
+            depth_of_field: off(q.far_blur, scene.lighting.post.depth_of_field),
+            ..scene.lighting.post
+        };
         self.post
-            .write_params(&self.queue, &scene.lighting.post, &frame);
+            .write_params(&self.queue, &look, &frame, [q.brightness, q.sharpness]);
 
         let frame_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let (color_view, resolve) = match &self.post.scene_msaa {
@@ -1621,7 +1688,7 @@ impl Renderer {
         if let Some(t) = &mut self.gpu_timer {
             t.mark(&mut encoder, "장면");
         }
-        calls += self.post.effects(&mut encoder, &scene.lighting.post);
+        calls += self.post.effects(&mut encoder, &look);
         if let Some(t) = &mut self.gpu_timer {
             t.mark(&mut encoder, "후처리");
         }
@@ -1919,7 +1986,7 @@ impl Renderer {
         g.extend_from_slice(&[
             if self.quality.detail { 1.0 } else { 0.0 },
             self.blade_distance(),
-            0.0,
+            if self.quality.soft_shadows { 1.0 } else { 0.0 },
             0.0,
         ]);
         debug_assert_eq!(g.len(), GLOBALS_FLOATS);
@@ -1961,7 +2028,7 @@ impl Renderer {
         let lod = batch::Lod {
             eye,
             levels: &self.lods,
-            scale: if self.quality.detail { 1.0 } else { 0.6 },
+            scale: self.quality.view.clamp(0.3, 2.0),
         };
         // 성능 실험: TERRIVE_SKIP=blades,foliage,... 로 재질을 빼고 그린다
         let skip = &self.debug_skip;
@@ -1995,7 +2062,10 @@ impl Renderer {
         // 만화풍 머리카락도: 앞머리 그림자가 얼굴 한가운데 얼룩으로 진다 (머리통은 그대로 드리운다)
         let casts = |d: &Draw| {
             d.glow <= 0.0
-                && !matches!(d.material, Material::Blades | Material::ToonHair)
+                && !matches!(
+                    d.material,
+                    Material::Blades | Material::ToonHair | Material::Inner
+                )
                 && !skipped(d)
         };
         let c = &mut self.shadow_cache;
@@ -2054,15 +2124,15 @@ impl Renderer {
         let mut data = Vec::with_capacity(count * INSTANCE_FLOATS);
         for d in self.order.iter().map(|&i| &draws[i as usize]) {
             // 스키닝: 셰이더가 팔레트의 뼈 변환을 섞은 뒤 pre를 곱한다 (팔레트 자리 < 0이면 뼈 없음)
-            let (m, palette) = match d.skin {
-                Some(s) => (s.pre, s.palette as f32),
-                None => (d.transform, -1.0),
+            let (m, palette, accent) = match d.skin {
+                Some(s) => (s.pre, s.palette as f32, s.accent),
+                None => (d.transform, -1.0, NO_ACCENT),
             };
             data.extend_from_slice(&m.to_flat());
             data.extend_from_slice(&[d.color[0], d.color[1], d.color[2], d.glow]);
             let [sway, water, paving] = d.surface.params();
             data.extend_from_slice(&[sway, water, paving, d.material.id()]);
-            data.extend_from_slice(&[palette, 0.0, 0.0, 0.0]);
+            data.extend_from_slice(&[palette, accent[0], accent[1], accent[2]]);
         }
         if !data.is_empty() {
             self.queue

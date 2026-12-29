@@ -1,16 +1,11 @@
-//! 조작 키 설정과 일시정지 메뉴.
+//! 조작 키와 조작 방식 설정.
 //!
-//! - 키는 동작(Control)마다 하나씩 바꿀 수 있고, 사용자 데이터 폴더의 `controls.txt`에 저장된다.
-//! - 게임 중에는 마우스가 창에 갇혀 움직이기만 해도 시점이 돈다. Esc를 누르면 메뉴가 열리고 커서가 풀린다.
-//! - 메뉴: 계속하기 · 조작 키 바꾸기 · 마우스 감도 · 게임 끝내기. 마우스로 누르거나 ↑↓·Enter로 고른다.
+//! 키는 동작(Control)마다 하나씩, 감도·누르는 방식·카메라 같은 것은 Opt마다 하나씩 있고,
+//! 사용자 데이터 폴더의 `controls.txt`에 저장된다. 바꾸는 화면은 `menu.rs`에 있다.
 
 use std::path::PathBuf;
 
 use terrive_platform::Key;
-use terrive_render::{Anchor, Icon, Overlay, Panel, ShapeKind, Text};
-
-use crate::graphics::{Graphics, Setting};
-use crate::ui;
 
 /// 바꿀 수 있는 동작
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -21,12 +16,17 @@ pub enum Control {
     Right,
     Run,
     Walk,
+    AutoRun,
     Jump,
-    SitDown,
-    LieDown,
-    TurnLeft,
-    TurnRight,
+    Crouch,
+    Prone,
+    LeanLeft,
+    LeanRight,
+    ViewSwitch,
+    FreeLook,
     Interact,
+    SitDown,
+    Emotes,
     Bag,
     BigMap,
     Profile,
@@ -35,19 +35,24 @@ pub enum Control {
 }
 
 impl Control {
-    pub const ALL: [Control; 17] = [
+    pub const ALL: [Control; 22] = [
         Control::Forward,
         Control::Back,
         Control::Left,
         Control::Right,
         Control::Run,
         Control::Walk,
+        Control::AutoRun,
         Control::Jump,
-        Control::SitDown,
-        Control::LieDown,
-        Control::TurnLeft,
-        Control::TurnRight,
+        Control::Crouch,
+        Control::Prone,
+        Control::LeanLeft,
+        Control::LeanRight,
+        Control::ViewSwitch,
+        Control::FreeLook,
         Control::Interact,
+        Control::SitDown,
+        Control::Emotes,
         Control::Bag,
         Control::BigMap,
         Control::Profile,
@@ -62,13 +67,18 @@ impl Control {
             Control::Left => "왼쪽으로",
             Control::Right => "오른쪽으로",
             Control::Run => "달리기",
-            Control::Walk => "걷기 (누를 때마다 켜고 끄기)",
-            Control::Jump => "점프",
+            Control::Walk => "천천히 걷기 (누르고 있기)",
+            Control::AutoRun => "저절로 달리기",
+            Control::Jump => "점프 · 넘기 · 일어서기",
+            Control::Crouch => "웅크리기",
+            Control::Prone => "엎드리기",
+            Control::LeanLeft => "왼쪽으로 기울이기",
+            Control::LeanRight => "오른쪽으로 기울이기",
+            Control::ViewSwitch => "1인칭 · 3인칭 바꾸기",
+            Control::FreeLook => "둘러보기 (누르고 있기)",
+            Control::Interact => "상호작용 (말 걸기·앉기·줍기)",
             Control::SitDown => "제자리에 앉기",
-            Control::LieDown => "제자리에 엎드리기",
-            Control::TurnLeft => "시점 왼쪽으로 돌리기",
-            Control::TurnRight => "시점 오른쪽으로 돌리기",
-            Control::Interact => "상호작용 (앉기·가게·집·낚시·줍기)",
+            Control::Emotes => "감정 표현 고르기 (누르고 있기)",
             Control::Bag => "가방",
             Control::BigMap => "큰 지도",
             Control::Profile => "내 정보",
@@ -86,12 +96,17 @@ impl Control {
             Control::Right => "right",
             Control::Run => "run",
             Control::Walk => "walk",
+            Control::AutoRun => "auto_run",
             Control::Jump => "jump",
-            Control::SitDown => "sit_down",
-            Control::LieDown => "lie_down",
-            Control::TurnLeft => "turn_left",
-            Control::TurnRight => "turn_right",
+            Control::Crouch => "crouch",
+            Control::Prone => "prone",
+            Control::LeanLeft => "lean_left",
+            Control::LeanRight => "lean_right",
+            Control::ViewSwitch => "view_switch",
+            Control::FreeLook => "free_look",
             Control::Interact => "interact",
+            Control::SitDown => "sit_ground",
+            Control::Emotes => "emotes",
             Control::Bag => "bag",
             Control::BigMap => "big_map",
             Control::Profile => "profile",
@@ -108,17 +123,223 @@ impl Control {
             Control::Right => Key::D,
             Control::Run => Key::Shift,
             Control::Walk => Key::Ctrl,
+            Control::AutoRun => Key::R,
             Control::Jump => Key::Space,
-            Control::SitDown => Key::C,
-            Control::LieDown => Key::Z,
-            Control::TurnLeft => Key::Q,
-            Control::TurnRight => Key::E,
+            Control::Crouch => Key::C,
+            Control::Prone => Key::Z,
+            Control::LeanLeft => Key::Q,
+            Control::LeanRight => Key::E,
+            Control::ViewSwitch => Key::V,
+            Control::FreeLook => Key::B,
             Control::Interact => Key::F,
+            Control::SitDown => Key::X,
+            Control::Emotes => Key::G,
             Control::Bag => Key::I,
             Control::BigMap => Key::M,
             Control::Profile => Key::P,
             Control::People => Key::O,
             Control::Journal => Key::J,
+        }
+    }
+}
+
+/// 조작 방식·게임플레이 설정 하나하나
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opt {
+    Sensitivity,
+    Vertical,
+    FpSensitivity,
+    AimSensitivity,
+    InvertY,
+    Crouch,
+    Prone,
+    Lean,
+    Run,
+    Aim,
+    FaceLook,
+    HeadLook,
+    Fov,
+    Distance,
+    Shoulder,
+    RunView,
+    Hints,
+}
+
+/// 고르는 방식: 가로 막대 또는 몇 가지 가운데 하나
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// (가장 작은 값, 가장 큰 값, 한 칸)
+    Slider(f32, f32, f32),
+    Choice(&'static [&'static str]),
+}
+
+const ON: Kind = Kind::Choice(&["끔", "켬"]);
+const HOLD: Kind = Kind::Choice(&["눌러서 바꾸기", "누르는 동안만"]);
+
+impl Opt {
+    pub const ALL: [Opt; 17] = [
+        Opt::Sensitivity,
+        Opt::Vertical,
+        Opt::FpSensitivity,
+        Opt::AimSensitivity,
+        Opt::InvertY,
+        Opt::Crouch,
+        Opt::Prone,
+        Opt::Lean,
+        Opt::Run,
+        Opt::Aim,
+        Opt::FaceLook,
+        Opt::HeadLook,
+        Opt::Fov,
+        Opt::Distance,
+        Opt::Shoulder,
+        Opt::RunView,
+        Opt::Hints,
+    ];
+
+    /// (파일에 쓰는 이름, 이름, 설명, 방식, 기본값)
+    fn spec(self) -> (&'static str, &'static str, &'static str, Kind, f32) {
+        let times = |hi| Kind::Slider(0.2, hi, 0.05);
+        match self {
+            Opt::Sensitivity => (
+                "sensitivity",
+                "마우스 감도",
+                "마우스를 움직일 때 시점이 도는 빠르기예요.",
+                times(4.0),
+                1.0,
+            ),
+            Opt::Vertical => (
+                "vertical",
+                "위아래 감도",
+                "좌우 감도에 곱하는 값이에요. 낮추면 위아래가 차분해져요.",
+                times(2.0),
+                1.0,
+            ),
+            Opt::FpSensitivity => (
+                "fp_sensitivity",
+                "1인칭 감도",
+                "1인칭으로 볼 때 곱하는 값이에요.",
+                times(2.0),
+                1.0,
+            ),
+            Opt::AimSensitivity => (
+                "aim_sensitivity",
+                "어깨 시점 감도",
+                "마우스 오른쪽 단추로 가까이 볼 때 곱하는 값이에요.",
+                times(2.0),
+                0.7,
+            ),
+            Opt::InvertY => (
+                "invert_y",
+                "위아래 뒤집기",
+                "마우스를 밀면 아래를, 당기면 위를 봐요.",
+                ON,
+                0.0,
+            ),
+            Opt::Crouch => (
+                "crouch_mode",
+                "웅크리기",
+                "한 번 눌러 바꿀지, 누르고 있는 동안만 웅크릴지 골라요.",
+                HOLD,
+                0.0,
+            ),
+            Opt::Prone => (
+                "prone_mode",
+                "엎드리기",
+                "한 번 눌러 바꿀지, 누르고 있는 동안만 엎드릴지 골라요.",
+                HOLD,
+                0.0,
+            ),
+            Opt::Lean => (
+                "lean_mode",
+                "기울이기",
+                "몸을 옆으로 기울여 모퉁이 너머를 볼 때의 방식이에요.",
+                HOLD,
+                1.0,
+            ),
+            Opt::Run => (
+                "run_mode",
+                "달리기",
+                "한 번 눌러 켤지, 누르고 있는 동안만 달릴지 골라요.",
+                HOLD,
+                1.0,
+            ),
+            Opt::Aim => (
+                "aim_mode",
+                "어깨 시점",
+                "마우스 오른쪽 단추로 어깨 너머 가까이 보는 방식이에요.",
+                HOLD,
+                1.0,
+            ),
+            Opt::FaceLook => (
+                "face_look",
+                "몸이 향하는 쪽",
+                "'보는 쪽'이면 옆걸음·뒷걸음을 해요. 어깨 시점과 1인칭에서는 늘 보는 쪽이에요.",
+                Kind::Choice(&["움직이는 쪽", "보는 쪽"]),
+                0.0,
+            ),
+            Opt::HeadLook => (
+                "head_look",
+                "고개가 시점 따라가기",
+                "서 있거나 걸을 때 내가 보는 곳으로 고개를 돌려요. 다른 사람에게도 보여요.",
+                ON,
+                1.0,
+            ),
+            Opt::Fov => (
+                "fov",
+                "시야각",
+                "넓히면 더 많이 보이고, 좁히면 가까이 보여요.",
+                Kind::Slider(70.0, 120.0, 1.0),
+                100.0,
+            ),
+            Opt::Distance => (
+                "distance",
+                "카메라 거리",
+                "들어갈 때의 3인칭 카메라 거리예요. 마우스 바퀴로도 바꿀 수 있어요.",
+                Kind::Slider(2.5, 12.0, 0.1),
+                5.5,
+            ),
+            Opt::Shoulder => (
+                "shoulder",
+                "어깨 시점 쪽",
+                "어깨 시점에서 캐릭터가 서는 쪽이에요.",
+                Kind::Choice(&["오른쪽 어깨", "왼쪽 어깨"]),
+                0.0,
+            ),
+            Opt::RunView => (
+                "run_view",
+                "달릴 때 시야 넓히기",
+                "빨리 달리면 시야가 살짝 넓어져 속도감이 나요. 어지러우면 꺼 주세요.",
+                ON,
+                1.0,
+            ),
+            Opt::Hints => (
+                "hints",
+                "조작 안내 보이기",
+                "화면 오른쪽 아래에 자주 쓰는 키를 보여 줘요.",
+                ON,
+                1.0,
+            ),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.spec().1
+    }
+
+    pub fn help(self) -> &'static str {
+        self.spec().2
+    }
+
+    pub fn kind(self) -> Kind {
+        self.spec().3
+    }
+
+    /// 허락된 범위와 칸에 맞춘다
+    fn fit(self, v: f32) -> f32 {
+        match self.kind() {
+            Kind::Slider(lo, hi, step) => ((v / step).round() * step).clamp(lo, hi),
+            Kind::Choice(list) => v.round().clamp(0.0, list.len() as f32 - 1.0),
         }
     }
 }
@@ -146,27 +367,56 @@ pub fn reserved(key: Key) -> bool {
     )
 }
 
-/// 동작별 키와 마우스 감도
+/// 동작별 키와 조작 방식
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bindings {
     keys: [Key; Control::ALL.len()],
-    /// 마우스 감도 (1 = 기본)
-    pub sensitivity: f32,
-    /// 마우스 위아래 뒤집기
-    pub invert_y: bool,
+    options: [f32; Opt::ALL.len()],
 }
 
 impl Default for Bindings {
     fn default() -> Self {
         Self {
             keys: Control::ALL.map(|c| c.default_key()),
-            sensitivity: 1.0,
-            invert_y: false,
+            options: Opt::ALL.map(|o| o.spec().4),
         }
     }
 }
 
 impl Bindings {
+    pub fn get(&self, o: Opt) -> f32 {
+        self.options[o as usize]
+    }
+
+    /// 켜져 있는지 (둘 가운데 고르는 것이면 두 번째인지)
+    pub fn is(&self, o: Opt) -> bool {
+        self.get(o) > 0.5
+    }
+
+    pub fn put(&mut self, o: Opt, v: f32) {
+        self.options[o as usize] = o.fit(v);
+    }
+
+    /// 이 설정을 기본값으로
+    pub fn reset(&mut self, o: Opt) {
+        self.options[o as usize] = o.spec().4;
+    }
+
+    pub fn reset_keys(&mut self) {
+        self.keys = Self::default().keys;
+    }
+
+    /// 화면에 보일 값
+    pub fn value(&self, o: Opt) -> String {
+        let v = self.get(o);
+        match (o, o.kind()) {
+            (_, Kind::Choice(list)) => list[v as usize].to_string(),
+            (Opt::Fov, _) => format!("{v:.0}%"),
+            (Opt::Distance, _) => format!("{v:.1}m"),
+            _ => format!("{v:.2}"),
+        }
+    }
+
     pub fn key(&self, c: Control) -> Key {
         self.keys[c as usize]
     }
@@ -185,8 +435,9 @@ impl Bindings {
         for c in Control::ALL {
             out += &format!("{}={}\n", c.key_name(), self.key(c).name());
         }
-        out += &format!("sensitivity={:.2}\n", self.sensitivity);
-        out += &format!("invert_y={}\n", self.invert_y);
+        for o in Opt::ALL {
+            out += &format!("{}={}\n", o.spec().0, self.get(o));
+        }
         out
     }
 
@@ -198,12 +449,17 @@ impl Bindings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
-            if k == "sensitivity" {
-                if let Ok(s) = v.parse::<f32>() {
-                    b.sensitivity = s.clamp(0.2, 4.0);
+            if let Some(o) = Opt::ALL.into_iter().find(|o| o.spec().0 == k) {
+                // 예전 파일의 켜짐·꺼짐은 true/false로 적혀 있다
+                match v {
+                    "true" => b.put(o, 1.0),
+                    "false" => b.put(o, 0.0),
+                    _ => {
+                        if let Some(n) = v.parse::<f32>().ok().filter(|n| n.is_finite()) {
+                            b.put(o, n);
+                        }
+                    }
                 }
-            } else if k == "invert_y" {
-                b.invert_y = v == "true";
             } else if let (Some(c), Some(key)) = (
                 Control::ALL.into_iter().find(|c| c.key_name() == k),
                 Key::from_name(v),
@@ -237,547 +493,6 @@ impl Bindings {
     }
 }
 
-/// 메뉴 화면
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Page {
-    #[default]
-    Closed,
-    Main,
-    Keys,
-    Graphics,
-}
-
-/// 메뉴에서 고른 결과
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MenuResult {
-    None,
-    Resume,
-    Quit,
-}
-
-const MAIN_ITEMS: [&str; 6] = [
-    "계속하기",
-    "조작 키 바꾸기",
-    "화면 · 화질",
-    "마우스 감도",
-    "마우스 위아래 뒤집기",
-    "게임 끝내기",
-];
-
-/// 일시정지 메뉴 상태
-#[derive(Debug, Default)]
-pub struct Menu {
-    pub page: Page,
-    pub selected: usize,
-    /// 키 바꾸기에서 새 키를 기다리는 중
-    pub waiting: bool,
-    cursor: (f32, f32),
-    /// 마지막으로 그린 항목 자리 (마우스로 고르기)
-    rows: Vec<(f32, f32, f32, f32)>,
-    /// 화질 설정 (메뉴에서 바꾸면 저장한다)
-    pub graphics: Graphics,
-    /// 지금 쓰는 MSAA (설정과 다르면 "다시 켜면 적용")
-    pub msaa_now: u32,
-}
-
-impl Menu {
-    pub fn with_graphics(graphics: Graphics) -> Self {
-        Self {
-            graphics,
-            ..Default::default()
-        }
-    }
-
-    pub fn is_open(&self) -> bool {
-        self.page != Page::Closed
-    }
-
-    pub fn open(&mut self) {
-        self.page = Page::Main;
-        self.selected = 0;
-        self.waiting = false;
-    }
-
-    fn item_count(&self) -> usize {
-        match self.page {
-            Page::Closed => 0,
-            Page::Main => MAIN_ITEMS.len(),
-            // 동작들 + 기본값으로 + 돌아가기
-            Page::Keys => Control::ALL.len() + 2,
-            Page::Graphics => Setting::ALL.len() + 2,
-        }
-    }
-
-    /// Esc: 키 기다리기 취소 → 한 단계 뒤로 → 닫기
-    pub fn back(&mut self) -> MenuResult {
-        if self.waiting {
-            self.waiting = false;
-        } else if self.page == Page::Keys {
-            self.page = Page::Main;
-            self.selected = 1;
-        } else if self.page == Page::Graphics {
-            self.page = Page::Main;
-            self.selected = 2;
-        } else {
-            self.page = Page::Closed;
-            return MenuResult::Resume;
-        }
-        MenuResult::None
-    }
-
-    pub fn cursor_moved(&mut self, x: f32, y: f32) {
-        self.cursor = (x, y);
-        if self.waiting {
-            return;
-        }
-        if let Some(i) = self.row_at(x, y) {
-            self.selected = i;
-        }
-    }
-
-    fn row_at(&self, x: f32, y: f32) -> Option<usize> {
-        self.rows
-            .iter()
-            .position(|(rx, ry, w, h)| x >= *rx && x <= rx + w && y >= *ry && y <= ry + h)
-    }
-
-    pub fn click(&mut self, bindings: &mut Bindings) -> MenuResult {
-        let (x, y) = self.cursor;
-        match self.row_at(x, y) {
-            Some(i) => {
-                self.selected = i;
-                self.activate(bindings, 0)
-            }
-            None => MenuResult::None,
-        }
-    }
-
-    /// 키 입력. 메뉴가 열려 있으면 모든 키를 메뉴가 받는다.
-    pub fn key(&mut self, key: Key, bindings: &mut Bindings) -> MenuResult {
-        if self.waiting {
-            if key == Key::Escape {
-                self.waiting = false;
-            } else if !reserved(key) {
-                let c = Control::ALL[self.selected];
-                bindings.set(c, key);
-                bindings.save();
-                self.waiting = false;
-            }
-            return MenuResult::None;
-        }
-        let n = self.item_count();
-        match key {
-            Key::Escape => self.back(),
-            Key::Up | Key::W => {
-                self.selected = (self.selected + n - 1) % n;
-                MenuResult::None
-            }
-            Key::Down | Key::S => {
-                self.selected = (self.selected + 1) % n;
-                MenuResult::None
-            }
-            Key::Left | Key::A => self.activate(bindings, -1),
-            Key::Right | Key::D => self.activate(bindings, 1),
-            Key::Enter | Key::Space => self.activate(bindings, 0),
-            _ => MenuResult::None,
-        }
-    }
-
-    /// 고른 항목을 실행한다. `step`은 감도 같은 값을 줄이거나(-1) 늘린다(+1).
-    fn activate(&mut self, bindings: &mut Bindings, step: i32) -> MenuResult {
-        match self.page {
-            Page::Closed => MenuResult::None,
-            Page::Main => match self.selected {
-                0 if step == 0 => {
-                    self.page = Page::Closed;
-                    MenuResult::Resume
-                }
-                1 if step == 0 => {
-                    self.page = Page::Keys;
-                    self.selected = 0;
-                    MenuResult::None
-                }
-                2 if step == 0 => {
-                    self.page = Page::Graphics;
-                    self.selected = 0;
-                    MenuResult::None
-                }
-                3 => {
-                    let d = if step == 0 { 1 } else { step };
-                    let mut s = bindings.sensitivity + d as f32 * 0.1;
-                    if step == 0 && s > 3.0 {
-                        s = 0.3;
-                    }
-                    bindings.sensitivity = (s.clamp(0.2, 4.0) * 10.0).round() / 10.0;
-                    bindings.save();
-                    MenuResult::None
-                }
-                4 => {
-                    bindings.invert_y = !bindings.invert_y;
-                    bindings.save();
-                    MenuResult::None
-                }
-                5 if step == 0 => MenuResult::Quit,
-                _ => MenuResult::None,
-            },
-            Page::Graphics => {
-                let n = Setting::ALL.len();
-                if self.selected < n {
-                    self.graphics.step(
-                        Setting::ALL[self.selected],
-                        if step == 0 { 1 } else { step },
-                    );
-                    self.graphics.save();
-                } else if step != 0 {
-                } else if self.selected == n {
-                    self.graphics = Graphics {
-                        fps_cap: self.graphics.fps_cap,
-                        ..Graphics::default()
-                    };
-                    self.graphics.save();
-                } else {
-                    self.page = Page::Main;
-                    self.selected = 2;
-                }
-                MenuResult::None
-            }
-            Page::Keys => {
-                if step != 0 {
-                    return MenuResult::None;
-                }
-                let n = Control::ALL.len();
-                if self.selected < n {
-                    self.waiting = true;
-                } else if self.selected == n {
-                    *bindings = Bindings {
-                        sensitivity: bindings.sensitivity,
-                        invert_y: bindings.invert_y,
-                        ..Bindings::default()
-                    };
-                    bindings.save();
-                } else {
-                    self.page = Page::Main;
-                    self.selected = 1;
-                }
-                MenuResult::None
-            }
-        }
-    }
-
-    /// 메뉴를 화면에 그린다
-    pub fn draw(&mut self, bindings: &Bindings, screen: (f32, f32), out: &mut Overlay) {
-        self.rows.clear();
-        if !self.is_open() {
-            return;
-        }
-        let (w, h) = screen;
-        // 메뉴 위로 이름표·안내 글이 비치지 않게 다른 화면 글은 지운다
-        out.clear();
-        // 뒤 화면을 어둡게
-        let items: Vec<(String, String)> = match self.page {
-            Page::Closed => Vec::new(),
-            Page::Main => MAIN_ITEMS
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    let value = match i {
-                        2 => self.graphics.value(Setting::Preset, self.msaa_now),
-                        3 => format!("◀  {:.1}  ▶", bindings.sensitivity),
-                        4 => (if bindings.invert_y {
-                            "켜짐"
-                        } else {
-                            "꺼짐"
-                        })
-                        .to_string(),
-                        _ => String::new(),
-                    };
-                    (s.to_string(), value)
-                })
-                .collect(),
-            Page::Keys => Control::ALL
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let key = if self.waiting && i == self.selected {
-                        "새 키를 누르세요…".to_string()
-                    } else {
-                        bindings.key(*c).name().to_string()
-                    };
-                    (c.label().to_string(), key)
-                })
-                .chain([
-                    ("기본값으로 되돌리기".to_string(), String::new()),
-                    ("돌아가기".to_string(), String::new()),
-                ])
-                .collect(),
-            Page::Graphics => Setting::ALL
-                .iter()
-                .map(|s| {
-                    (
-                        s.label().to_string(),
-                        format!("◀  {}  ▶", self.graphics.value(*s, self.msaa_now)),
-                    )
-                })
-                .chain([
-                    ("기본값으로 되돌리기".to_string(), String::new()),
-                    ("돌아가기".to_string(), String::new()),
-                ])
-                .collect(),
-        };
-        if self.page == Page::Main {
-            self.draw_main(&items, w, h, out);
-        } else {
-            self.draw_keys(&items, w, h, out);
-        }
-    }
-
-    /// 첫 화면: 왼쪽에 제목, 오른쪽에 큰 그림표 칸들
-    fn draw_main(&mut self, items: &[(String, String)], w: f32, h: f32, out: &mut Overlay) {
-        // 왼쪽이 더 짙은 바탕
-        out.panels
-            .push(Panel::new(0.0, 0.0, w, h, [0.0, 0.002, 0.006, 0.93]).fade(1.0, 0.85, 0.75));
-        let tx = (w * 0.08).max(48.0);
-        let ty = h * 0.34;
-        ui::label(out, "일시정지", tx, ty, 34.0, ui::CREAM);
-        ui::ornament(out, tx, ty + 56.0, 260.0, ui::alpha(ui::GOLD, 0.6));
-        ui::label(out, "Terrive", tx + 2.0, ty + 70.0, 15.0, ui::GOLD);
-        ui::label(
-            out,
-            "잠깐 쉬어 가는 중이에요. 세상은 계속 흘러가요.",
-            tx + 2.0,
-            ty + 96.0,
-            13.0,
-            ui::DIM,
-        );
-        let icons = [
-            Icon::Play,
-            Icon::Keyboard,
-            Icon::Gear,
-            Icon::Mouse,
-            Icon::Swap,
-            Icon::Power,
-        ];
-        // 오른쪽에 칸 (한 줄에 3개, 다음 줄 2개)
-        let tile = 132.0f32.min((w * 0.5 - 60.0) / 3.0);
-        let gap = 16.0;
-        let grid_w = tile * 3.0 + gap * 2.0;
-        let gx = (w * 0.56).max(tx + 320.0).min(w - grid_w - 30.0);
-        let gy = h / 2.0 - tile - gap / 2.0;
-        for (i, (label, value)) in items.iter().enumerate() {
-            let (col, row) = (i % 3, i / 3);
-            let x = gx + col as f32 * (tile + gap);
-            let y = gy + row as f32 * (tile + gap);
-            self.rows.push((x, y, tile, tile));
-            let selected = i == self.selected;
-            let quit = i == MAIN_ITEMS.len() - 1;
-            let mut card = Panel::new(
-                x,
-                y,
-                tile,
-                tile,
-                ui::alpha(ui::INK, if selected { 0.92 } else { 0.7 }),
-            )
-            .round(12.0)
-            .shadow(0.8);
-            card = card.border(
-                if selected {
-                    ui::alpha(ui::GOLD, 0.95)
-                } else {
-                    [1.0, 1.0, 1.0, 0.1]
-                },
-                if selected { 2.0 } else { 1.0 },
-            );
-            out.panels.push(card);
-            let accent = if quit {
-                [0.95, 0.32, 0.26, 1.0]
-            } else if selected {
-                ui::GOLD
-            } else {
-                ui::CREAM
-            };
-            let (cx, cy) = (x + tile / 2.0, y + tile * 0.4);
-            ui::shape(
-                out,
-                ShapeKind::Dot,
-                cx,
-                cy,
-                tile * 0.22,
-                ui::alpha(accent, 0.1),
-            );
-            ui::shape(
-                out,
-                ShapeKind::Ring(0.05),
-                cx,
-                cy,
-                tile * 0.22,
-                ui::alpha(accent, 0.5),
-            );
-            out.icon(icons[i], cx, cy, tile * 0.24, accent);
-            // 이름이 길면 줄을 나눈다
-            let name = label
-                .replace("마우스 위아래 뒤집기", "위아래 뒤집기")
-                .replace("조작 키 바꾸기", "조작 키");
-            ui::label_at(out, name, cx, y + tile * 0.74, 14.0, accent, (0.5, 0.5));
-            if !value.is_empty() {
-                ui::label_at(
-                    out,
-                    value.clone(),
-                    cx,
-                    y + tile * 0.89,
-                    12.0,
-                    ui::alpha(ui::GOLD, 0.9),
-                    (0.5, 0.5),
-                );
-            }
-        }
-        // 아래 안내
-        let help = "방향키 고르기 · Enter 실행 · ←→ 값 바꾸기 · Esc 돌아가기";
-        ui::label_at(out, help, w / 2.0, h - 34.0, 13.0, ui::DIM, (0.5, 0.5));
-    }
-
-    /// 키 바꾸기: 두 칸 목록 카드
-    fn draw_keys(&mut self, items: &[(String, String)], w: f32, h: f32, out: &mut Overlay) {
-        out.panels
-            .push(Panel::new(0.0, 0.0, w, h, [0.0, 0.002, 0.006, 0.85]));
-        let fixed = 2;
-        let list = items.len() - fixed;
-        let row_h = 36.0;
-        let per_col = list.div_ceil(2);
-        let gap = 14.0;
-        let panel_w = 820.0f32.min(w - 32.0);
-        let col_w = (panel_w - 48.0 - gap) / 2.0;
-        let head = 70.0;
-        let panel_h = head + row_h * per_col as f32 + 58.0 + 14.0;
-        let x0 = (w - panel_w) / 2.0;
-        let y0 = ((h - panel_h) / 2.0).max(12.0);
-        ui::card(out, x0, y0, panel_w, panel_h);
-        let graphics = self.page == Page::Graphics;
-        let (icon, title) = if graphics {
-            (Icon::Gear, "화면 · 화질")
-        } else {
-            (Icon::Keyboard, "조작 키 바꾸기")
-        };
-        let hh = ui::card_header(out, icon, title, x0, y0, panel_w);
-        let sub = if graphics {
-            "←→ 또는 Enter로 바꾸기 · F11·Alt+Enter 전체 화면 · 화질을 낮추면 가벼워요"
-        } else if self.waiting {
-            "바꿀 키를 누르세요 · Esc 취소"
-        } else {
-            "고른 뒤 Enter · 같은 키를 쓰던 동작과는 서로 바뀌어요"
-        };
-        ui::label_at(
-            out,
-            sub,
-            x0 + panel_w - 24.0,
-            y0 + 30.0,
-            12.0,
-            ui::DIM,
-            (1.0, 0.5),
-        );
-        for (i, (label, value)) in items.iter().enumerate() {
-            let selected = i == self.selected;
-            let (rx, ry, rw, rh) = if i < list {
-                let (c, r) = (i / per_col, i % per_col);
-                (
-                    x0 + 24.0 + c as f32 * (col_w + gap),
-                    y0 + hh + 6.0 + r as f32 * row_h,
-                    col_w,
-                    row_h - 4.0,
-                )
-            } else {
-                let k = i - list;
-                let bw = 200.0;
-                let bx = x0 + panel_w / 2.0 - bw - gap / 2.0 + k as f32 * (bw + gap);
-                (bx, y0 + hh + 6.0 + per_col as f32 * row_h + 12.0, bw, 36.0)
-            };
-            self.rows.push((rx, ry, rw, rh));
-            if i < list {
-                if selected {
-                    out.panels.push(
-                        Panel::new(rx, ry, rw, rh, ui::alpha(ui::GOLD, 0.12))
-                            .round(6.0)
-                            .border(ui::alpha(ui::GOLD, 0.8), 1.0),
-                    );
-                } else {
-                    ui::band(out, rx, ry, rw, rh, 0.7);
-                }
-                ui::bullet(out, rx + 12.0, ry + rh / 2.0);
-                let color = if selected { ui::GOLD } else { ui::CREAM };
-                ui::label_at(
-                    out,
-                    label.clone(),
-                    rx + 24.0,
-                    ry + rh / 2.0,
-                    14.0,
-                    color,
-                    (0.0, 0.5),
-                );
-                if graphics {
-                    ui::label_at(
-                        out,
-                        value.clone(),
-                        rx + rw - 12.0,
-                        ry + rh / 2.0,
-                        12.0,
-                        if selected {
-                            ui::GOLD
-                        } else {
-                            ui::alpha(ui::CREAM, 0.85)
-                        },
-                        (1.0, 0.5),
-                    );
-                } else if self.waiting && selected {
-                    ui::label_at(
-                        out,
-                        value.clone(),
-                        rx + rw - 12.0,
-                        ry + rh / 2.0,
-                        12.0,
-                        ui::GOLD,
-                        (1.0, 0.5),
-                    );
-                } else {
-                    let kw = ui::text_width(value, 12.0) + 12.0 * 0.9;
-                    ui::keycap(
-                        out,
-                        value,
-                        rx + rw - 10.0 - kw.max(18.6),
-                        ry + rh / 2.0 - 9.3,
-                        12.0,
-                    );
-                }
-            } else {
-                out.panels.push(
-                    Panel::new(
-                        rx,
-                        ry,
-                        rw,
-                        rh,
-                        ui::alpha(
-                            if selected { ui::GOLD } else { ui::CREAM },
-                            if selected { 0.9 } else { 0.1 },
-                        ),
-                    )
-                    .round(18.0)
-                    .border(ui::alpha(ui::GOLD, 0.5), 1.0),
-                );
-                let color = if selected { ui::INK } else { ui::CREAM };
-                let mut t = Text::new(
-                    label.clone(),
-                    Anchor::Screen {
-                        x: rx + rw / 2.0,
-                        y: ry + rh / 2.0,
-                    },
-                    14.0,
-                    color,
-                );
-                t.pivot = (0.5, 0.5);
-                out.texts.push(t);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -786,9 +501,11 @@ mod tests {
     fn saved_settings_round_trip() {
         let mut b = Bindings::default();
         b.set(Control::Jump, Key::C);
-        b.sensitivity = 1.7;
-        b.invert_y = true;
-        assert_eq!(Bindings::from_text(&b.to_text()), b);
+        for o in Opt::ALL {
+            b.put(o, 1.0e9);
+            assert_eq!(Bindings::from_text(&b.to_text()), b, "{o:?}");
+            assert!(!b.value(o).is_empty());
+        }
     }
 
     #[test]
@@ -801,28 +518,30 @@ mod tests {
 
     #[test]
     fn broken_lines_fall_back_to_defaults() {
-        let b = Bindings::from_text("jump=Enter\nforward=???\nsensitivity=abc\n");
+        let b = Bindings::from_text("jump=Enter\nforward=???\nsensitivity=abc\nfov=NaN\n");
         assert_eq!(b, Bindings::default());
     }
 
+    /// 예전 판의 파일: 이름이 바뀐 동작은 새 기본 키를 쓰고, 나머지는 그대로 읽는다
     #[test]
-    fn menu_rebinds_with_keyboard() {
-        let mut b = Bindings::default();
-        let mut m = Menu::default();
-        m.open();
-        m.key(Key::Down, &mut b);
-        m.key(Key::Enter, &mut b); // 조작 키 바꾸기
-        assert_eq!(m.page, Page::Keys);
-        m.key(Key::Enter, &mut b); // 앞으로
-        assert!(m.waiting);
-        // 저장 파일을 건드리지 않게 예약 키로 시험하고, 바꾸기는 set으로 확인한다
-        m.key(Key::Enter, &mut b);
-        assert!(m.waiting, "예약된 키는 받지 않는다");
-        assert_eq!(m.key(Key::Escape, &mut b), MenuResult::None);
-        assert!(!m.waiting);
-        m.key(Key::Escape, &mut b);
-        assert_eq!(m.page, Page::Main);
-        assert_eq!(m.key(Key::Escape, &mut b), MenuResult::Resume);
-        assert!(!m.is_open());
+    fn reads_the_old_file() {
+        let b = Bindings::from_text(
+            "forward=W\nsit_down=C\nlie_down=Z\nturn_left=Q\nturn_right=E\nbag=K\n\
+             sensitivity=1.70\ninvert_y=true\n",
+        );
+        assert_eq!(b.key(Control::Crouch), Key::C);
+        assert_eq!(b.key(Control::LeanLeft), Key::Q);
+        assert_eq!(b.key(Control::Bag), Key::K);
+        assert!((b.get(Opt::Sensitivity) - 1.7).abs() < 1e-4 && b.is(Opt::InvertY));
+    }
+
+    #[test]
+    fn default_keys_do_not_clash() {
+        for (i, a) in Control::ALL.iter().enumerate() {
+            assert!(!reserved(a.default_key()));
+            for b in &Control::ALL[i + 1..] {
+                assert_ne!(a.default_key(), b.default_key(), "{a:?} {b:?}");
+            }
+        }
     }
 }

@@ -48,9 +48,15 @@ pub struct InZone(pub crate::map::ZoneId);
 pub struct Mover {
     /// 기본 이동 빠르기 (가볍게 뛰는 걸음)
     pub walk_speed: f32,
-    /// 걷기 키를 켰을 때 (천천히 걷는다)
+    /// 걷기 키를 누르는 동안 (천천히 걷는다)
     pub stroll_speed: f32,
     pub run_speed: f32,
+    /// 웅크리고 걷기, 웅크리고 뛰기
+    pub crouch_speed: f32,
+    pub crouch_run_speed: f32,
+    /// 엎드려 기기, 빨리 기기
+    pub prone_speed: f32,
+    pub prone_run_speed: f32,
     pub jump_speed: f32,
     pub body_radius: f32,
 }
@@ -61,6 +67,10 @@ impl Default for Mover {
             walk_speed: 5.0,
             stroll_speed: 2.0,
             run_speed: 9.0,
+            crouch_speed: 2.4,
+            crouch_run_speed: 3.8,
+            prone_speed: 0.9,
+            prone_run_speed: 1.4,
             jump_speed: 7.0,
             body_radius: 0.4,
         }
@@ -79,8 +89,133 @@ pub struct MoveInput {
     pub jump: bool,
     /// 점프 키를 누르고 있다 (오래 누르면 높이, 짧게 누르면 낮게 뛴다)
     pub jump_held: bool,
+    /// 하고 싶은 자세 (서기·웅크리기·엎드리기)
+    pub stance: Stance,
+    /// 보고 있는 방향 (카메라가 보는 곳). 없으면 몸이 향하는 쪽
+    pub look: Option<Look>,
+    /// 몸이 보는 쪽을 향한 채 옆걸음·뒷걸음 (어깨 너머 시점)
+    pub face_look: bool,
+    /// 몸 기울이기: -1 왼쪽, 1 오른쪽
+    pub lean: i8,
     /// 하고 싶은 동작. 움직이거나 뛰면 취소된다.
     pub action: Action,
+}
+
+/// 보고 있는 방향 (라디안). yaw는 몸의 yaw와 같은 기준, pitch는 +가 위쪽
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Look {
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+impl Look {
+    /// 네트워크로 보내는 자리수에 맞춘다: 보내기 전 예측과 받은 뒤 판정이 똑같은 값을 쓴다
+    pub fn to_wire(self) -> (u16, i8) {
+        use std::f32::consts::TAU;
+        let yaw = (self.yaw.rem_euclid(TAU) / TAU * 65536.0).round() as u32 as u16;
+        let pitch = (self.pitch.clamp(-1.5, 1.5) / 1.5 * 127.0).round() as i8;
+        (yaw, pitch)
+    }
+
+    pub fn from_wire(yaw: u16, pitch: i8) -> Self {
+        Self {
+            yaw: yaw as f32 / 65536.0 * std::f32::consts::TAU,
+            pitch: pitch as f32 / 127.0 * 1.5,
+        }
+    }
+
+    pub fn rounded(self) -> Self {
+        let (y, p) = self.to_wire();
+        Self::from_wire(y, p)
+    }
+}
+
+/// 몸 자세
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Stance {
+    #[default]
+    Stand,
+    /// 웅크리기
+    Crouch,
+    /// 엎드려 기기
+    Prone,
+}
+
+impl Stance {
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        [Stance::Stand, Stance::Crouch, Stance::Prone]
+            .get(code as usize)
+            .copied()
+    }
+}
+
+/// 낮은 장애물을 짚고 넘거나 올라서는 중. 매 틱 여기 담긴 값만으로 이어 가므로
+/// 서버 상태에서 다시 예측해도 똑같이 이어진다.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Vault {
+    /// 내려설 곳
+    pub to: Vec3,
+    /// 넘는 동안 발이 올라가는 높이
+    pub over: f32,
+    /// 남은 시간 (초)
+    pub left: f32,
+}
+
+/// 감정 표현. 번호는 네트워크로 오가므로 뒤에만 더한다
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Emote {
+    Bow,
+    Salute,
+    Point,
+    Cheer,
+    Laugh,
+    Sad,
+    HandsUp,
+    ThumbsUp,
+    CrossArms,
+    Think,
+    Heart,
+    Stretch,
+    StepDance,
+    SwayDance,
+}
+
+impl Emote {
+    pub const ALL: [Emote; 14] = [
+        Emote::Bow,
+        Emote::Salute,
+        Emote::Point,
+        Emote::Cheer,
+        Emote::Laugh,
+        Emote::Sad,
+        Emote::HandsUp,
+        Emote::ThumbsUp,
+        Emote::CrossArms,
+        Emote::Think,
+        Emote::Heart,
+        Emote::Stretch,
+        Emote::StepDance,
+        Emote::SwayDance,
+    ];
+
+    /// 저절로 끝나는 시간 (초). 없으면 움직일 때까지 이어진다
+    pub fn length(self) -> Option<f32> {
+        Some(match self {
+            Emote::Bow => 2.0,
+            Emote::Salute => 2.6,
+            Emote::Point => 2.6,
+            Emote::ThumbsUp => 2.4,
+            Emote::Cheer => 3.2,
+            Emote::Laugh => 3.2,
+            Emote::Heart => 3.2,
+            Emote::Stretch => 3.8,
+            _ => return None,
+        })
+    }
 }
 
 /// 감정 표현과 상호작용. 상태처럼 계속 유지되는 동작이라, 입력에 매 틱 실어 보낸다
@@ -98,8 +233,10 @@ pub enum Action {
     Fish,
     /// 그 자리 바닥에 앉는다
     SitGround,
-    /// 그 자리에 엎드린다
+    /// 그 자리에 엎드려 쉰다
     Lie,
+    /// 그 밖의 감정 표현
+    Emote(Emote),
 }
 
 /// 보이는 자세 (다른 사람에게 전달되는 동작 종류)
@@ -114,8 +251,9 @@ pub enum Pose {
     Fish,
     /// 바닥에 앉기
     SitGround,
-    /// 엎드리기
+    /// 엎드려 쉬기
     Lie,
+    Emote(Emote),
 }
 
 impl Action {
@@ -129,13 +267,24 @@ impl Action {
             Action::Fish => Pose::Fish,
             Action::SitGround => Pose::SitGround,
             Action::Lie => Pose::Lie,
+            Action::Emote(e) => Pose::Emote(e),
         }
     }
 }
 
 impl Pose {
     pub fn code(self) -> u8 {
-        self as u8
+        match self {
+            Pose::Stand => 0,
+            Pose::Wave => 1,
+            Pose::Clap => 2,
+            Pose::Dance => 3,
+            Pose::Sit => 4,
+            Pose::Fish => 5,
+            Pose::SitGround => 6,
+            Pose::Lie => 7,
+            Pose::Emote(e) => 8 + e as u8,
+        }
     }
 
     pub fn from_code(code: u8) -> Option<Self> {
@@ -148,7 +297,7 @@ impl Pose {
             5 => Pose::Fish,
             6 => Pose::SitGround,
             7 => Pose::Lie,
-            _ => return None,
+            c => Pose::Emote(*Emote::ALL.get(c as usize - 8)?),
         })
     }
 }
@@ -166,6 +315,12 @@ pub struct Motion {
     /// 현재 수평 속력 (m/s)
     pub ground_speed: f32,
     pub on_ground: bool,
+    pub stance: Stance,
+    /// 장애물을 넘는 중
+    pub vault: Option<Vault>,
+    pub look: Option<Look>,
+    pub face_look: bool,
+    pub lean: i8,
     /// 지금 실제로 하고 있는 동작 (자리가 없거나 멀면 None이 된다)
     pub action: Action,
 }

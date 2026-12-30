@@ -129,8 +129,11 @@ pub fn build(
         }
     }
 
+    // 이야기하는 동안에는 창에 이름과 말이 다 있으므로 두 사람의 이름표와 말풍선을 감춘다
+    let partner = crate::talking::partner(world, actions.window).map(|(e, _)| e);
+    let hushed = |e| partner == Some(e) || partner.is_some() && world.has::<LocalPlayer>(e);
     for (e, t, name) in world.query2::<Transform, DisplayName>() {
-        if !here(e) || name.0.is_empty() {
+        if !here(e) || name.0.is_empty() || hushed(e) {
             continue;
         }
         // 이름표: 그 사람 모델의 머리 위
@@ -443,8 +446,8 @@ pub fn build(
         ui::label_at(out, text, px + kw + 12.0, py, 16.0, ui::CREAM, (0.0, 0.5));
     }
 
-    // 오른쪽 아래: 자주 쓰는 동작 단추
-    if !chat.typing && bindings.is(crate::controls::Opt::Hints) {
+    // 오른쪽 아래: 자주 쓰는 동작 단추 (이야기하는 동안에는 창에 자리를 내준다)
+    if !chat.typing && partner.is_none() && bindings.is(crate::controls::Opt::Hints) {
         let (jx, jy) = (w - 62.0, h - 66.0);
         ui::icon_button(
             out,
@@ -515,7 +518,7 @@ pub fn build(
     let dot = world
         .try_resource::<crate::camera::OrbitCamera>()
         .is_some_and(|c| c.first_person || c.want.aim > 0.5);
-    if dot {
+    if dot && partner.is_none() {
         ui::shape(
             out,
             terrive_render::ShapeKind::Dot,

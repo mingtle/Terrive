@@ -207,7 +207,7 @@ impl Figure {
             torso,
             girth * ribs * (1.0 + 0.15 * muscle + 0.10 * fat),
         );
-        let arm = girth * k(Field::ArmWidth, 0.12, 0.14) * (1.0 + 0.12 * muscle + 0.08 * fat);
+        let arm = girth * k(Field::ArmWidth, 0.20, 0.28) * (1.0 + 0.12 * muscle + 0.08 * fat);
         let leg = girth * k(Field::LegWidth, 0.12, 0.14) * (1.0 + 0.08 * muscle + 0.10 * fat);
         let (hand, foot) = (k(Field::Hands, 0.12, 0.14), k(Field::Feet, 0.10, 0.12));
         // 팔·다리에서 아래쪽 마디가 차지하는 몫 (위쪽이 그만큼 준다)
@@ -310,23 +310,46 @@ impl Figure {
             let ball =
                 (1.03 + 0.15 * m + 0.05 * f) * k(Field::Deltoid, 0.14, 0.22) * cut(0.95, 1.02);
             let upper =
-                (1.0 + 0.15 * m + 0.11 * f) * k(Field::UpperArm, 0.14, 0.20) * cut(0.90, 0.97);
+                (1.0 + 0.15 * m + 0.11 * f) * k(Field::UpperArm, 0.32, 0.55) * cut(0.90, 0.97);
             let elbow =
-                (0.95 + 0.02 * m + 0.05 * f) * k(Field::Elbow, 0.12, 0.14) * cut(0.86, 0.91);
+                (0.95 + 0.02 * m + 0.05 * f) * k(Field::Elbow, 0.16, 0.20) * cut(0.86, 0.91);
             let fore =
-                (1.04 + 0.12 * m + 0.05 * f) * k(Field::ForearmWidth, 0.14, 0.20) * cut(0.92, 0.98);
+                (1.04 + 0.12 * m + 0.05 * f) * k(Field::ForearmWidth, 0.32, 0.55) * cut(0.92, 0.98);
             let wrist =
-                (0.93 + 0.03 * m + 0.04 * f) * k(Field::WristWidth, 0.12, 0.14) * cut(0.82, 0.88);
+                (0.93 + 0.03 * m + 0.04 * f) * k(Field::WristWidth, 0.18, 0.26) * cut(0.82, 0.88);
+            // 줄이는 쪽은 완만하게: 살과 근육이 없어도 뼈의 굵기는 남는다
+            let less = |v: f32| if v < 0.0 { v * 0.4 } else { v };
+            let bulk = 0.35 * m + less(a.amount(Field::ArmMuscle));
+            let sag = 0.35 * f.max(0.0) + less(a.amount(Field::ArmFat));
+            let curve = 0.30 * m + less(a.amount(Field::ForearmShape));
+            // 위아래가 굵어지면 팔꿈치도 조금 따라간다 (그 자리만 잘록하지 않게)
+            let bend =
+                (k(Field::UpperArm, 0.32, 0.55) * k(Field::ForearmWidth, 0.32, 0.55)).powf(0.34);
             let arms = [
                 both(ball),
-                both(ball),
-                both(upper),
-                both(elbow),
-                both(fore),
-                both(near(fore, wrist, 0.55)),
-                both(wrist),
+                [
+                    ball * (1.0 + 0.04 * sag),
+                    ball * (1.0 + 0.03 * bulk),
+                    ball * (1.0 + 0.04 * bulk + 0.06 * sag),
+                ],
+                // 알통은 앞으로, 뒤쪽 근육은 뒤로 솟고, 살은 뒤쪽 아래로 처진다
+                [
+                    upper * (1.0 + 0.16 * bulk + 0.28 * sag),
+                    upper * (1.0 + 0.46 * bulk + 0.14 * sag),
+                    upper * (1.0 + 0.30 * bulk + 0.52 * sag),
+                ],
+                both(elbow * bend * (1.0 - 0.03 * curve + 0.06 * sag)),
+                // 아래팔 살은 팔꿈치 바로 아래 바깥쪽에 모인다
+                [
+                    fore * (1.0 + 0.34 * curve),
+                    fore * (1.0 + 0.24 * curve),
+                    fore * (1.0 + 0.30 * curve),
+                ],
+                both(near(fore, wrist, 0.55) * (1.0 - 0.02 * curve)),
+                both(wrist * (1.0 - 0.08 * curve)),
                 both(1.0),
             ];
+            let arms = eased(arms);
             // 다리: 골반에서 발목으로. 종아리 살은 뒤로 붙는다
             let thigh = ((0.97 + 0.02 * m + 0.07 * f)
                 * thigh
@@ -450,6 +473,28 @@ impl Figure {
             .index();
         (now[on].y + (y - rest[on].y) * self.scale[on].y) * self.height
     }
+}
+
+/// 팔 막대를 모두 끝까지 밀어도 어느 자리도 실처럼 가늘거나 공처럼 부풀지 않고, 이웃한 높이와 이어진다
+fn eased(mut rings: [[f32; 3]; 8]) -> [[f32; 3]; 8] {
+    const FROM: f32 = 1.6;
+    const MORE: f32 = 0.5;
+    const STEP: f32 = 1.6;
+    let last = rings.len() - 1;
+    for v in rings[..last].iter_mut().flatten() {
+        if *v > FROM {
+            *v = FROM + MORE * (1.0 - (-(*v - FROM) / MORE).exp());
+        }
+        *v = v.max(0.52);
+    }
+    // 위로 한 번, 아래로 한 번: 이웃보다 너무 굵은 곳을 누른다
+    for i in (0..last).rev().chain(1..last) {
+        for c in 0..3 {
+            let near = [i.saturating_sub(1), (i + 1).min(last)].map(|n| rings[n][c]);
+            rings[i][c] = rings[i][c].min(near[0].min(near[1]) * STEP);
+        }
+    }
+    rings
 }
 
 /// 막대를 모두 끝까지 밀어도 몸통이 끝없이 부풀지 않게, 두 배부터는 점점 덜 는다

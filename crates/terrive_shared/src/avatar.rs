@@ -131,9 +131,13 @@ pub enum Field {
     EyeInner,
     LidTop,
     LidBottom,
+    /// 위팔 근육(앞뒤로 솟는다)과 위팔 살(아래쪽으로 붙는다), 아래팔의 굴곡
+    ArmMuscle,
+    ArmFat,
+    ForearmShape,
 }
 
-pub const FIELDS: usize = 115;
+pub const FIELDS: usize = 118;
 
 /// 꾸미기 창의 쪽
 pub const TABS: [(&str, &[Field]); 28] = [
@@ -214,8 +218,6 @@ pub const TABS: [(&str, &[Field]); 28] = [
             Field::Torso,
             Field::Legs,
             Field::ShinLength,
-            Field::Arms,
-            Field::ForearmLength,
         ],
     ),
     (
@@ -252,9 +254,14 @@ pub const TABS: [(&str, &[Field]); 28] = [
         &[
             Field::ArmWidth,
             Field::UpperArm,
+            Field::ArmMuscle,
+            Field::ArmFat,
             Field::Elbow,
             Field::ForearmWidth,
+            Field::ForearmShape,
             Field::WristWidth,
+            Field::Arms,
+            Field::ForearmLength,
             Field::Hands,
         ],
     ),
@@ -868,6 +875,9 @@ impl Field {
         Field::EyeInner,
         Field::LidTop,
         Field::LidBottom,
+        Field::ArmMuscle,
+        Field::ArmFat,
+        Field::ForearmShape,
     ];
 
     pub fn label(self) -> &'static str {
@@ -953,7 +963,7 @@ impl Field {
             Field::TailColor => "꼬리 색",
             Field::Wrist => "손목",
             Field::GloveColor => "장갑 색",
-            Field::ArmWidth => "팔 굵기",
+            Field::ArmWidth => "팔 전체 굵기",
             Field::LegWidth => "다리 굵기",
             Field::Hands => "손 크기",
             Field::Feet => "발 크기",
@@ -977,11 +987,14 @@ impl Field {
             Field::BackDepth => "등 두께",
             Field::WaistHeight => "허리 위치",
             Field::HipDepth => "골반 두께",
-            Field::UpperArm => "위팔",
+            Field::UpperArm => "위팔뚝 굵기",
             Field::Elbow => "팔꿈치",
-            Field::ForearmWidth => "아래팔",
-            Field::WristWidth => "손목",
-            Field::ForearmLength => "아래팔 길이",
+            Field::ForearmWidth => "아래팔뚝 굵기",
+            Field::WristWidth => "손목 굵기",
+            Field::ForearmLength => "아래팔뚝 길이",
+            Field::ArmMuscle => "위팔뚝 근육",
+            Field::ArmFat => "위팔뚝 살",
+            Field::ForearmShape => "아래팔뚝 굴곡",
             Field::Knee => "무릎",
             Field::Ankle => "발목",
             Field::ShinLength => "종아리 길이",
@@ -1090,6 +1103,9 @@ impl Field {
                 | EyeInner
                 | LidTop
                 | LidBottom
+                | ArmMuscle
+                | ArmFat
+                | ForearmShape
         )
     }
 }

@@ -69,6 +69,13 @@ pub fn keepers(world: &mut World, dt: f32) {
         }
     }
     world.insert_resource(Talking(now));
+    // 거래가 끝나면 고개 숙여 고마워한다 (말은 창에 적힌다)
+    let thanks = world
+        .try_resource_mut::<crate::windows::Windows>()
+        .is_some_and(|w| w.take_thanks());
+    if let Some(i) = now.filter(|_| thanks) {
+        act(world, i, Pose::Emote(Emote::Bow), 1.6, "고마워요!");
+    }
 
     let all: Vec<_> = world
         .query2::<Keeper, Transform>()

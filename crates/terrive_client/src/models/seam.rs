@@ -49,8 +49,14 @@ pub(super) fn sew(groups: &mut Groups, k: f32) {
             nodding(m, k);
         }
     }
+    for (l, m) in groups.iter_mut() {
+        if matches!(l.bone, Some(Bone::ArmL | Bone::ArmR)) {
+            m.map_positions(|p| elbowed(p * (1.0 / k)) * k);
+        }
+    }
     lay_necklaces(groups, k);
     gather(groups);
+    bare_arms(groups, k);
     for (l, m) in groups.iter_mut() {
         if l.bone == Some(Bone::Chest) {
             if is_skin(l) {
@@ -58,20 +64,21 @@ pub(super) fn sew(groups: &mut Groups, k: f32) {
                 let p = m.positions();
                 *m = m.filter(|t| t.iter().any(|&i| p[i].x.abs() < 0.066 * k));
             }
+            if l.feature == Feature::Outfit(0) {
+                *m = plain_flanks(m, k);
+            }
             trimmed(m, k);
             reweigh(m, k, false);
         }
     }
+    let mut more: Groups = Vec::new();
     for i in 0..groups.len() {
         let side = match groups[i].0.bone {
             Some(Bone::ArmL) => 1.0,
             Some(Bone::ArmR) => -1.0,
             _ => continue,
         };
-        if is_skin(&groups[i].0) {
-            // 어깨 살은 언제나 옷 속이라 없앤다 (비치거나 삐져나올 일이 없다)
-            groups[i].1 = divided(&below(&groups[i].1, 1.0 * k));
-            reweigh(&mut groups[i].1, k, true);
+        if groups[i].0.tint == Some(Tint::Skin) {
             continue;
         }
         let feature = groups[i].0.feature;
@@ -85,6 +92,23 @@ pub(super) fn sew(groups: &mut Groups, k: f32) {
             Some(_) => below(&whole, (JOIN - 0.004) * k),
             None => whole,
         };
+        if let Feature::Outfit(n) = feature {
+            let look = Look {
+                feature: Feature::ShortSleeve(n),
+                ..groups[i].0
+            };
+            // 소매 산만 남긴다: 위팔 가운데에서 끝나고, 끝단은 팔에서 조금 뜬다
+            let mut short = top.clone().unwrap_or_else(|| m.clone());
+            let p = short.positions();
+            short = short.filter(|t| t.iter().all(|&i| p[i].y > (JOIN - 0.003) * k));
+            short.map_positions(|p| {
+                let q = p * (1.0 / k);
+                let x = q.x.signum() * arm_x(q.y);
+                let out = 1.0 + 0.10 * smooth(1.050, JOIN, q.y);
+                Vec3::new(x + (q.x - x) * out, q.y, q.z * out) * k
+            });
+            more.push((look, short));
+        }
         reweigh(&mut m, k, true);
         // 소매 산은 몸통에서 받은 무게를 이미 지녔다
         if let Some(top) = top {
@@ -92,6 +116,7 @@ pub(super) fn sew(groups: &mut Groups, k: f32) {
         }
         groups[i].1 = m;
     }
+    groups.append(&mut more);
     collars(groups, k);
     ties(groups, k);
     untuck(groups, k);
@@ -112,6 +137,152 @@ pub(super) fn sew(groups: &mut Groups, k: f32) {
                     | Feature::Pick(terrive_shared::avatar::Field::Outer, _)
             );
         crate::bend::joints(m, k, spine);
+    }
+}
+
+/// 팔꿈치가 위팔보다 굵어 불거져 보이지 않게, 팔꿈치는 조금 가늘게 하고 위팔 가운데는 옆으로 채운다
+fn elbowed(p: Vec3) -> Vec3 {
+    const THIN: f32 = 0.05;
+    const FULL: f32 = 0.10;
+    let at = crate::figure::standing(0);
+    let (a, b, c) = (
+        at[Bone::ArmL.index()],
+        at[Bone::ForearmL.index()],
+        at[Bone::HandL.index()],
+    );
+    let hill = |at: f32, wide: f32| (-((p.y - b.y - at) / wide).powi(2)).exp();
+    let thin = -THIN * hill(0.0, 0.030);
+    // 팔의 한가운데 (어깨 → 팔꿈치 → 손목)
+    let (from, to) = if p.y > b.y { (a, b) } else { (b, c) };
+    let x = from.x + (to.x - from.x) * (from.y - p.y) / (from.y - to.y);
+    let off = p.x - p.x.signum() * x;
+    Vec3::new(
+        p.x + off * (thin + FULL * hill(0.050, 0.024)),
+        p.y,
+        p.z * (1.0 + thin),
+    )
+}
+
+/// 맨팔의 굴곡 (높이, 옆 지름, 앞뒤 지름). 위팔은 조금 도톰하고, 팔꿈치 아래에서 한 번 부풀었다가
+/// 손목으로 갈수록 가늘어진다
+const BARE_ARM: [(f32, f32, f32); 9] = [
+    (1.050, 0.0320, 0.0320),
+    (1.022, 0.0385, 0.0395),
+    (0.998, 0.0385, 0.0398),
+    (0.975, 0.0358, 0.0362),
+    (0.945, 0.0382, 0.0388),
+    (0.915, 0.0375, 0.0385),
+    (0.880, 0.0334, 0.0355),
+    (0.850, 0.0292, 0.0322),
+    (0.834, 0.0262, 0.0290),
+];
+/// 긴소매 속의 맨팔은 이 높이부터 (소매 속에 묻힌다)
+const UNDER_SLEEVE: f32 = 0.905;
+
+/// 그 높이의 굵기 (이웃한 넷을 지나는 매끈한 곡선)
+fn arm_size(y: f32) -> (f32, f32) {
+    let r = &BARE_ARM;
+    let last = r.len() - 1;
+    let i = r.iter().rposition(|a| a.0 >= y).unwrap_or(0).min(last - 1);
+    let t = ((r[i].0 - y) / (r[i].0 - r[i + 1].0)).clamp(0.0, 1.0);
+    let at = |f: fn(&(f32, f32, f32)) -> f32| {
+        let [a, b, c, d] = [i.saturating_sub(1), i, i + 1, (i + 2).min(last)].map(|n| f(&r[n]));
+        let (m0, m1) = ((c - a) * 0.5, (d - b) * 0.5);
+        let (t2, t3) = (t * t, t * t * t);
+        b * (2.0 * t3 - 3.0 * t2 + 1.0)
+            + m0 * (t3 - 2.0 * t2 + t)
+            + c * (3.0 * t2 - 2.0 * t3)
+            + m1 * (t3 - t2)
+    };
+    (at(|a| a.1), at(|a| a.2))
+}
+
+/// 어깨 아래에서 손목까지 한 덩어리인 팔
+fn arm_tube(top: f32, side: f32, k: f32, color: [f32; 3]) -> Option<MeshData> {
+    const ROUND: usize = 28;
+    const STEP: f32 = 0.005;
+    let low = BARE_ARM[BARE_ARM.len() - 1].0;
+    let rows = ((top - low) / STEP) as usize + 1;
+    let mut p = Vec::with_capacity(rows * ROUND);
+    for r in 0..rows {
+        let y = top - (top - low) * r as f32 / (rows - 1) as f32;
+        let (w, d) = arm_size(y);
+        for i in 0..ROUND {
+            let (s, c) = (i as f32 / ROUND as f32 * std::f32::consts::TAU).sin_cos();
+            let x = arm_x(y) + c * w * 0.5;
+            p.push(Vec3::new(x * side, y, s * d * 0.5) * k);
+        }
+    }
+    let mut idx = Vec::new();
+    for r in 0..rows - 1 {
+        for i in 0..ROUND {
+            let j = (i + 1) % ROUND;
+            let [a, b, c, d] = [
+                r * ROUND + i,
+                r * ROUND + j,
+                (r + 1) * ROUND + j,
+                (r + 1) * ROUND + i,
+            ]
+            .map(|v| v as u32);
+            if side > 0.0 {
+                idx.extend([a, b, c, a, c, d]);
+            } else {
+                idx.extend([a, c, b, a, d, c]);
+            }
+        }
+    }
+    let n = super::tailor::smooth_normals(&p, &idx);
+    let bone = if side > 0.0 { Bone::ArmL } else { Bone::ArmR };
+    let count = p.len();
+    MeshData::from_triangles(p, Some(n), idx)
+        .and_then(|m| m.with_skin(vec![SkinWeights::rigid(bone.index() as u8); count]))
+        .and_then(|m| m.with_colors(vec![color; count]))
+        .ok()
+}
+
+/// 맨팔을 다시 빚는다: 모델의 팔은 어깨에서 손목까지 굵기가 같은 대롱 둘을 겹친 것이라 이음매가 보인다
+fn bare_arms(groups: &mut Groups, k: f32) {
+    for (side, arm) in [(1.0, Bone::ArmL), (-1.0, Bone::ArmR)] {
+        let Some((look, old)) = groups
+            .iter()
+            .find(|(l, _)| is_skin(l) && l.bone == Some(arm))
+        else {
+            continue;
+        };
+        let (look, color) = (*look, old.mean_color());
+        let made: Vec<_> = [
+            (Feature::BareArm, BARE_ARM[0].0),
+            (Feature::SleevedArm, UNDER_SLEEVE),
+        ]
+        .into_iter()
+        .filter_map(|(feature, top)| {
+            let mut m = arm_tube(top, side, k, color)?;
+            reweigh(&mut m, k, true);
+            Some((Look { feature, ..look }, m))
+        })
+        .collect();
+        // 어깨 살까지 한 조각에 모여 있다: 언제나 옷 속이라 없앤다
+        groups.retain(|(l, _)| !(is_skin(l) && l.bone == Some(arm)));
+        groups.extend(made);
+    }
+    // 손은 손목에서 팔 속으로 살짝 들어가 이음매가 보이지 않는다. 모델에 든 손은 손목도 가늘게
+    for (l, m) in groups.iter_mut() {
+        let Feature::Hand(shape) = l.feature else {
+            continue;
+        };
+        let sculpted = super::HandShape::SCULPTED.contains(&shape);
+        m.map_positions(|p| {
+            let q = p * (1.0 / k);
+            let thin = smooth(0.806, 0.842, q.y);
+            let (wide, deep) = if sculpted {
+                (1.0, 1.0 - 0.05 * thin)
+            } else {
+                (1.0 - 0.20 * thin, 1.0 - 0.11 * thin)
+            };
+            let hide = 1.0 - 0.35 * smooth(0.846, 0.862, q.y);
+            let x = p.x.signum() * arm_x(q.y);
+            Vec3::new(x + (q.x - x) * wide * hide, q.y, q.z * deep * hide) * k
+        });
     }
 }
 
@@ -701,6 +872,23 @@ fn trimmed(m: &mut MeshData, k: f32) {
     });
 }
 
+/// 세일러 깃의 뒷자락은 옆구리까지 감겨 있어 팔을 들면 겨드랑이에 검은 줄로 비친다: 옷 색으로 바꾼다
+fn plain_flanks(m: &mut MeshData, k: f32) -> MeshData {
+    let light = |c: [f32; 3]| c[0] + c[1] + c[2];
+    let mut colors: Vec<[f32; 3]> = (0..m.vertex_count()).map(|i| m.color(i)).collect();
+    let cloth = colors
+        .iter()
+        .copied()
+        .max_by(|a, b| light(*a).total_cmp(&light(*b)))
+        .unwrap_or([1.0; 3]);
+    for (c, p) in colors.iter_mut().zip(m.positions()) {
+        if p.x.abs() > 0.093 * k && p.y < 1.075 * k && light(*c) < light(cloth) * 0.7 {
+            *c = cloth;
+        }
+    }
+    std::mem::take(m).with_colors(colors).expect("정점 수")
+}
+
 /// (뼈, 무게)
 type Pairs = Vec<(u8, f32)>;
 
@@ -785,6 +973,8 @@ const AROUND: usize = 36;
 const ALONG: usize = 12;
 /// 소매 산이 끝나고 원래 소매가 이어지는 높이
 const JOIN: f32 = 1.005;
+/// 소매 산에서 몸통의 무게가 다 빠지는 곳 (0 진동 둘레, 1 소매가 이어지는 곳)
+const FREE: f32 = 0.75;
 
 /// 소매 산: 몸통의 진동 둘레에서 몸통과 같은 기울기로 나와 팔로 둥글게 이어진다
 fn crown(sleeve: &MeshData, wall: &Wall, side: f32, k: f32) -> Option<MeshData> {
@@ -886,7 +1076,7 @@ fn crown(sleeve: &MeshData, wall: &Wall, side: f32, k: f32) -> Option<MeshData> 
         for (r, q) in p[i * rows..].iter().enumerate() {
             let on = arm_share(q.x.abs() / k, q.y / k);
             let own = vec![(arm.index() as u8, on), (shoulder.index() as u8, 1.0 - on)];
-            let t = smooth(0.0, 1.0, r as f32 / (ALONG - 1) as f32);
+            let t = smooth(0.0, FREE, r as f32 / (ALONG - 1) as f32);
             let mix = blend([(body.clone(), 1.0 - t), (own, t)].into_iter());
             skin.push(SkinWeights::from_pairs(&mix));
         }
@@ -915,6 +1105,15 @@ fn crown(sleeve: &MeshData, wall: &Wall, side: f32, k: f32) -> Option<MeshData> 
         n[i * rows] = s;
         let next = n[i * rows + 1];
         n[i * rows + 1] = (next + s * 0.5).normalize();
+        // 겨드랑이 쪽: 접혀 있던 안쪽 면이 팔을 들면 드러난다. 팔 둘레를 보게 해서 아랫면답게 그늘진다
+        let (up, out) = (angle(i).cos(), angle(i).sin());
+        let under = smooth(-0.2, 0.5, -up);
+        for (r, n) in n[i * rows + 1..(i + 1) * rows].iter_mut().enumerate() {
+            let t = smooth(0.0, 6.0, r as f32 + 1.0);
+            let round = Vec3::new(up * side, 0.0, out);
+            let want = (s * (1.0 - t) + round * t - Vec3::Y * (2.4 * t * (1.0 - t))).normalize();
+            *n = (*n * (1.0 - under) + want * under).normalize();
+        }
     }
     let count = p.len();
     let color = sleeve.mean_color();
@@ -932,7 +1131,8 @@ fn below(m: &MeshData, top: f32) -> MeshData {
 
 /// 어깨 둘레에서 팔을 따르는 정도 (자리만 보고 정한다)
 fn arm_share(x: f32, y: f32) -> f32 {
-    smooth(0.0, 1.1, (x - 0.108) / 0.06 + (1.10 - y) / 0.10)
+    // 어깨 관절 바로 아래에서 다 넘겨준다: 위팔 가운데까지 몸통에 걸치면 든 팔이 처지고 활처럼 휜다
+    smooth(0.0, 1.0, (x - 0.108) / 0.05 + (1.095 - y) / 0.05)
 }
 
 fn reweigh(m: &mut MeshData, k: f32, sleeve: bool) {

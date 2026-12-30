@@ -258,6 +258,10 @@ pub enum Feature {
     HairStyle(u8),
     /// 옷 한 벌 (OUTFIT_STYLES의 번호, 사람마다 한 벌만 그린다)
     Outfit(u8),
+    /// 반팔 소매 (팔만. 위팔 가운데에서 끝난다), 그때 드러나는 맨팔 전체, 긴소매 속의 맨팔
+    ShortSleeve(u8),
+    BareArm,
+    SleevedArm,
     /// 치마 속에 넣어 입은 윗옷과 겉옷의 몸판 (바지에는 골반까지 내려오는 것을 그린다)
     TuckedOutfit(u8),
     TuckedOuter(u8),
@@ -291,7 +295,7 @@ impl Feature {
     /// 넣어 입은 옷도 같은 옷으로 친다 (색과 무늬를 고를 때)
     pub fn garment(self) -> Feature {
         match self {
-            Feature::TuckedOutfit(i) => Feature::Outfit(i),
+            Feature::TuckedOutfit(i) | Feature::ShortSleeve(i) => Feature::Outfit(i),
             Feature::TuckedOuter(n) => Feature::Pick(Field::Outer, n),
             f => f,
         }

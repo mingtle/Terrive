@@ -1326,6 +1326,7 @@ pub fn run(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
     crate::motion_shots::run(dir, &mut renderer, &world, &wanted)?;
     shop_shots(dir, &mut renderer, &mut world, people[0], &wanted)?;
+    talk_shot(dir, &mut renderer, &mut world, people[0], &wanted)?;
     title_shots(dir, &mut renderer, &mut world, &wanted)?;
     // 불러오기 화면 (마을을 짓는 단계)
     {
@@ -1488,8 +1489,11 @@ fn shop_shots(
         if first {
             seen.push(shop.name);
         }
-        for ending in ["", "_talk", "_door"] {
-            let talk = ending == "_talk";
+        for ending in ["", "_talk", "_sell", "_door"] {
+            let talk = matches!(ending, "_talk" | "_sell");
+            if ending == "_sell" && shop.buys.is_empty() {
+                continue;
+            }
             let door = shop.outside.filter(|_| ending == "_door");
             if ending == "_door" && door.is_none() {
                 continue;
@@ -1549,6 +1553,10 @@ fn shop_shots(
                 camera.pitch = 0.12;
                 camera.distance = 13.0;
             }
+            if talk {
+                (camera.want.aim, camera.want.side) = (1.0, systems::TALK_SIDE);
+                camera.pitch = 0.16;
+            }
             camera.follow(to, 100.0);
             let mut draws = DrawList::default();
             systems::collect_draws(world, zone, 0.0, camera.camera().position, &mut draws);
@@ -1575,11 +1583,13 @@ fn shop_shots(
             seen_from.yaw = camera.yaw;
             seen_from.pitch = camera.pitch;
             seen_from.distance = camera.distance;
+            seen_from.want = camera.want;
             seen_from.follow(to, 100.0);
             world.insert_resource(seen_from);
             hud::build(world, zone, screen, &status, &chat, &state, &mut overlay);
             let mut wins = crate::windows::Windows::default();
             wins.sync_context(state.window);
+            wins.show_shop(ending == "_sell", i % 3, 3);
             wins.draw(world, shop.zone, &status, screen, &mut overlay);
             let scene = Scene {
                 camera: camera.camera(),
@@ -1598,6 +1608,91 @@ fn shop_shots(
             );
         }
     }
+    Ok(())
+}
+
+/// 주민과 이야기하는 창 (`talk_resident`)
+fn talk_shot(
+    dir: &Path,
+    renderer: &mut Renderer,
+    world: &mut World,
+    me: terrive_core::ecs::Entity,
+    wanted: &dyn Fn(&str) -> bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::components::{ChatBubble, NetId, Resident};
+    if !wanted("talk_resident") {
+        return Ok(());
+    }
+    const ID: u64 = 9_000_001;
+    let who = &terrive_shared::people::ALL[1];
+    let at = Vec3::new(4.0, 0.0, 6.0);
+    let e = world.spawn_with((
+        Transform::at(at - Vec3::Z * 1.6),
+        Motion {
+            on_ground: true,
+            ..Default::default()
+        },
+        WalkAnim::default(),
+        CharacterLook::from_avatar(who.avatar),
+        InZone(OUTDOOR),
+        Pose::Stand,
+        DisplayName(who.name.into()),
+    ));
+    world.insert(e, Resident(1));
+    world.insert(e, NetId(ID));
+    world.insert(
+        e,
+        ChatBubble {
+            text: "혹시 샌드위치 1개를 구해다 줄 수 있어요? 회의가 길어져서 점심을 못 먹었어요."
+                .into(),
+            remaining: 5.0,
+        },
+    );
+    world.insert(me, InZone(OUTDOOR));
+    world.insert(me, Transform::at(at).with_yaw(PI));
+    let state = ActionState {
+        window: Window::Talk(ID),
+        ..Default::default()
+    };
+    world.insert_resource(ActionState {
+        window: state.window,
+        ..Default::default()
+    });
+    let mut camera = OrbitCamera::new();
+    camera.pitch = 0.16;
+    (camera.want.aim, camera.want.side) = (1.0, systems::TALK_SIDE);
+    camera.follow(at, 100.0);
+    let mut draws = DrawList::default();
+    systems::collect_draws(world, OUTDOOR, 0.0, camera.camera().position, &mut draws);
+    let mut clock = WorldClock::new(13.0, 0.0);
+    clock.set(0, 13.0 * 3600.0);
+    let status = hud::Status {
+        place: "중앙 광장",
+        weather: "맑음",
+        play: Vec::new(),
+        day: 0,
+        hour: 13.0,
+        work: None,
+        network: "온라인",
+    };
+    let screen = (WIDTH as f32, HEIGHT as f32);
+    let mut overlay = Overlay::default();
+    let chat = ChatState::default();
+    hud::build(world, OUTDOOR, screen, &status, &chat, &state, &mut overlay);
+    let mut wins = crate::windows::Windows::default();
+    wins.sync_context(state.window);
+    wins.draw(world, OUTDOOR, &status, screen, &mut overlay);
+    let scene = Scene {
+        camera: camera.camera(),
+        time: 12.0,
+        lighting: environment::lighting(&clock),
+        draws: &draws,
+        bones: &draws.bones,
+        overlay: &overlay,
+    };
+    let path = dir.join("talk_resident.png");
+    renderer.capture(&scene)?.save_png(&path)?;
+    println!("[screenshot] {}", path.display());
     Ok(())
 }
 

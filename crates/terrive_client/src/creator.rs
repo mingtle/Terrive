@@ -252,10 +252,13 @@ fn ends(f: Field) -> (&'static str, &'static str) {
         | Field::NoseLevel
         | Field::ShoulderSlope
         | Field::WaistHeight => ("낮게", "높게"),
-        Field::Cheek | Field::Fat => ("홀쭉하게", "통통하게"),
+        Field::Cheek | Field::Fat | Field::ArmFat => ("홀쭉하게", "통통하게"),
         Field::HairVolume => ("차분하게", "풍성하게"),
         Field::Build => ("호리호리", "듬직하게"),
-        Field::Muscle | Field::Deltoid | Field::Traps => ("부드럽게", "탄탄하게"),
+        Field::Muscle | Field::ArmMuscle | Field::Deltoid | Field::Traps => {
+            ("부드럽게", "탄탄하게")
+        }
+        Field::ForearmShape => ("밋밋하게", "굴곡지게"),
         Field::Belly => ("납작하게", "나오게"),
         Field::Posture => ("구부정하게", "꼿꼿하게"),
         _ => ("적게", "많이"),
@@ -993,7 +996,7 @@ pub fn view(state: &State, a: &Avatar) -> (f32, f32) {
         "목과 어깨" => (1.14, 1.35),
         "가슴과 등" => (1.05, 1.5),
         "허리와 골반" => (0.88, 1.6),
-        "팔과 손" => (0.98, 1.9),
+        "팔과 손" => (0.99, 1.55),
         "다리와 발" => (0.42, 2.0),
         "상의" => (1.08, 1.8),
         "하의" => (0.60, 2.0),

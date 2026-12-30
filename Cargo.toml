@@ -22,8 +22,10 @@ winit = "0.30"
 wgpu = "25"
 raw-window-handle = "0.6"
 pollster = "0.4"
-# 소리 장치 열기 (terrive_audio 안에서만). 소리 자체는 코드로 만든다
+# 소리 장치 열기 (terrive_audio 안에서만)
 cpal = "0.18"
+# 녹음한 소리(Ogg Vorbis) 읽기 (terrive_audio 안에서만)
+lewton = "0.10"
 getrandom = "0.4"
 postgres = "0.19"
 ab_glyph = "0.2"
@@ -37,3 +39,7 @@ ed25519-dalek = "2"
 chacha20poly1305 = "0.10"
 hkdf = "0.12"
 sha2 = "0.10"
+
+# 녹음 풀기는 최적화 없이는 아주 느리다 (개발·시험 빌드에서도 최적화)
+[profile.dev.package.lewton]
+opt-level = 3

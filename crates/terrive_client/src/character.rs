@@ -150,6 +150,9 @@ fn recolor(own: Rgb, tint: Tint, feature: Feature, look: &CharacterLook) -> Rgb 
 const TIGHTS: usize = 3;
 const TIGHTS_BASE: Rgb = [0.022, 0.02, 0.026];
 
+/// 긴소매가 달린 겉옷
+const SLEEVED: [&str; 3] = ["cardigan", "jacket", "coat"];
+
 /// 이 조각을 이 사람이 걸치는지 (머리·표정·손은 따로 고른다)
 fn worn(feature: Feature, bone: Bone, look: &CharacterLook, hide_bag: bool) -> bool {
     let a = &look.avatar;
@@ -173,11 +176,23 @@ fn worn(feature: Feature, bone: Bone, look: &CharacterLook, hide_bag: bool) -> b
         {
             false
         }
+        // 겉옷 소매 속의 윗옷 소매는 보이지 않는다. 그리면 팔을 젖힐 때 겨드랑이로 삐져나온다
+        Feature::Outfit(_) | Feature::ShortSleeve(_)
+            if SLEEVED.contains(&a.part(Field::Outer))
+                && !matches!(bone, Bone::Chest | Bone::Hips) =>
+        {
+            false
+        }
         Feature::Outfit(i) => match bone {
             Bone::ForearmL | Bone::ForearmR => i == cut.arms && !cut.short,
             Bone::Chest => i == cut.body && !tucked,
-            _ => i == cut.arms,
+            _ => i == cut.arms && !cut.short,
         },
+        Feature::ShortSleeve(i) => i == cut.arms && cut.short,
+        Feature::BareArm | Feature::SleevedArm => {
+            let bare = cut.short && !SLEEVED.contains(&a.part(Field::Outer));
+            bare == (feature == Feature::BareArm)
+        }
         // 앞치마 가슴판은 리본·넥타이를 덮는다
         Feature::Trim(i) => i == cut.body && cut.trim && a.part(Field::Outer) != "apron",
         Feature::Bottom(name) => name == a.part(Field::BottomLength),
@@ -445,11 +460,19 @@ fn draw_rigged(
         // 몸에 맞게 팔을 늘어뜨린다. 손이 정해진 자리로 가는 동작에서는 그대로
         let busy = blend.resting() + blend.climb + blend.prone + blend.vault + blend.cheerful();
         let free = (1.0 - busy).clamp(0.0, 1.0);
-        let (open, fold) = (figure.splay.0 * free, figure.splay.1 * free);
-        body.rot[Bone::ArmL.index()].z += open;
-        body.rot[Bone::ArmR.index()].z -= open;
-        body.rot[Bone::ForearmL.index()].z += fold;
-        body.rot[Bone::ForearmR.index()].z -= fold;
+        for (arm, fore, side) in [
+            (Bone::ArmL, Bone::ForearmL, 1.0),
+            (Bone::ArmR, Bone::ForearmR, -1.0),
+        ] {
+            // 늘어뜨린 팔에만: 든 팔에 남으면 팔꿈치가 거꾸로 꺾인 것처럼 보인다
+            let down = -crate::moves::rot(body.rot[arm.index()])
+                .transform_point(-Vec3::Y)
+                .y;
+            let hang =
+                free * (1.0 - crate::skeleton::smooth(0.45, 1.25, down.clamp(-1.0, 1.0).acos()));
+            body.rot[arm.index()].z += figure.splay.0 * hang * side;
+            body.rot[fore.index()].z += figure.splay.1 * hang * side;
+        }
     }
     if figure.posture != 0.0 {
         // 가슴을 펴거나 구부정하게: 얼굴은 그대로 앞을 본다
@@ -624,6 +647,8 @@ fn draw_rigged(
                         | Feature::Bottom(_)
                         | Feature::Collar
                         | Feature::Bare
+                        | Feature::BareArm
+                        | Feature::SleevedArm
                         | Feature::Pick(..)
                         | Feature::Sock(_)
                 ),

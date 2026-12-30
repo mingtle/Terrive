@@ -260,6 +260,25 @@ impl Shop {
     }
 }
 
+/// 한 번에 살 수 있는 (또는 팔 수 있는) 가장 많은 개수. 돈·가방 자리·가진 개수로 정한다
+pub fn most(
+    coins: i64,
+    items: &[(ItemId, u32)],
+    (item, price, buying): (ItemId, i64, bool),
+) -> u32 {
+    let have = items.iter().find(|(i, _)| *i == item).map(|(_, n)| *n);
+    if !buying {
+        return have.unwrap_or(0);
+    }
+    let room = match have {
+        Some(n) => it::MAX_STACK.saturating_sub(n),
+        None if items.len() < it::MAX_SLOTS => it::MAX_STACK,
+        None => 0,
+    };
+    let afford = coins.max(0) / price.max(1);
+    room.min(afford.min(it::MAX_STACK as i64) as u32)
+}
+
 /// 방에 붙박인 것. 모양은 클라이언트가 가게마다 다르게 채운다
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Fixture {
@@ -732,4 +751,30 @@ pub(crate) fn all(buildings: &[Building], furniture: &[Furniture]) -> Vec<Shop> 
         ],
     });
     shops
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn most_is_bounded_by_money_room_and_stock() {
+        let coffee = |coins, items: &[_], buying| most(coins, items, (it::COFFEE, 150, buying));
+        assert_eq!(coffee(1000, &[], true), 6);
+        assert_eq!(coffee(149, &[], true), 0);
+        assert_eq!(coffee(i64::MAX, &[], true), it::MAX_STACK);
+        // 가진 만큼은 자리가 준다
+        assert_eq!(
+            coffee(i64::MAX, &[(it::COFFEE, it::MAX_STACK - 2)], true),
+            2
+        );
+        // 다른 물건으로 가득 찬 가방에는 새 물건이 안 들어간다
+        let full: Vec<(ItemId, u32)> = (0..it::MAX_SLOTS)
+            .map(|i| (50_000 + i as ItemId, 1))
+            .collect();
+        assert_eq!(coffee(i64::MAX, &full, true), 0);
+        // 팔 때는 가진 개수까지
+        assert_eq!(coffee(0, &[(it::COFFEE, 4)], false), 4);
+        assert_eq!(coffee(0, &[], false), 0);
+    }
 }

@@ -678,6 +678,27 @@ impl WorldMap {
         is_home(zone) && (position.x).abs() < 1.1 && position.z > HOME_HALF_Z - 0.8
     }
 
+    /// 문을 막 지나온 사람이 등질 문의 반대쪽 방향. 실내 문은 모두 남쪽 벽에 있고,
+    /// 바깥에서는 가장 가까운 건물 문을 등진다 (가까운 문이 없으면 None)
+    pub fn away_from_door(&self, zone: ZoneId, position: Vec3) -> Option<f32> {
+        if zone != OUTDOOR {
+            return Some(std::f32::consts::PI);
+        }
+        let far =
+            |b: &Building| horizontal_distance(Vec3::new(b.door_x, 0.0, b.door_z()), position);
+        self.buildings
+            .iter()
+            .min_by(|a, b| far(a).total_cmp(&far(b)))
+            .filter(|b| far(b) < 6.0)
+            .map(|b| {
+                if b.door_side > 0.0 {
+                    0.0
+                } else {
+                    std::f32::consts::PI
+                }
+            })
+    }
+
     pub fn seat(&self, index: u16) -> Option<&Seat> {
         self.seats.get(index as usize)
     }
@@ -1146,6 +1167,45 @@ mod tests {
                 assert!(horizontal_distance(d.to_position, p) > 2.0, "문 앞: {p:?}");
             }
         }
+    }
+
+    #[test]
+    fn arrivals_face_away_from_the_door() {
+        let map = WorldMap::build();
+        let mut seen = 0;
+        for zone in &map.zones {
+            for d in &zone.doors {
+                assert_eq!(
+                    map.away_from_door(d.to_zone, d.to_position),
+                    Some(d.to_yaw),
+                    "{:?} -> {:?}",
+                    zone.id,
+                    d.to_zone
+                );
+                seen += 1;
+            }
+        }
+        assert!(seen > 10);
+        // 집에서 나오면 집을 등진다
+        for e in &map.house_entrances {
+            let house = map
+                .buildings
+                .iter()
+                .filter(|b| b.kind == BuildingKind::House)
+                .min_by(|a, b| {
+                    let d = |b: &Building| {
+                        horizontal_distance(Vec3::new(b.door_x, 0.0, b.door_z()), *e)
+                    };
+                    d(a).total_cmp(&d(b))
+                })
+                .unwrap();
+            let yaw = map.away_from_door(OUTDOOR, *e).expect("문 앞이다");
+            assert!(yaw.cos() * house.door_side > 0.9, "{e:?}");
+        }
+        assert_eq!(
+            map.away_from_door(crate::map::HOME, map.home_arrival),
+            Some(std::f32::consts::PI)
+        );
     }
 
     #[test]

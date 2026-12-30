@@ -139,6 +139,10 @@ pub fn matrices(
             let c = rest[b.index()];
             let at =
                 (shaped[p.index()].transform_point(c) + shaped[b.index()].transform_point(c)) * 0.5;
+            let at = match b {
+                Bone::ForearmL | Bone::ForearmR => at + tuck(raw, shaped, scale, rest, p, b),
+                _ => at,
+            };
             place(p, b, turn, (scale[p.index()] + scale[b.index()]) * 0.5, at)
         } else {
             let b = TWISTS[i - HALVES.len()];
@@ -155,8 +159,34 @@ pub fn matrices(
     })
 }
 
-/// 어깨에서 반 뼈를 쓰는 정도. 섞이는 자리가 넓어 (겨드랑이가 위팔 가운데까지 내려온다) 다 쓰면
-/// 팔을 들 때 어깨가 옆으로 상자처럼 벌어지고, 안 쓰면 뿔처럼 접힌다
+/// 굽힌 팔꿈치의 바깥 모서리를 안으로 당기는 정도 (끝까지 접었을 때, 팔 반지름의 배).
+/// 안 당기면 모서리가 튀어나와 보이고, 0.6이면 호스처럼 흐물거린다
+const TUCK: f32 = 0.3;
+/// 팔꿈치의 팔 반지름 (여자 모델 기준, m)
+const ARM_RADIUS: f32 = 0.029;
+
+/// 굽힌 팔꿈치가 튀어나오지 않게 반 뼈를 두 팔 사이 안쪽으로 당긴다. 편 팔에서는 0
+fn tuck(
+    raw: &[Mat4; BONE_COUNT],
+    shaped: &[Mat4; BONE_COUNT],
+    scale: &[Vec3; BONE_COUNT],
+    rest: &Pivots,
+    upper: Bone,
+    fore: Bone,
+) -> Vec3 {
+    let hand = next(fore).expect("손");
+    let joint = |b: Bone, at: Bone| shaped[b.index()].transform_point(rest[at.index()]);
+    let elbow = joint(fore, fore);
+    let up = (joint(upper, upper) - elbow).normalize();
+    let down = (joint(fore, hand) - elbow).normalize();
+    // 뼈 변환에 든 키 배율
+    let [x, y, z, _] = raw[fore.index()].cols[1];
+    let tall = Vec3::new(x, y, z).length();
+    let thick = ARM_RADIUS * tall * (scale[fore.index()].x + scale[fore.index()].z) * 0.5;
+    (up + down) * (0.5 * TUCK * thick)
+}
+
+/// 어깨에서 반 뼈를 쓰는 정도. 다 쓰면 팔을 들 때 위팔 바깥이 불룩하게 밀려 나오고, 안 쓰면 뿔처럼 접힌다
 const SHOULDER: f32 = 0.35;
 
 /// 선형으로 0→1
@@ -366,6 +396,49 @@ mod tests {
         for m in &all.1 {
             let p = Vec3::new(0.13, 0.9, 0.05);
             assert!((m.transform_point(p) - p).length() < 1e-5);
+        }
+    }
+
+    /// 굽힌 팔꿈치는 안쪽(앞위)으로 조금 당겨지고, 많이 굽힐수록 더 당겨진다
+    #[test]
+    fn a_bent_elbow_is_tucked_in() {
+        let at = crate::figure::standing(0);
+        let c = at[Bone::ForearmL.index()];
+        let half = half_of(Bone::ForearmL) as usize - FIRST;
+        let mut last = 0.0;
+        for bend in [0.6f32, 1.2, 1.8, 2.4] {
+            let mut pose = BodyPose::default();
+            pose.rot[Bone::ForearmL.index()] = Vec3::new(-bend, 0.0, 0.0);
+            let by = helpers(&pose).1[half].transform_point(c) - c;
+            assert!(by.z > 0.0 && by.y > 0.0, "앞위로 {by:?}");
+            assert!(by.length() > last && by.length() < 0.010);
+            last = by.length();
+        }
+    }
+
+    /// 관절 자리가 모델과 다른 체형에서도 굽힌 각을 바로 잰다
+    #[test]
+    fn elbows_of_other_figures_are_tucked_too() {
+        use terrive_shared::avatar::{Avatar, Field};
+        let rest = crate::figure::standing(1);
+        for shape in 0..=12 {
+            let look = Avatar::default()
+                .with(Field::Body, 1)
+                .with(Field::Figure, shape);
+            let figure = crate::figure::Figure::of(&look);
+            let pivots = figure.pivots(&rest);
+            let push = |bend: f32| {
+                let mut pose = BodyPose::default();
+                pose.rot[Bone::ForearmL.index()] = Vec3::new(-bend, 0.0, 0.0);
+                let raw = pose.part_matrices_with(Mat4::IDENTITY, &pivots);
+                let mut shaped = raw;
+                figure.reshape(&mut shaped, &rest, &pivots);
+                let (a, b) = (Bone::ArmL, Bone::ForearmL);
+                tuck(&raw, &shaped, figure.scales(), &rest, a, b).length()
+                    / figure.scales()[b.index()].x
+            };
+            assert!(push(0.0) < 0.002, "{shape}: 편 팔 {}", push(0.0));
+            assert!(push(1.6) > 0.005, "{shape}: 굽힌 팔 {}", push(1.6));
         }
     }
 

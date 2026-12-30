@@ -146,17 +146,21 @@ fn moves() -> Vec<Move> {
     v
 }
 
-fn outfits() -> [(&'static str, Avatar); 12] {
+fn outfits() -> [(&'static str, Avatar); 16] {
     let a = Avatar::default();
     let with = |fields: &[(Field, u8)]| fields.iter().fold(a, |a, (f, v)| a.with(*f, *v));
     [
         ("base", a),
         ("coat", with(&[(Field::Outer, 3)])),
+        ("cardigan", with(&[(Field::Outer, 1)])),
+        ("jacket", with(&[(Field::Body, 1), (Field::Outer, 2)])),
         ("long", with(&[(Field::BottomLength, 2)])),
         ("cape", with(&[(Field::Outer, 5)])),
         ("slim", with(&[(Field::BottomLength, 4)])),
         ("tail", with(&[(Field::Tail, 1), (Field::Ears, 1)])),
         ("boy", with(&[(Field::Body, 1)])),
+        ("tee", with(&[(Field::Outfit, 3)])),
+        ("tan", with(&[(Field::Body, 1), (Field::Outfit, 3)])),
         // 새 체형들
         ("giant", with(&[(Field::Body, 1), (Field::Figure, 7)])),
         ("warrior", with(&[(Field::Figure, 6)])),
@@ -173,6 +177,7 @@ pub fn run(
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     joints(dir, renderer, source, wanted)?;
+    bare_arms(dir, renderer, source, wanted)?;
     close_ups(dir, renderer, source, wanted)?;
     for m in moves() {
         for (outfit, look) in outfits() {
@@ -432,6 +437,115 @@ fn joints(
                     &world,
                     (yaw, 0.08, 2.0),
                     height - 1.25,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 반팔을 입고 한 팔은 펴고 한 팔은 굽힌 다섯 사람: 팔의 굵기와 살을 가까이에서 본다.
+/// 이름: `fa_<몸>_<체형 묶음이나 막대>_<방향>`
+fn bare_arms(
+    dir: &Path,
+    renderer: &mut Renderer,
+    source: &World,
+    wanted: &dyn Fn(&str) -> bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use terrive_shared::avatar::{REACH, at_percent};
+    let percent = |i: usize| at_percent(REACH / 2 * (i as i8 - 2));
+    for body in 0..2u8 {
+        let base = Avatar::default()
+            .with(Field::Body, body)
+            .with(Field::Outfit, 3);
+        let mut rows: Vec<(String, [Avatar; 5])> = vec![
+            (
+                "figures".into(),
+                [0, 3, 6, 9, 12].map(|n| base.with(Field::Figure, n)),
+            ),
+            (
+                "more".into(),
+                [1, 5, 7, 8, 10].map(|n| base.with(Field::Figure, n)),
+            ),
+        ];
+        // 팔 막대를 모두: 끝까지 가늘게, 근육만, 살만, 굴곡만, 끝까지 굵게
+        let all = |v: i8, list: &[Field]| list.iter().fold(base, |a, f| a.with(*f, at_percent(v)));
+        let thick = [
+            Field::ArmWidth,
+            Field::UpperArm,
+            Field::ArmMuscle,
+            Field::ArmFat,
+            Field::ForearmWidth,
+            Field::ForearmShape,
+        ];
+        rows.push((
+            "ends".into(),
+            [
+                all(-REACH, &thick),
+                all(REACH, &[Field::ArmMuscle, Field::ForearmShape]),
+                all(REACH, &[Field::ArmFat]),
+                all(REACH, &[Field::UpperArm, Field::ForearmWidth]),
+                all(REACH, &thick),
+            ],
+        ));
+        // 반팔마다, 겉옷을 걸쳤을 때, 그리고 긴소매
+        let summer = [[2, 8], [2, 8]][body as usize];
+        rows.push((
+            "wears".into(),
+            [
+                base.with(Field::Outfit, summer[0]),
+                base.with(Field::Outfit, summer[1]),
+                base.with(Field::Outer, 1),
+                base.with(Field::Outer, 6),
+                base.with(Field::Outfit, 0),
+            ],
+        ));
+        let sliders = terrive_shared::avatar::TABS
+            .iter()
+            .find(|t| t.1.contains(&Field::ArmWidth))
+            .map_or(&[][..], |t| t.1);
+        for f in sliders.iter().filter(|f| f.slides()) {
+            rows.push((
+                format!("{f:?}"),
+                std::array::from_fn(|i| base.with(*f, percent(i))),
+            ));
+        }
+        for (row, looks) in rows {
+            for (view, yaw) in [("side", 1.2f32), ("front", 0.3), ("back", 3.5)] {
+                let name = format!("fa_{body}_{row}_{view}");
+                if !wanted(&name) {
+                    continue;
+                }
+                let mut world = World::new();
+                world.insert_resource(*source.resource::<Meshes>());
+                world.insert_resource(source.resource::<crate::models::Models>().clone());
+                let right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+                for (i, look) in looks.into_iter().enumerate() {
+                    let mut anim = WalkAnim::default();
+                    anim.body.probe = Some([
+                        (Bone::ForearmL, Vec3::new(-1.3, 0.0, 0.0)),
+                        (Bone::ArmL, Vec3::new(0.0, 0.0, 0.35)),
+                        (Bone::ArmR, Vec3::new(0.0, 0.0, -0.35)),
+                        (Bone::Hair, Vec3::ZERO),
+                    ]);
+                    world.spawn_with((
+                        Transform::at(right * ((i as f32 - 2.0) * 0.6)),
+                        Motion {
+                            on_ground: true,
+                            ..Default::default()
+                        },
+                        anim,
+                        CharacterLook::from_avatar(look),
+                        InZone(OUTDOOR),
+                        Pose::Stand,
+                    ));
+                }
+                shoot(
+                    &dir.join(name + ".png"),
+                    renderer,
+                    &world,
+                    (yaw, 0.05, 1.7),
+                    -0.35,
                 )?;
             }
         }

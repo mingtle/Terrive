@@ -1,9 +1,10 @@
-//! 소리: 장치 열기(cpal을 감쌈), 섞기(mixer), 소리 만들기(synth).
+//! 소리: 장치 열기(cpal을 감쌈), 녹음 읽기(lewton을 감쌈), 섞기(mixer), 방 울림(room), 소리 만들기(synth).
 //!
-//! cpal은 이 크레이트 밖으로 노출하지 않는다. 녹음 파일은 쓰지 않고 모든 소리를 코드로 만든다
-//! (저작권 걱정이 없고, 실행 파일이 커지지 않는다).
+//! cpal과 lewton은 이 크레이트 밖으로 노출하지 않는다.
 
 pub mod mixer;
+pub mod recording;
+mod room;
 pub mod synth;
 
 use std::sync::mpsc::{Sender, channel};
@@ -11,15 +12,16 @@ use std::sync::mpsc::{Sender, channel};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 
-pub use mixer::{Bus, Command, Mixer, Play, Sound};
+pub use mixer::{Bus, Command, Mixer, OPEN, Play, Sound};
 
-/// 만든 소리의 표본 빠르기 (장치가 다르면 섞을 때 맞춘다)
-pub const RATE: u32 = 48_000;
+/// 소리의 표본 빠르기 (장치가 다르면 섞을 때 맞춘다)
+pub const RATE: u32 = 44_100;
 
 /// 열린 소리 장치. 버리면 소리가 멈춘다.
 pub struct Audio {
     commands: Sender<Command>,
-    _stream: cpal::Stream,
+    /// 스피커 없이 만들었으면 None
+    _stream: Option<cpal::Stream>,
 }
 
 impl Audio {
@@ -44,8 +46,18 @@ impl Audio {
         stream.play().map_err(|e| e.to_string())?;
         Ok(Self {
             commands,
-            _stream: stream,
+            _stream: Some(stream),
         })
+    }
+
+    /// 스피커로 내보내지 않고 섞인 소리를 직접 받는다 (시험용)
+    pub fn offline() -> (Self, Mixer) {
+        let (commands, inbox) = channel();
+        let audio = Self {
+            commands,
+            _stream: None,
+        };
+        (audio, Mixer::new(RATE, inbox))
     }
 
     pub fn send(&self, command: Command) {

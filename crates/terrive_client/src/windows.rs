@@ -27,6 +27,9 @@ use crate::creator::{self, Edit};
 use crate::net::{MeView, SocialView, WalletView};
 use crate::{cursor, hud, item_art, ui};
 
+mod shop;
+mod talk;
+
 /// 창 종류
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -40,10 +43,12 @@ pub enum Kind {
     Look,
     /// 방명록
     Notes,
+    /// 주민과 이야기하기
+    Talk,
 }
 
 impl Kind {
-    const ALL: [Kind; 8] = [
+    const ALL: [Kind; 9] = [
         Kind::Bag,
         Kind::Profile,
         Kind::People,
@@ -52,6 +57,7 @@ impl Kind {
         Kind::Homes,
         Kind::Look,
         Kind::Notes,
+        Kind::Talk,
     ];
 
     fn i(self) -> usize {
@@ -69,12 +75,13 @@ impl Kind {
             Kind::Homes => "homes",
             Kind::Look => "look",
             Kind::Notes => "notes",
+            Kind::Talk => "talk",
         }
     }
 
     /// 주변에 따라 열리고 닫히는 창 (가게·집 문 앞)
     fn contextual(self) -> bool {
-        matches!(self, Kind::Shop | Kind::Homes)
+        matches!(self, Kind::Shop | Kind::Homes | Kind::Talk)
     }
 }
 
@@ -105,6 +112,8 @@ enum Hot {
     Close(Kind),
     Slot(usize),
     Row(Kind, usize),
+    /// 가게 창
+    Shop(shop::Spot),
     /// 오른쪽 위 단추: 창 열고 닫기
     Toggle(Kind),
     /// 꾸미기 판
@@ -159,6 +168,7 @@ impl Hot {
             Hot::Tab(_) | Hot::GiveUp(_) => Some(Kind::Journal),
             Hot::Social(..) | Hot::Whisper(_) => Some(Kind::People),
             Hot::WriteNote => Some(Kind::Notes),
+            Hot::Shop(_) => Some(Kind::Shop),
             _ => None,
         }
     }
@@ -181,7 +191,12 @@ pub enum Command {
         item: ItemId,
         count: u32,
     },
-    /// 가게·집 창의 n번째 줄
+    /// 가게에서 사거나 팔기
+    Trade {
+        item: ItemId,
+        count: u32,
+    },
+    /// 집·이야기 창의 n번째 줄
     Choose(Kind, usize),
     Close(Kind),
 }
@@ -236,11 +251,11 @@ const DRAG_START: f32 = 5.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(350);
 
 pub struct Windows {
-    open: [bool; 8],
+    open: [bool; 9],
     /// 그리는 순서 (뒤 → 앞)
     order: Vec<Kind>,
     /// 옮긴 자리 (없으면 기본 자리)
-    pos: [Option<(f32, f32)>; 8],
+    pos: [Option<(f32, f32)>; 9],
     pub cursor: (f32, f32),
     drag: Option<Drag>,
     /// 가방 칸마다 든 물건 (같은 물건은 한 칸)
@@ -262,6 +277,8 @@ pub struct Windows {
     /// 꾸미기 판의 쪽
     pub look_tab: creator::State,
     pub tab: Tab,
+    shop: shop::View,
+    talk: talk::View,
     path: Option<PathBuf>,
     screen: (f32, f32),
 }
@@ -269,9 +286,9 @@ pub struct Windows {
 impl Default for Windows {
     fn default() -> Self {
         Self {
-            open: [false; 8],
+            open: [false; 9],
             order: Kind::ALL.to_vec(),
-            pos: [None; 8],
+            pos: [None; 9],
             cursor: (-1.0, -1.0),
             drag: None,
             slots: [None; MAX_SLOTS],
@@ -287,6 +304,8 @@ impl Default for Windows {
             draft_name: None,
             look_tab: creator::State::default(),
             tab: Tab::Today,
+            shop: shop::View::default(),
+            talk: talk::View::default(),
             path: None,
             screen: (1280.0, 720.0),
         }
@@ -438,9 +457,14 @@ impl Windows {
 
     /// 가게·집 창은 주변 상황(ActionState)에 따라 열고 닫는다
     pub fn sync_context(&mut self, ctx: Context) {
+        self.shop.visit(match ctx {
+            Context::Shop(i) => Some(i),
+            _ => None,
+        });
         for (k, on) in [
             (Kind::Shop, matches!(ctx, Context::Shop(_))),
             (Kind::Homes, ctx == Context::Homes),
+            (Kind::Talk, matches!(ctx, Context::Talk(_))),
         ] {
             if on && !self.is_open(k) {
                 self.open[k.i()] = true;
@@ -454,6 +478,7 @@ impl Windows {
     /// 가방 칸을 서버가 알려 준 물건에 맞춘다: 없어진 물건은 칸을 비우고, 새 물건은 빈 칸 맨 앞에
     pub fn sync_slots(&mut self, have: &[(ItemId, u32)]) {
         self.counts = have.to_vec();
+        self.shop.settled(have);
         // 묻는 중인 물건이 줄었으면 최대 개수를 맞추고, 없어졌으면 창을 닫는다
         if let Some(ask) = &mut self.ask {
             match have.iter().find(|(i, _)| *i == ask.item) {
@@ -604,10 +629,12 @@ impl Windows {
         self.hot_at(self.cursor).is_some()
     }
 
-    /// 창 위에서 굴린 바퀴: 꾸미기 창은 장을 넘긴다
+    /// 창 위에서 굴린 바퀴: 꾸미기 창은 장을 넘기고, 가게 창은 개수를 바꾼다
     pub fn scroll(&mut self, lines: f32) {
-        if self.hot_at(self.cursor).and_then(|h| h.window()) == Some(Kind::Look) {
-            self.look_tab.flip(&self.draft, lines);
+        match self.hot_at(self.cursor).and_then(|h| h.window()) {
+            Some(Kind::Look) => self.look_tab.flip(&self.draft, lines),
+            Some(Kind::Shop) => self.shop_scroll(lines),
+            _ => {}
         }
     }
 
@@ -675,6 +702,7 @@ impl Windows {
                         None => self.selected = None,
                     },
                     Hot::Row(k, n) => self.commands.push(Command::Choose(k, n)),
+                    Hot::Shop(spot) => self.shop_press(spot),
                     Hot::Toggle(k) => self.toggle(k),
                     Hot::Edit(e) => {
                         let counts = &self.counts;
@@ -794,9 +822,9 @@ impl Windows {
                 let k = self.look_scale();
                 (LOOK_W * k, 64.0 + look_tall() * k)
             }
-            Kind::Shop | Kind::Homes => {
-                (360.0, 64.0 + 30.0 + greeting(k) + rows as f32 * 40.0 + 34.0)
-            }
+            Kind::Shop => self.shop.size,
+            Kind::Talk => self.talk_size(),
+            Kind::Homes => (360.0, 64.0 + 30.0 + rows as f32 * 40.0 + 34.0),
         }
     }
 
@@ -816,10 +844,19 @@ impl Windows {
             match k {
                 Kind::Bag => (sw - bag - 20.0, 86.0),
                 // 말을 거는 상대가 보이게 화면 옆으로. 가방이 열려 있으면 그 왼쪽
-                Kind::Shop | Kind::Homes if self.is_open(Kind::Bag) => {
-                    (sw - bag - 20.0 - 360.0 - 14.0, 86.0)
+                Kind::Shop | Kind::Homes => {
+                    let w = self.size_of(k, 0).0;
+                    let bag = if self.is_open(Kind::Bag) {
+                        bag + 14.0
+                    } else {
+                        0.0
+                    };
+                    ((sw - bag - 20.0 - w).max(8.0), 86.0)
                 }
-                Kind::Shop | Kind::Homes => (sw - 360.0 - 20.0, 86.0),
+                Kind::Talk => {
+                    let (w, h) = self.talk_size();
+                    ((sw - w) / 2.0, sh - h - 24.0)
+                }
                 Kind::Profile => (sw * 0.5 - 165.0, 110.0),
                 Kind::People => (sw * 0.5 + 180.0, 130.0),
                 Kind::Journal => (300.0, 96.0),
@@ -891,7 +928,7 @@ impl Windows {
                 Kind::Profile => self.profile(world, status, wallet, layer),
                 Kind::People => self.people(world, zone, layer),
                 Kind::Journal => self.journal(world, status, wallet, layer),
-                Kind::Shop | Kind::Homes => self.context(world, wallet, layer),
+                Kind::Shop | Kind::Homes | Kind::Talk => self.context(world, wallet, layer),
                 Kind::Look => self.look(world, wallet, layer),
                 Kind::Notes => self.notes(world, layer),
             }
@@ -1960,82 +1997,48 @@ impl Windows {
 
     /// 가게·집 창: 줄을 누르거나 숫자 키로 고른다
     fn context(&mut self, world: &World, wallet: &WalletView, out: &mut Overlay) {
-        let ctx = world.resource::<ActionState>().window;
-        let (kind, icon, title, rows, hint): (Kind, Icon, String, Vec<(String, String)>, &str) =
-            match ctx {
-                Context::Shop(i) => {
-                    let Some(shop) = world.resource::<SharedMap>().shop(i) else {
-                        return;
-                    };
-                    let rows = (0..shop.rows())
-                        .filter_map(|n| shop.row(n))
-                        .map(|(item, price, buying)| {
-                            let name = item_art::name(item);
-                            let have = wallet
-                                .items
-                                .iter()
-                                .find(|(i, _)| *i == item)
-                                .map_or(0, |(_, c)| *c);
-                            let verb = if buying { "사기" } else { "팔기" };
-                            (
-                                format!("{verb} {name}"),
-                                format!("{} 코인 · 가진 것 {have}", format_coins(price)),
-                            )
-                        })
-                        .collect();
-                    (
-                        Kind::Shop,
-                        Icon::Shop,
-                        format!("{} · 점원 {}", shop.name, shop.keeper.name),
-                        rows,
-                        "누르거나 숫자 키로 사고팔기 · 멀어지면 닫혀요",
-                    )
+        match world.resource::<ActionState>().window {
+            Context::Shop(i) => {
+                if let Some(shop) = world.resource::<SharedMap>().shop(i) {
+                    self.shop_window(i, shop, wallet, out);
                 }
-                Context::Homes => {
-                    let mut rows = vec![("내 집".to_string(), String::new())];
-                    let neighbors = &world.resource::<crate::home::HomeView>().neighbors;
-                    rows.extend(
-                        neighbors
-                            .iter()
-                            .take(8)
-                            .map(|(_, name)| (format!("{name}님의 집"), "놀러 가기".into())),
-                    );
-                    (
-                        Kind::Homes,
-                        Icon::Home,
-                        "집".to_string(),
-                        rows,
-                        if neighbors.is_empty() {
-                            "지금 집에 있는 이웃이 없어요"
-                        } else {
-                            "누르거나 숫자 키로 고르기"
-                        },
-                    )
-                }
-                Context::None => return,
-            };
-        let size = self.size_of(kind, rows.len());
-        let (x, y) = self.frame(out, kind, size, icon, &title);
-        let (w, h) = size;
-        if kind == Kind::Shop {
-            if let Context::Shop(i) = ctx
-                && let Some(shop) = world.resource::<SharedMap>().shop(i)
-            {
-                let says = format!("“{}”", shop.keeper.hello);
-                ui::label_at(out, says, x + 18.0, y + 72.0, 13.0, ui::CREAM, (0.0, 0.5));
             }
-            let y = y + greeting(kind);
-            out.icon(Icon::Coin, x + 26.0, y + 76.0, 14.0, [1.0, 0.8, 0.3, 1.0]);
-            let coins = if wallet.known {
-                format!("가진 돈 {} 코인", format_coins(wallet.coins))
-            } else {
-                "서버에 접속하면 살 수 있어요".to_string()
-            };
-            ui::label_at(out, coins, x + 40.0, y + 76.0, 12.0, ui::DIM, (0.0, 0.5));
+            Context::Talk(id) => self.talk_window(id, world, wallet, out),
+            Context::Homes => self.homes(world, out),
+            Context::None => {}
         }
+    }
+
+    /// 주택 문 앞: 내 집과, 집에 있는 이웃
+    fn homes(&mut self, world: &World, out: &mut Overlay) {
+        let neighbors = &world.resource::<crate::home::HomeView>().neighbors;
+        let mut rows = vec![("내 집".to_string(), "들어가기")];
+        rows.extend(
+            neighbors
+                .iter()
+                .take(8)
+                .map(|(_, name)| (format!("{name}님의 집"), "놀러 가기")),
+        );
+        let hint = if neighbors.is_empty() {
+            "지금 집에 있는 이웃이 없어요"
+        } else {
+            "누르거나 숫자 키로 고르기"
+        };
+        let size = self.size_of(Kind::Homes, rows.len());
+        let (x, y) = self.frame(out, Kind::Homes, size, Icon::Home, "집");
+        let (w, h) = size;
         let row_h = 40.0;
+        ui::label_at(
+            out,
+            "어느 집으로 갈까요?",
+            x + 18.0,
+            y + 76.0,
+            13.0,
+            ui::DIM,
+            (0.0, 0.5),
+        );
         for (n, (main, side)) in rows.iter().enumerate() {
-            let ry = y + 94.0 + greeting(kind) + n as f32 * row_h;
+            let ry = y + 94.0 + n as f32 * row_h;
             let r = Rect::new(x + 14.0, ry + 3.0, w - 28.0, row_h - 6.0);
             let hover = self.hovered(r);
             if hover {
@@ -2063,10 +2066,10 @@ impl Windows {
                 if hover { ui::GOLD } else { ui::CREAM },
                 (0.0, 0.5),
             );
-            if !side.is_empty() {
+            {
                 ui::label_at(
                     out,
-                    side,
+                    *side,
                     x + w - 24.0,
                     ry + row_h / 2.0,
                     12.0,
@@ -2074,7 +2077,7 @@ impl Windows {
                     (1.0, 0.5),
                 );
             }
-            self.hots.push((r, Hot::Row(kind, n)));
+            self.hots.push((r, Hot::Row(Kind::Homes, n)));
         }
         ui::label_at(
             out,
@@ -2138,11 +2141,6 @@ impl Windows {
             _ => {}
         }
     }
-}
-
-/// 점원의 인사말이 차지하는 높이
-fn greeting(k: Kind) -> f32 {
-    if k == Kind::Shop { 28.0 } else { 0.0 }
 }
 
 fn bag_width() -> f32 {

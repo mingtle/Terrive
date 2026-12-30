@@ -66,6 +66,10 @@ pub struct OrbitCamera {
     /// 둘러보기: 걷는 방향의 기준이 되는 (yaw, pitch). 놓으면 여기로 돌아온다
     base: Option<(f32, f32)>,
     looking: bool,
+    /// 말을 건 상대 쪽으로 돌아가는 중인 yaw
+    turn: Option<f32>,
+    /// 지난 프레임에 있던 구역
+    pub zone: Option<terrive_shared::map::ZoneId>,
 }
 
 impl OrbitCamera {
@@ -83,6 +87,25 @@ impl OrbitCamera {
             clear: f32::INFINITY,
             base: None,
             looking: false,
+            turn: None,
+            zone: None,
+        }
+    }
+
+    /// 몸이 `facing`을 보는 등 뒤로 부드럽게 돈다. 손으로 시점을 돌리면 그만둔다
+    pub fn face(&mut self, facing: f32) {
+        self.turn = Some(facing + std::f32::consts::PI);
+    }
+
+    /// 문을 지나왔다: 몸이 보는 쪽(`facing`)을 등 뒤에서 바로 본다
+    pub fn arrive(&mut self, position: Vec3, facing: Option<f32>) {
+        self.target = position + Vec3::Y * LOOK_HEIGHT;
+        self.clear = f32::INFINITY;
+        if let Some(yaw) = facing {
+            self.yaw = yaw + std::f32::consts::PI;
+            self.base = None;
+            self.turn = None;
+            self.looking = false;
         }
     }
 
@@ -122,6 +145,9 @@ impl OrbitCamera {
     }
 
     pub fn rotate(&mut self, d_yaw: f32, d_pitch: f32) {
+        if d_yaw != 0.0 || d_pitch != 0.0 {
+            self.turn = None;
+        }
         self.yaw += d_yaw;
         // 돌아오는 중에 움직이면 기준도 함께 돈다
         if !self.looking
@@ -190,6 +216,15 @@ impl OrbitCamera {
         n.aim += (w.aim - n.aim) * k;
         n.side += (w.side - n.side) * k;
         n.fov += (w.fov - n.fov) * k * 0.6;
+        if let Some(to) = self.turn {
+            use std::f32::consts::{PI, TAU};
+            let left = (to - self.yaw + PI).rem_euclid(TAU) - PI;
+            self.yaw += left * (1.0 - (-7.0 * dt).exp());
+            self.pitch += (0.16 - self.pitch) * (1.0 - (-7.0 * dt).exp());
+            if left.abs() < 0.01 {
+                self.turn = None;
+            }
+        }
         if !self.looking
             && let Some((y, p)) = self.base
         {
@@ -284,6 +319,35 @@ mod tests {
             c.follow(Vec3::ZERO, 1.0 / 60.0);
         }
         assert!(c.yaw.abs() < 0.01 && c.base.is_none());
+    }
+
+    #[test]
+    fn arriving_looks_the_way_the_body_faces() {
+        use std::f32::consts::PI;
+        for facing in [0.0, PI] {
+            let mut c = OrbitCamera::new();
+            c.free_look(true);
+            c.rotate(1.3, 0.0);
+            c.arrive(Vec3::new(4.0, 0.0, 9.0), Some(facing));
+            let body = Vec3::new(facing.sin(), 0.0, facing.cos());
+            assert!((c.forward() - body).length() < 1e-4);
+            let cam = c.camera();
+            assert!((cam.target - cam.position).dot(body) > 0.0);
+        }
+    }
+
+    #[test]
+    fn turns_to_a_partner_the_short_way_and_yields_to_the_hand() {
+        let mut c = OrbitCamera::new();
+        c.yaw = 3.0;
+        c.face(0.2); // 카메라 yaw로는 -2.94쪽: 가까운 길은 +0.34
+        for _ in 0..90 {
+            c.follow(Vec3::ZERO, 1.0 / 60.0);
+        }
+        assert!((c.yaw - (0.2 + std::f32::consts::PI)).abs() < 0.02);
+        c.face(1.5);
+        c.rotate(0.1, 0.0);
+        assert!(c.turn.is_none());
     }
 
     #[test]

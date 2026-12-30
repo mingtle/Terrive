@@ -52,6 +52,8 @@ pub enum Window {
     Shop(u16),
     /// 주택 문 앞: 1 내 집, 2~ 집에 있는 이웃
     Homes,
+    /// 주민과 이야기하는 중 (서버 엔티티 번호)
+    Talk(u64),
 }
 
 /// 가까이에서 F로 할 수 있는 일 (우선순위 순서로 고른다)
@@ -267,7 +269,7 @@ pub fn player_actions(world: &mut World, dt: f32) {
         .try_resource::<crate::ground::GroundView>()
         .and_then(|g| g.nearest(zone, position));
     // 말을 걸 주민: 바로 곁이면 다른 것보다 먼저
-    let talk_here = world
+    let residents: Vec<(u64, f32)> = world
         .query2::<crate::components::Resident, Transform>()
         .filter(|(e, _, _)| world.get::<InZone>(*e).copied().unwrap_or_default().0 == zone)
         .filter_map(|(e, _, t)| {
@@ -275,7 +277,9 @@ pub fn player_actions(world: &mut World, dt: f32) {
             Some((id, horizontal_distance(t.position, position)))
         })
         .filter(|(_, d)| *d <= terrive_shared::people::TALK_REACH)
-        .min_by(|a, b| a.1.total_cmp(&b.1));
+        .collect();
+    let talkable: Vec<u64> = residents.iter().map(|(id, _)| *id).collect();
+    let talk_here = residents.into_iter().min_by(|a, b| a.1.total_cmp(&b.1));
     let nearby = if let Some((id, _)) = talk_here.filter(|(_, d)| *d < 1.8) {
         Nearby::Talk(id)
     } else if let Some(s) = shop_here {
@@ -396,7 +400,7 @@ pub fn player_actions(world: &mut World, dt: f32) {
     }
     state.at_door = into || out;
     if interact {
-        if matches!(state.window, Window::Shop(_) | Window::Homes) {
+        if state.window != Window::None {
             state.window = Window::None;
         } else if matches!(state.current, Action::Sit(_)) {
             state.set(Action::None);
@@ -412,6 +416,7 @@ pub fn player_actions(world: &mut World, dt: f32) {
                 }
                 Nearby::Talk(entity) => {
                     requests.push(Box::new(move |request| ClientMsg::Talk { request, entity }));
+                    state.window = Window::Talk(entity);
                 }
                 Nearby::Plot(_, terrive_shared::garden::Stage::Empty) => {
                     state.notify("빈 화분이에요. 가방(I)에서 씨앗을 쓰면 심어요");
@@ -446,6 +451,7 @@ pub fn player_actions(world: &mut World, dt: f32) {
     match state.window {
         Window::Shop(i) if shop_here != Some(i) => state.window = Window::None,
         Window::Homes if nearby != Nearby::HouseDoor => state.window = Window::None,
+        Window::Talk(id) if !talkable.contains(&id) => state.window = Window::None,
         _ => {}
     }
     let window = state.window;
@@ -462,7 +468,12 @@ pub fn player_actions(world: &mut World, dt: f32) {
     // 숫자 키: 가게·집 창이 열려 있으면 그 줄, 가방이 열려 있으면 그 칸, 아니면 감정 표현
     let mut chosen: Vec<(Window, usize)> = Vec::new();
     match (window, digit) {
-        (Window::Shop(_) | Window::Homes, Some(n)) => chosen.push((window, n)),
+        (Window::Shop(_), Some(n)) => {
+            if let Some(wins) = world.try_resource_mut::<Windows>() {
+                wins.shop_key(n);
+            }
+        }
+        (Window::Homes | Window::Talk(_), Some(n)) => chosen.push((window, n)),
         (Window::None, Some(n)) if bag_open => {
             if let Some(item) = world.resource::<Windows>().slot_item(n) {
                 requests.push(Box::new(move |request| ClientMsg::UseItem {
@@ -504,7 +515,17 @@ pub fn player_actions(world: &mut World, dt: f32) {
                     }));
                 }
             }
-            Command::Choose(WinKind::Shop | WinKind::Homes, n) => chosen.push((window, n)),
+            Command::Trade { item, count } => {
+                if let Window::Shop(shop) = window {
+                    requests.push(Box::new(move |request| ClientMsg::Buy {
+                        request,
+                        shop,
+                        item,
+                        count: count as u16,
+                    }));
+                }
+            }
+            Command::Choose(WinKind::Homes | WinKind::Talk, n) => chosen.push((window, n)),
             Command::Choose(..) => {}
             Command::SaveLook(avatar) => {
                 let wins = world.resource_mut::<Windows>();
@@ -549,7 +570,7 @@ pub fn player_actions(world: &mut World, dt: f32) {
                     guide,
                 }));
             }
-            Command::Close(WinKind::Shop | WinKind::Homes) => {
+            Command::Close(WinKind::Shop | WinKind::Homes | WinKind::Talk) => {
                 world.resource_mut::<ActionState>().window = Window::None;
             }
             Command::Close(_) => {}
@@ -557,14 +578,11 @@ pub fn player_actions(world: &mut World, dt: f32) {
     }
     for (window, n) in chosen {
         match window {
-            Window::Shop(shop) => {
-                if let Some((item, _, _)) = map.shop(shop).and_then(|s| s.row(n)) {
-                    requests.push(Box::new(move |request| ClientMsg::Buy {
-                        request,
-                        shop,
-                        item,
-                    }));
-                }
+            Window::Talk(entity) if n == 0 => {
+                requests.push(Box::new(move |request| ClientMsg::Talk { request, entity }));
+            }
+            Window::Talk(_) if n == 1 => {
+                world.resource_mut::<ActionState>().window = Window::None;
             }
             Window::Homes => {
                 let host = if n == 0 {
@@ -584,7 +602,7 @@ pub fn player_actions(world: &mut World, dt: f32) {
                     }));
                 }
             }
-            Window::None => {}
+            Window::Shop(_) | Window::Talk(_) | Window::None => {}
         }
     }
 
@@ -628,7 +646,7 @@ pub fn player_actions(world: &mut World, dt: f32) {
         state.set(Action::None);
     }
     state.prompt = match (state.window, state.current, nearby) {
-        (Window::Shop(_), ..) => Some("누르거나 숫자 키로 사고팔기 · F 닫기"),
+        (Window::Shop(_) | Window::Talk(_), ..) => None,
         (_, Action::Fish, _) => Some(match fish_state {
             FishState::Bite => "F 당기기!",
             _ => "찌를 보며 기다리는 중 · 움직이면 그만",

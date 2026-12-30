@@ -16,9 +16,13 @@ use crate::input::Input;
 
 const MOUSE_SENSITIVITY: f32 = 0.005;
 const KEY_TURN_SPEED: f32 = 2.2;
+/// 이야기할 때 카메라가 비켜서는 정도 (어깨 시점의 배)
+pub const TALK_SIDE: f32 = 1.5;
 
 /// 키보드·마우스 → 카메라 회전과 로컬 플레이어의 MoveInput
 pub fn player_input(world: &mut World, dt: f32) {
+    // 이야기하는 동안에는 어깨 너머로 상대를 본다
+    let talking = crate::talking::is_talking(world);
     world.resource_scope(|world, input: &mut Input| {
         // 감정 표현 바퀴: 열려 있는 동안 마우스는 고르는 데 쓴다
         if input.control_pressed(Control::Emotes) {
@@ -82,6 +86,15 @@ pub fn player_input(world: &mut World, dt: f32) {
         }
         let ahead = if input.auto_run { 1.0 } else { ahead };
         let moving = ahead != 0.0 || side != 0.0;
+        input.steer = (ahead, side);
+        // 뒷걸음이나 옆걸음으로 문에 들어서도 되돌아 나가지 않게, 누르던 키를 바꿀 때까지 곧장 간다
+        if input.carry_on != Some(input.steer) || !moving {
+            input.carry_on = None;
+        }
+        let (ahead, side) = match input.carry_on {
+            Some(_) => (1.0, 0.0),
+            None => (ahead, side),
+        };
         let run_held = input.control_held(Control::Run);
         let run = if b.is(Opt::Run) {
             run_held
@@ -98,7 +111,7 @@ pub fn player_input(world: &mut World, dt: f32) {
         input.stance = stance;
         input.lean = next_lean(input, run && moving);
         let (yaw, pitch) = camera.heading();
-        let face_look = aiming || camera.first_person || b.is(Opt::FaceLook);
+        let face_look = aiming || talking || camera.first_person || b.is(Opt::FaceLook);
         // 카메라가 등 뒤에 있으므로 보는 쪽은 그 반대
         let look = (face_look || b.is(Opt::HeadLook)).then(|| {
             Look {
@@ -117,8 +130,13 @@ pub fn player_input(world: &mut World, dt: f32) {
         camera.want = Framing {
             drop,
             lean: input.lean as f32 * 0.32,
-            aim: if aiming { 1.0 } else { 0.0 },
-            side: if b.is(Opt::Shoulder) { -1.0 } else { 1.0 },
+            aim: if aiming || talking { 1.0 } else { 0.0 },
+            // 이야기할 때는 창이 오른쪽에 뜨므로 나를 더 왼쪽에 두어 상대가 보이게 한다
+            side: match (talking, b.is(Opt::Shoulder)) {
+                (true, _) => TALK_SIDE,
+                (_, true) => -1.0,
+                _ => 1.0,
+            },
             fov: b.get(Opt::Fov) / 100.0 * if fast { 1.07 } else { 1.0 },
         };
         let move_input = MoveInput {
@@ -288,6 +306,15 @@ pub fn camera_follow(world: &mut World, dt: f32) {
     if let Some(p) = target {
         let zone = current_zone(world);
         let map = world.resource::<terrive_shared::map::SharedMap>().clone();
+        let camera = world.resource_mut::<OrbitCamera>();
+        // 문을 지나면 문을 등지고 본다 (꾸미는 중에는 그 시점을 지킨다)
+        let moved = camera.zone.replace(zone).is_some_and(|z| z != zone);
+        if moved && camera.focus.is_none() {
+            camera.arrive(p, map.away_from_door(zone, p));
+            if let Some(input) = world.try_resource_mut::<Input>() {
+                input.carry_on = Some(input.steer);
+            }
+        }
         let camera = world.resource_mut::<OrbitCamera>();
         camera.follow(p, dt);
         // 바깥에서만: 실내는 벽이 낮아 넘겨다본다
@@ -533,5 +560,88 @@ mod tests {
         assert!(ray_hit(&s, Vec3::new(0.0, 8.0, 0.0), x, 10.0).is_none());
         let bench = Solid::flat(s.rect, 0.5, false);
         assert!(ray_hit(&bench, Vec3::new(0.0, 0.3, 0.0), x, 10.0).is_none());
+    }
+
+    /// 어떤 키로 들어서든 안쪽을 보며 걸어 들어가고, 나오면 건물을 등진다
+    #[test]
+    fn doors_turn_the_view_and_never_bounce_back() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        use terrive_shared::map::{BuildingKind, SharedMap, WorldMap};
+        const DT: f32 = 1.0 / 60.0;
+        let map: SharedMap = WorldMap::shared();
+        for side in [1.0f32, -1.0] {
+            let b = map
+                .buildings
+                .iter()
+                .find(|b| {
+                    b.kind != BuildingKind::House && b.interior.is_some() && b.door_side == side
+                })
+                .expect("양쪽 문이 다 있다");
+            // (키, 그 키로 문을 향해 걸을 때 카메라가 도는 각)
+            for (key, turn) in [(Key::W, 0.0), (Key::S, PI), (Key::A, -FRAC_PI_2)] {
+                let start = Vec3::new(b.door_x, 0.0, b.door_z() + side * 4.0);
+                let mut w = World::new();
+                w.insert_resource::<SharedMap>(map.clone());
+                w.insert_resource(Input::default());
+                w.insert_resource(OrbitCamera::new());
+                w.insert_resource(crate::local::LocalSim::new(start, map.clone()));
+                w.spawn_with((
+                    LocalPlayer,
+                    Transform::at(start),
+                    InZone(OUTDOOR),
+                    MoveInput::default(),
+                ));
+                let into = if side > 0.0 { 0.0 } else { PI };
+                w.resource_mut::<OrbitCamera>().yaw = into + turn;
+                let step = |w: &mut World| {
+                    player_input(w, DT);
+                    crate::local::local_simulation(w, DT);
+                    camera_follow(w, DT);
+                    w.resource_mut::<Input>().end_frame();
+                    let t = w
+                        .query2::<LocalPlayer, Transform>()
+                        .next()
+                        .unwrap()
+                        .2
+                        .position;
+                    (current_zone(w), t)
+                };
+                let press = |w: &mut World, key, pressed| {
+                    w.resource_mut::<Input>()
+                        .handle(Event::Key { key, pressed })
+                };
+                let what = format!("문 {side}, {key:?}");
+
+                press(&mut w, key, true);
+                assert!(
+                    (0..400).any(|_| step(&mut w).0 != OUTDOOR),
+                    "못 들어감: {what}"
+                );
+                let ahead = w.resource::<OrbitCamera>().forward();
+                assert!(ahead.z < -0.99, "안쪽을 보지 않음: {what}");
+                let first = step(&mut w).1;
+                for _ in 0..45 {
+                    let (zone, _) = step(&mut w);
+                    assert_ne!(zone, OUTDOOR, "되돌아 나감: {what}");
+                }
+                assert!(step(&mut w).1.z < first.z - 0.5, "안으로 걷지 않음: {what}");
+                // 손을 떼면 키는 다시 제 방향
+                press(&mut w, key, false);
+                step(&mut w);
+                assert_eq!(w.resource::<Input>().carry_on, None);
+
+                // 뒷걸음으로 나온다
+                press(&mut w, Key::S, true);
+                assert!(
+                    (0..600).any(|_| step(&mut w).0 == OUTDOOR),
+                    "못 나옴: {what}"
+                );
+                let ahead = w.resource::<OrbitCamera>().forward();
+                assert!(ahead.z * side > 0.99, "건물을 등지지 않음: {what}");
+                for _ in 0..60 {
+                    assert_eq!(step(&mut w).0, OUTDOOR, "되돌아 들어감: {what}");
+                }
+            }
+        }
     }
 }

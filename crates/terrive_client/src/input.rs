@@ -27,6 +27,10 @@ pub struct Input {
     /// '눌러서 바꾸기'로 켜 둔 달리기·어깨 시점
     pub run_on: bool,
     pub aim_on: bool,
+    /// 누르고 있는 이동 키 (앞뒤, 좌우)
+    pub steer: (f32, f32),
+    /// 문을 지날 때 누르고 있던 이동 키: 바꿀 때까지 앞으로 걷는다
+    pub carry_on: Option<(f32, f32)>,
     right_pressed: bool,
     pub wheel: Wheel,
     /// 감정 표현 바퀴에서 막 고른 것

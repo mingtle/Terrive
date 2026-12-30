@@ -137,11 +137,12 @@ pub enum ClientMsg {
     WhoIs {
         ids: Vec<u64>,
     },
-    /// 가게에서 물건 하나 사기. request는 이 접속에서 늘어나는 요청 번호.
+    /// 가게에서 물건 사고팔기 (가게가 사 주는 물건이면 판다). request는 이 접속에서 늘어나는 요청 번호.
     Buy {
         request: u32,
         shop: u16,
         item: ItemId,
+        count: u16,
     },
     /// 가방의 물건 하나 쓰기 (집에서 가구를 쓰면 놓는다)
     UseItem {
@@ -598,9 +599,10 @@ impl ClientMsg {
                 request,
                 shop,
                 item,
+                count,
             } => {
                 let mut w = header(6);
-                w.u32(*request).u16(*shop).u16(*item);
+                w.u32(*request).u16(*shop).u16(*item).u16(*count);
                 w
             }
             ClientMsg::UseItem { request, item } => {
@@ -766,6 +768,7 @@ impl ClientMsg {
                 request: r.u32()?,
                 shop: r.u16()?,
                 item: r.u16()?,
+                count: r.u16()?,
             },
             7 => ClientMsg::UseItem {
                 request: r.u32()?,
@@ -1408,6 +1411,7 @@ mod tests {
                 request: 9,
                 shop: 1,
                 item: 4,
+                count: 12,
             },
             ClientMsg::UseItem {
                 request: 10,

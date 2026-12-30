@@ -287,7 +287,8 @@ impl Server {
                 request,
                 shop,
                 item,
-            } => self.on_buy(from, request, shop, item),
+                count,
+            } => self.on_buy(from, request, shop, item, count as u32),
             ClientMsg::UseItem { request, item } => self.on_use(from, request, item),
             ClientMsg::EnterHome { request, host } => self.on_enter_home(from, request, host),
             ClientMsg::LeaveHome { request } => self.on_leave_home(from, request),
@@ -326,10 +327,22 @@ impl Server {
         }
     }
 
-    fn on_buy(&mut self, from: SocketAddr, request: u32, shop_index: u16, item: ItemId) {
-        if !self.fresh_request(from, request) {
+    fn on_buy(
+        &mut self,
+        from: SocketAddr,
+        request: u32,
+        shop_index: u16,
+        item: ItemId,
+        count: u32,
+    ) {
+        if !self.fresh_request(from, request) || !(1..=items::MAX_STACK).contains(&count) {
             return;
         }
+        // "커피를", 여럿이면 "커피 3개를"
+        let many = |name: &str| match count {
+            1 => format!("{name}{}", object_particle(name)),
+            n => format!("{name} {n}개를"),
+        };
         let map = self.world.resource::<SharedMap>().clone();
         let Some(c) = self.clients.get(&from) else {
             return;
@@ -356,17 +369,14 @@ impl Server {
         if let Some(&(_, price)) = shop.buys.iter().find(|(i, _)| *i == item) {
             let name = items::item(item).map_or("물건", |d| d.name);
             let c = self.clients.get_mut(&from).expect("위에서 확인함");
-            if c.wallet.remove(item, 1) {
+            let price = price * count as i64;
+            if c.wallet.remove(item, count) {
                 c.wallet.earn(price);
                 self.wallet_changed(from);
-                let text = format!(
-                    "{name}{} 팔았어요 (+{}코인)",
-                    object_particle(name),
-                    format_coins(price)
-                );
+                let text = format!("{} 팔았어요 (+{}코인)", many(name), format_coins(price));
                 self.send(from, &notice(text));
             } else {
-                let text = format!("{name}{} 갖고 있지 않아요", object_particle(name));
+                let text = format!("{} 갖고 있지 않아요", many(name));
                 self.send(from, &notice(text));
             }
             return;
@@ -377,8 +387,9 @@ impl Server {
         let Some(def) = items::item(item) else {
             return;
         };
+        let price = price * count as i64;
         let c = self.clients.get_mut(&from).expect("위에서 확인함");
-        let result = if !c.wallet.can_add(item, 1) {
+        let result = if !c.wallet.can_add(item, count) {
             Err("가방이 가득 찼어요".to_string())
         } else if !c.wallet.pay(price) {
             Err(format!(
@@ -386,17 +397,16 @@ impl Server {
                 format_coins(price)
             ))
         } else {
-            c.wallet.add(item, 1);
+            c.wallet.add(item, count);
             Ok(format!(
-                "{}{} 샀어요 (-{}코인)",
-                def.name,
-                object_particle(def.name),
+                "{} 샀어요 (-{}코인)",
+                many(def.name),
                 format_coins(price)
             ))
         };
         match result {
             Ok(text) => {
-                println!("[shop] {} → {} ({}코인)", c.name, def.name, price);
+                println!("[shop] {} → {} {count}개 ({price}코인)", c.name, def.name);
                 self.wallet_changed(from);
                 self.send(from, &notice(text));
                 if def.furniture.is_some() {
@@ -1780,6 +1790,7 @@ mod tests {
                 request,
                 shop: cafe_index as u16,
                 item,
+                count: 1,
             }
             .encode()
         };
@@ -1939,6 +1950,7 @@ mod tests {
                 request: 1,
                 shop: stall,
                 item: items::FISHING_ROD,
+                count: 1,
             },
         );
         deliver(&mut server);
@@ -2024,6 +2036,7 @@ mod tests {
                 request: 4,
                 shop: stall,
                 item: caught[0].0,
+                count: 1,
             },
         );
         deliver(&mut server);
@@ -2344,6 +2357,7 @@ mod tests {
                 request: 1,
                 shop: seeds,
                 item: items::LETTUCE_SEED,
+                count: 1,
             },
         );
         deliver(&mut server);
@@ -2426,6 +2440,7 @@ mod tests {
                 request: 6,
                 shop: seeds,
                 item: items::LETTUCE,
+                count: 1,
             },
         );
         deliver(&mut server);
@@ -2709,6 +2724,7 @@ mod tests {
             request,
             shop: index as u16,
             item: shop.stock[0].0,
+            count: 1,
         };
         let coins = |server: &Server| server.clients.values().next().unwrap().wallet.coins;
         let before = coins(&server);
@@ -2738,6 +2754,27 @@ mod tests {
         client.send(server_addr, &buy(2).encode());
         deliver(&mut server);
         assert_eq!(coins(&server), before - shop.stock[0].1);
+
+        // 여러 개는 한꺼번에. 돈이 모자라면 하나도 사지 않는다
+        let (item, price) = shop.stock[0];
+        let many = |server: &mut Server, request, count| {
+            let msg = ClientMsg::Buy {
+                request,
+                shop: index as u16,
+                item,
+                count,
+            };
+            client.send(server_addr, &msg.encode());
+            deliver(server);
+            let w = &server.clients.values().next().unwrap().wallet;
+            (w.coins, w.count(item))
+        };
+        let left = before - price;
+        assert_eq!(many(&mut server, 3, 3), (left - price * 3, 4));
+        for (request, count) in [(4, 99), (5, 0), (6, u16::MAX)] {
+            let now = many(&mut server, request, count);
+            assert_eq!(now, (left - price * 3, 4), "{count}개");
+        }
     }
 
     #[test]
@@ -2971,7 +3008,7 @@ mod tests {
             map.shops[shop].zone,
             map.shops[shop].position,
         );
-        server.on_buy(me, 5, shop as u16, items::RUG);
+        server.on_buy(me, 5, shop as u16, items::RUG, 1);
         assert_eq!(guide(&server), Guide::Place);
         put(&mut server, e, OUTDOOR, map.house_entrances[0]);
         server.on_enter_home(me, 6, None);
